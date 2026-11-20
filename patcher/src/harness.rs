@@ -72,6 +72,9 @@
 //       sheet [i]       GameUI.showUnit(getUnits()[i]), default 0.
 //       tree            the open UnitInfo: switchShowLevelTree (level-tree button).
 //       tree <y>        the open UnitInfo: scrollarea.scrollPosY = y (scroll the tree).
+//       skills <y>      the open UnitInfo: skillContent.parent.scrollPosY = y (the skill grid).
+//       walk <x> <y>    Game.ctrl.playerGoto(x, y, null): the world map click's move.
+//       (also: steam.Api.setAchievement returns false at once in the test build)
 //       choose          the open ChooseUnit: select its first unit with no
 //                       disable reason, validate (Confirm).
 //       tutorial        the open Tutorial: close (Continue, runs its callback).
@@ -401,6 +404,15 @@ struct Ctx {
     /// `tree`: ui.win.UnitInfo and its switchShowLevelTree (the level-tree button);
     /// `tree <y>`: its scrollarea (h2d.Flow) and Flow.set_scrollPosY.
     tree: (RefType, RefFun, (RefField, RefType), RefFun),
+    /// `skills <y>`: UnitInfo.skillContent (h2d.Flow, the sheet's skill grid),
+    /// h2d.Object.parent and its type (the grid's scrolling flow is its parent).
+    skill_content: (RefField, (RefField, RefType)),
+    /// `walk <x> <y>`: Controller.playerGoto (the world map click's move order)
+    /// and the type of its Null<Bool> last arg.
+    walk: (RefFun, RefType),
+    /// steam.Api.setAchievement's function index: stubbed to `return false` so
+    /// harness cheats never unlock achievements on the shared Steam account.
+    steam_ach_fi: usize,
     /// `choose`: ui.win.ChooseUnit.
     cu: Cu,
     /// `snap`: Game.screenshot(path).
@@ -1182,6 +1194,27 @@ fn plan(code: &Bytecode) -> Result<Ctx> {
                 mfn(flow_t, "set_scrollPosY", &[flow_t, f64_t], f64_t)?,
             )
         },
+        skill_content: {
+            let t = obj_type(code, "ui.win.UnitInfo")?;
+            let sc = field(code, t, "skillContent")?;
+            if sc.1 != obj_type(code, "h2d.Flow")? {
+                bail!("UnitInfo.skillContent is not an h2d.Flow");
+            }
+            (sc.0, field(code, sc.1, "parent")?)
+        },
+        walk: {
+            let ctrl_t = field(code, game_t, "ctrl")?.1;
+            let m = method(code, ctrl_t, "playerGoto")?;
+            let nb = *fun_args(code, m).get(3).context("playerGoto: no 4th arg")?;
+            if !matches!(code.types[nb.0], Type::Null(x) if x == bool_t) {
+                bail!("playerGoto: 4th arg is not a Null<Bool>");
+            }
+            (mfn(ctrl_t, "playerGoto", &[ctrl_t, f64_t, f64_t, nb], void_t)?, nb)
+        },
+        steam_ach_fi: fun_index(
+            code,
+            sfn("steam.$Api", "setAchievement", &[str_t], bool_t)?,
+        )?,
         cu: {
             let t = obj_type(code, "ui.win.ChooseUnit")?;
             let uinf_t = obj_type(code, "ui.win.UInf")?;
@@ -2081,6 +2114,8 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
     let s_paths = gs("paths");
     let s_sheet = gs("sheet");
     let s_tree = gs("tree");
+    let s_walk = gs("walk ");
+    let s_skills = gs("skills ");
     let s_rest = gs("rest");
     let s_talk = gs("talk");
     let s_put = gs("put ");
@@ -2109,6 +2144,8 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
     let kk = r.r(c.i32_t);
     let b = r.r(c.bool_t);
     let fl = r.r(c.f64_t);
+    let fl2 = r.r(c.f64_t);
+    let nbool = r.r(c.walk.1);
     let s = r.r(c.str_t);
     let s2 = r.r(c.str_t);
     let dir = r.r(c.str_t);
@@ -2225,6 +2262,7 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
     let uinf = r.r(c.cu.uinf_t);
     let uinfo = r.r(c.tree.0);
     let tflow = r.r(c.tree.2 .1);
+    let hobj = r.r(c.skill_content.1 .1);
     let list2 = r.r(c.arr_t);
     let crw = r.r(c.craft.t);
     let rec = r.r(c.craft.rec_t);
@@ -3131,6 +3169,77 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
     a.gg(res, s_ok);
     a.go("ack");
     a.label("not_tree");
+
+    // verb: skills <y>  (the open UnitInfo: skillContent.parent.scrollPosY = y, the
+    // sheet's skill grid, as the mouse wheel)
+    verb(&mut a, s_skills, "not_skills", Some(k7));
+    a.gg(res, s_nowindow);
+    a.op(Opcode::Type {
+        dst: ty,
+        ty: c.tree.0,
+    });
+    a.call(win, find, &[ty]);
+    a.if_null(win, "ack");
+    a.op(Opcode::SafeCast { dst: uinfo, src: win });
+    a.gg(res, s_unknown);
+    a.call(ni, c.parse_int, &[s]);
+    a.if_null(ni, "ack");
+    a.op(Opcode::SafeCast { dst: i, src: ni });
+    a.op(Opcode::Null { dst: ni });
+    a.gg(res, s_noelem);
+    a.fld(tflow, uinfo, c.skill_content.0);
+    a.if_null(tflow, "ack");
+    a.fld(hobj, tflow, c.skill_content.1 .0);
+    a.if_null(hobj, "ack");
+    a.op(Opcode::SafeCast { dst: tflow, src: hobj });
+    a.op(Opcode::ToSFloat { dst: fl, src: i });
+    a.call(fl, c.tree.3, &[tflow, fl]);
+    a.gg(res, s_ok);
+    a.go("ack");
+    a.label("not_skills");
+
+    // verb: walk <x> <y>  (Controller.playerGoto(x, y, null): the world map's
+    // click-to-move order, x/y in world units)
+    verb(&mut a, s_walk, "not_walk", Some(k5));
+    a.gg(res, s_nogame);
+    a.gg(gcls, c.game_g);
+    a.fld(g, gcls, c.game_inst);
+    a.if_null(g, "ack");
+    a.fld(ctrl, g, c.g_ctrl.0);
+    a.if_null(ctrl, "ack");
+    // s = "<x> <y>": aid = "<x>", s = "<y>"
+    a.gg(res, s_unknown);
+    a.gg(s2, s_sp);
+    a.call(i, c.index_of, &[s, s2, ni]);
+    a.int(kk, k1);
+    a.jmp(
+        Opcode::JSLt {
+            a: i,
+            b: kk,
+            offset: 0,
+        },
+        "ack",
+    );
+    a.int(kk, k0);
+    a.op(Opcode::ToDyn { dst: ni, src: i });
+    a.call(aid, c.substr, &[s, kk, ni]);
+    a.op(Opcode::Null { dst: ni });
+    a.op(Opcode::Incr { dst: i });
+    a.call(s, c.substr, &[s, i, ni]);
+    a.call(ni, c.parse_int, &[aid]);
+    a.if_null(ni, "ack");
+    a.op(Opcode::SafeCast { dst: i, src: ni });
+    a.op(Opcode::ToSFloat { dst: fl, src: i });
+    a.call(ni, c.parse_int, &[s]);
+    a.if_null(ni, "ack");
+    a.op(Opcode::SafeCast { dst: i, src: ni });
+    a.op(Opcode::Null { dst: ni });
+    a.op(Opcode::ToSFloat { dst: fl2, src: i });
+    a.op(Opcode::Null { dst: nbool });
+    a.call(void, c.walk.0, &[ctrl, fl, fl2, nbool]);
+    a.gg(res, s_ok);
+    a.go("ack");
+    a.label("not_walk");
 
     // verb: choose  (the open ChooseUnit: select its first unit with no disable
     // reason, then validate, as a click on it and on Confirm)
@@ -5201,6 +5310,19 @@ fn apply(code: &mut Bytecode, c: Ctx) -> Result<()> {
             arg0: me,
         }],
     );
+    let f = &mut code.functions[c.steam_ach_fi];
+    let b = new_reg(f, c.bool_t);
+    insert_ops(
+        f,
+        0,
+        vec![
+            Opcode::Bool {
+                dst: b,
+                value: ValBool(false),
+            },
+            Opcode::Ret { ret: b },
+        ],
+    );
     let f = &mut code.functions[c.main_loop_fi];
     let void = new_reg(f, c.void_t);
     insert_ops(
@@ -5320,8 +5442,13 @@ mod tests {
         assert!(!matches!(b.ops[at - 1], Opcode::NullCheck { .. }));
         check_types(&back, b, at..at + 1);
         crate::asm::testutil::shifted(a, b, at, 1);
+        let (a, b) = (&orig.functions[p.steam_ach_fi], &back.functions[p.steam_ach_fi]);
+        assert!(matches!(b.ops[0], Opcode::Bool { value: ValBool(false), .. }));
+        assert!(matches!(b.ops[1], Opcode::Ret { .. }));
+        check_types(&back, b, 0..2);
+        crate::asm::testutil::shifted(a, b, 0, 2);
         for (i, (x, y)) in orig.functions.iter().zip(&back.functions).enumerate() {
-            if i != ml && i != gu {
+            if i != ml && i != gu && i != p.steam_ach_fi {
                 assert!(crate::asm::testutil::same(x, y), "fn#{i} changed");
             }
         }
