@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use std::ffi::CStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::HMODULE;
@@ -29,10 +30,45 @@ fn u32_fn(m: HMODULE, name: &CStr) -> U32Fn {
     unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, U32Fn>(f) }
 }
 
+/// The winmm.dll built with this test's features and profile. `cargo test`
+/// does not place a library it only links at a known path, so a (fresh, no-op)
+/// `cargo build --lib` reports where it is.
+fn built_dll() -> PathBuf {
+    let features: Vec<&str> = [
+        ("harness", cfg!(feature = "harness")),
+        ("weaponswap", cfg!(feature = "weaponswap")),
+    ]
+    .into_iter()
+    .filter_map(|(f, on)| on.then_some(f))
+    .collect();
+    // CARGO_TARGET_TMPDIR is <target-dir>/tmp: build into this run's target dir.
+    let target = Path::new(env!("CARGO_TARGET_TMPDIR")).parent().unwrap();
+    let mut cargo = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    cargo
+        .args(["build", "--lib", "--message-format=json-render-diagnostics"])
+        .args(["--manifest-path", env!("CARGO_MANIFEST_PATH")])
+        .arg("--target-dir")
+        .arg(target)
+        .args(["--features", &features.join(",")]);
+    if !cfg!(debug_assertions) {
+        cargo.arg("--release");
+    }
+    let out = cargo.output().unwrap();
+    assert!(out.status.success(), "{cargo:?} failed");
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|m| m["reason"] == "compiler-artifact" && m["target"]["name"] == "winmm")
+        .flat_map(|m| m["filenames"].as_array().cloned().unwrap_or_default())
+        .filter_map(|f| f.as_str().map(PathBuf::from))
+        .find(|f| f.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll")))
+        .expect("cargo build reported no winmm.dll")
+}
+
 #[test]
 fn forwards_to_system32() {
-    let deps = std::env::current_exe().unwrap();
-    let dll = deps.parent().unwrap().parent().unwrap().join("winmm.dll");
+    let dll = built_dll();
     let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
     let sys = PathBuf::from(root).join(r"System32\winmm.dll");
 
@@ -79,11 +115,24 @@ fn forwards_to_system32() {
     };
     assert_eq!(w_ours, w_real, "waveOutGetNumDevs");
 
-    let log = tmp.join("wartales-mp").join("shim.log");
+    // The weapon-swap build logs to its own folder and starts no co-op worker.
+    let ws = cfg!(feature = "weaponswap");
+    let log = tmp
+        .join(if ws {
+            "wartales-weaponswap"
+        } else {
+            "wartales-mp"
+        })
+        .join("shim.log");
+    let last = if ws {
+        "hook kernelbase!CreateFileA: installed at "
+    } else {
+        "worker: started"
+    };
     let start = Instant::now();
     let text = loop {
         let text = std::fs::read_to_string(&log).unwrap_or_default();
-        if text.contains("worker: started") || start.elapsed() > Duration::from_secs(5) {
+        if text.contains(last) || start.elapsed() > Duration::from_secs(5) {
             break text;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -93,8 +142,7 @@ fn forwards_to_system32() {
         "attach: winmm.dll proxy loaded",
         &bound,
         "hook kernelbase!CreateFileW: installed at ",
-        "hook kernelbase!CreateFileA: installed at ",
-        "worker: started",
+        last,
     ] {
         assert!(text.contains(want), "shim.log lacks {want:?}:\n{text}");
     }
@@ -114,7 +162,11 @@ fn forwards_to_system32() {
     let text = std::fs::read_to_string(&log).unwrap();
     for want in [
         "bytecode: open ",
-        "patch: bytecode format 9, want 4 or 5, image left untouched",
+        if ws {
+            "tips: refused the image, nothing patched: "
+        } else {
+            "patch: bytecode format 9, want 4 or 5, image left untouched"
+        },
         "bytecode: handing out the untouched original",
         "bytecode: already refused in this process",
     ] {
