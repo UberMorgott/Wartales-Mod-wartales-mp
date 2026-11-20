@@ -386,6 +386,8 @@ struct Ctx {
     base_check: RefFun,
     /// dump `meLock` / `locked`: BasePlayer.lockedWith, Game.getPlayerLocked.
     bp_locked: (RefField, RefType),
+    /// dump `pos`: BasePlayer.x / y, this machine's army on the world map.
+    bp_xy: (RefField, RefField),
     get_locked: RefFun,
     /// `leave`: Place.setLeaveState(leave, forced, onResult) and the callback type.
     leave_state: (RefFun, RefType),
@@ -1538,6 +1540,7 @@ fn plan(code: &Bytecode) -> Result<Ctx> {
             f.findex
         },
         bp_locked: field(code, player_t, "lockedWith")?,
+        bp_xy: (typed(code, player_t, "x", f64_t)?, typed(code, player_t, "y", f64_t)?),
         get_locked: mfn(game_t, "getPlayerLocked", &[game_t, bool_t], arr_t)?,
         leave_state: {
             let t = obj_type(code, "ent.Place")?;
@@ -4402,6 +4405,19 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
     w.a.fld(lk, me, c.bp_locked.0);
     w.a.label("melock_q");
     w.obj_q(lk);
+    w.lit(code, ",\"pos\":");
+    w.a.if_set(me, "has_pos");
+    w.lit(code, "null");
+    w.a.go("pos_end");
+    w.a.label("has_pos");
+    w.lit(code, "[");
+    w.a.fld(fl, me, c.bp_xy.0);
+    w.val(fl);
+    w.lit(code, ",");
+    w.a.fld(fl, me, c.bp_xy.1);
+    w.val(fl);
+    w.lit(code, "]");
+    w.a.label("pos_end");
     w.lit(code, ",\"locked\":");
     w.a.op(Opcode::Bool {
         dst: b,
