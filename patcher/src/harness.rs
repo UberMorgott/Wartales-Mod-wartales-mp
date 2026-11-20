@@ -71,6 +71,7 @@
 //                       (WaitConnexionCoop): its Start = Window.close.
 //       sheet [i]       GameUI.showUnit(getUnits()[i]), default 0.
 //       tree            the open UnitInfo: switchShowLevelTree (level-tree button).
+//       tree <y>        the open UnitInfo: scrollarea.scrollPosY = y (scroll the tree).
 //       choose          the open ChooseUnit: select its first unit with no
 //                       disable reason, validate (Confirm).
 //       tutorial        the open Tutorial: close (Continue, runs its callback).
@@ -397,8 +398,9 @@ struct Ctx {
     state_player: (RefField, RefType),
     /// `welcome`: ui.win.WelcomeMessage and its close (the Start button's call).
     welcome: (RefType, RefFun),
-    /// `tree`: ui.win.UnitInfo and its switchShowLevelTree (the level-tree button).
-    tree: (RefType, RefFun),
+    /// `tree`: ui.win.UnitInfo and its switchShowLevelTree (the level-tree button);
+    /// `tree <y>`: its scrollarea (h2d.Flow) and Flow.set_scrollPosY.
+    tree: (RefType, RefFun, (RefField, RefType), RefFun),
     /// `choose`: ui.win.ChooseUnit.
     cu: Cu,
     /// `snap`: Game.screenshot(path).
@@ -1168,7 +1170,17 @@ fn plan(code: &Bytecode) -> Result<Ctx> {
         },
         tree: {
             let t = obj_type(code, "ui.win.UnitInfo")?;
-            (t, mfn(t, "switchShowLevelTree", &[t], void_t)?)
+            let flow_t = obj_type(code, "h2d.Flow")?;
+            let area = field(code, t, "scrollarea")?;
+            if area.1 != flow_t {
+                bail!("UnitInfo.scrollarea is not an h2d.Flow");
+            }
+            (
+                t,
+                mfn(t, "switchShowLevelTree", &[t], void_t)?,
+                area,
+                mfn(flow_t, "set_scrollPosY", &[flow_t, f64_t], f64_t)?,
+            )
         },
         cu: {
             let t = obj_type(code, "ui.win.ChooseUnit")?;
@@ -2212,6 +2224,7 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
     let cu = r.r(c.cu.t);
     let uinf = r.r(c.cu.uinf_t);
     let uinfo = r.r(c.tree.0);
+    let tflow = r.r(c.tree.2 .1);
     let list2 = r.r(c.arr_t);
     let crw = r.r(c.craft.t);
     let rec = r.r(c.craft.rec_t);
@@ -3092,8 +3105,9 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
     a.go("ack");
     a.label("not_welcome");
 
-    // verb: tree  (the open UnitInfo: switchShowLevelTree, its level-tree button)
-    verb(&mut a, s_tree, "not_tree", None);
+    // verb: tree [y]  (the open UnitInfo: switchShowLevelTree, its level-tree
+    // button; with y: its scrollarea.scrollPosY = y, as the mouse wheel)
+    verb(&mut a, s_tree, "not_tree", Some(k5));
     a.gg(res, s_nowindow);
     a.op(Opcode::Type {
         dst: ty,
@@ -3102,6 +3116,17 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
     a.call(win, find, &[ty]);
     a.if_null(win, "ack");
     a.op(Opcode::SafeCast { dst: uinfo, src: win });
+    a.call(ni, c.parse_int, &[s]);
+    a.if_null(ni, "tree_switch");
+    a.fld(tflow, uinfo, c.tree.2 .0);
+    a.if_null(tflow, "ack");
+    a.op(Opcode::SafeCast { dst: i, src: ni });
+    a.op(Opcode::Null { dst: ni });
+    a.op(Opcode::ToSFloat { dst: fl, src: i });
+    a.call(fl, c.tree.3, &[tflow, fl]);
+    a.gg(res, s_ok);
+    a.go("ack");
+    a.label("tree_switch");
     a.call(void, c.tree.1, &[uinfo]);
     a.gg(res, s_ok);
     a.go("ack");
