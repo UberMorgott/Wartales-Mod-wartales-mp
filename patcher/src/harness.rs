@@ -69,6 +69,8 @@
 //                       the activity's end).
 //       welcome         the loaded co-op game's "Waiting for players"
 //                       (WaitConnexionCoop): its Start = Window.close.
+//       sheet [i]       GameUI.showUnit(getUnits()[i]), default 0.
+//       tree            the open UnitInfo: switchShowLevelTree (level-tree button).
 //       choose          the open ChooseUnit: select its first unit with no
 //                       disable reason, validate (Confirm).
 //       tutorial        the open Tutorial: close (Continue, runs its callback).
@@ -395,6 +397,8 @@ struct Ctx {
     state_player: (RefField, RefType),
     /// `welcome`: ui.win.WelcomeMessage and its close (the Start button's call).
     welcome: (RefType, RefFun),
+    /// `tree`: ui.win.UnitInfo and its switchShowLevelTree (the level-tree button).
+    tree: (RefType, RefFun),
     /// `choose`: ui.win.ChooseUnit.
     cu: Cu,
     /// `snap`: Game.screenshot(path).
@@ -1161,6 +1165,10 @@ fn plan(code: &Bytecode) -> Result<Ctx> {
                 bail!("WaitConnexionCoop is not a ui.Window");
             }
             (t, mfn(win_t, "close", &[win_t], void_t)?)
+        },
+        tree: {
+            let t = obj_type(code, "ui.win.UnitInfo")?;
+            (t, mfn(t, "switchShowLevelTree", &[t], void_t)?)
         },
         cu: {
             let t = obj_type(code, "ui.win.ChooseUnit")?;
@@ -2060,6 +2068,7 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
     let s_inv = gs("inv");
     let s_paths = gs("paths");
     let s_sheet = gs("sheet");
+    let s_tree = gs("tree");
     let s_rest = gs("rest");
     let s_talk = gs("talk");
     let s_put = gs("put ");
@@ -2202,6 +2211,7 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
     let dobj = r.r(c.dynobj_t);
     let cu = r.r(c.cu.t);
     let uinf = r.r(c.cu.uinf_t);
+    let uinfo = r.r(c.tree.0);
     let list2 = r.r(c.arr_t);
     let crw = r.r(c.craft.t);
     let rec = r.r(c.craft.rec_t);
@@ -3082,6 +3092,21 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
     a.go("ack");
     a.label("not_welcome");
 
+    // verb: tree  (the open UnitInfo: switchShowLevelTree, its level-tree button)
+    verb(&mut a, s_tree, "not_tree", None);
+    a.gg(res, s_nowindow);
+    a.op(Opcode::Type {
+        dst: ty,
+        ty: c.tree.0,
+    });
+    a.call(win, find, &[ty]);
+    a.if_null(win, "ack");
+    a.op(Opcode::SafeCast { dst: uinfo, src: win });
+    a.call(void, c.tree.1, &[uinfo]);
+    a.gg(res, s_ok);
+    a.go("ack");
+    a.label("not_tree");
+
     // verb: choose  (the open ChooseUnit: select its first unit with no disable
     // reason, then validate, as a click on it and on Confirm)
     verb(&mut a, s_choose, "not_choose", None);
@@ -3581,7 +3606,8 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
         a.go("ack");
         a.label(next);
     }
-    verb(&mut a, s_sheet, "not_sheet", None);
+    // sheet [i]: getUnits()[i], default 0
+    verb(&mut a, s_sheet, "not_sheet", Some(k6));
     a.gg(res, s_nogame);
     a.gg(gcls, c.game_g);
     a.fld(g, gcls, c.game_inst);
@@ -3596,6 +3622,11 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
     a.if_null(list, "ack");
     a.fld(n, list, c.arr_len);
     a.int(ix, k0);
+    a.call(ni, c.parse_int, &[s]);
+    a.if_null(ni, "sheet_ix");
+    a.op(Opcode::SafeCast { dst: ix, src: ni });
+    a.op(Opcode::Null { dst: ni });
+    a.label("sheet_ix");
     a.jmp(
         Opcode::JSGte {
             a: ix,
