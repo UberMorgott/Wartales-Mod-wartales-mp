@@ -89,6 +89,9 @@ fn attach(inst: HMODULE) {
     }
     // Before the game's entry point opens hlboot.dat.
     crate::bytecode::hook_open();
+    if cfg!(feature = "weaponswap") {
+        return; // the standalone weapon-swap DLL: bytecode patch only, no co-op worker
+    }
     // The thread starts running once the loader lock is released.
     let spawned = std::thread::Builder::new()
         .name("wartales-mp".into())
@@ -106,7 +109,7 @@ extern "system" fn dll_main(inst: HMODULE, reason: u32, _reserved: *mut c_void) 
     if reason == DLL_PROCESS_ATTACH {
         // An unwind out of DllMain would abort the game: swallow it.
         let _ = std::panic::catch_unwind(|| attach(inst));
-    } else if reason == DLL_PROCESS_DETACH {
+    } else if reason == DLL_PROCESS_DETACH && !cfg!(feature = "weaponswap") {
         let _ = std::panic::catch_unwind(crate::gamelog::detach);
     }
     1

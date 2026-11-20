@@ -365,6 +365,10 @@ mod tests {
             }
         }
 
+        // the standalone weapon-swap DLL's entry: same image, refuses a patched one
+        assert!(crate::patch_weapon_set_only(&image).unwrap() == patched);
+        assert!(crate::patch_weapon_set_only(&patched).is_err());
+
         let mut again = read(&patched);
         assert!(plan(&again).is_err());
         patch_weapon_set(&mut again);

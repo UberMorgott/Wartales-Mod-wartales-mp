@@ -1,30 +1,34 @@
 # Builds the one file wartales-mp ships: winmm.dll (Rust crate winmm\, msvc).
 #
-#   .\tools\build.ps1 [-Test]
+#   .\tools\build.ps1 [-Test | -WeaponSwap]
 #
 # Release: dist\winmm.dll, stripped, no packer, and proven free of the harness
 # seam. -Test: the local co-op harness build (cargo feature harness) in
 # dist-test\winmm.dll, for D:\WartalesTest only (tools\harness\setup.ps1);
-# never ship it.
+# never ship it. -WeaponSwap: the standalone weapon-swap winmm.dll (cargo feature
+# weaponswap, winmm\README-weaponswap.md) in dist-weaponswap\winmm.dll.
 
 [CmdletBinding()]
-param([switch]$Test)
+param([switch]$Test, [switch]$WeaponSwap)
 
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $crate = Join-Path $repo 'winmm'
-$out = Join-Path $repo $(if ($Test) { 'dist-test' } else { 'dist' })
+if ($Test -and $WeaponSwap) { throw '-Test and -WeaponSwap do not combine' }
+$out = Join-Path $repo $(if ($Test) { 'dist-test' } elseif ($WeaponSwap) { 'dist-weaponswap' } else { 'dist' })
+$target = if ($Test) { 'target-test' } elseif ($WeaponSwap) { 'target-weaponswap' } else { 'target' }
 
 # Shown by the start-up splash and in wartales-mp.log (modver build stamp).
 $env:WMP_VERSION = (Get-Content -LiteralPath (Join-Path $repo 'VERSION') -Raw).Trim()
 if ($env:WMP_VERSION -notmatch '^[0-9A-Za-z.+-]+$') { throw "bad VERSION '$env:WMP_VERSION'" }
 $env:WARTALES_MP_BUILD = (git -C $repo rev-parse --short=12 HEAD).Trim()
 
-$cargo = @('build', '--release', '--manifest-path', (Join-Path $crate 'Cargo.toml'))
-if ($Test) { $cargo += @('--features', 'harness', '--target-dir', (Join-Path $crate 'target-test')) }
+$cargo = @('build', '--release', '--manifest-path', (Join-Path $crate 'Cargo.toml'), '--target-dir', (Join-Path $crate $target))
+if ($Test) { $cargo += @('--features', 'harness') }
+if ($WeaponSwap) { $cargo += @('--features', 'weaponswap') }
 & cargo @cargo
 if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
-$built = Join-Path $crate ('{0}\release\winmm.dll' -f $(if ($Test) { 'target-test' } else { 'target' }))
+$built = Join-Path $crate "$target\release\winmm.dll"
 
 # Every part of the harness seam reads WARTALES_MP_TEST_INSTANCE or carries
 # WMP_TEST_SEAM; a release file must contain neither (ASCII or UTF-16).

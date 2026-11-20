@@ -13,6 +13,9 @@ crate-type = ["cdylib", "rlib"]
 [features]
 # Local co-op test harness (D:\WartalesTest): never shipped.
 harness = ["wartales-tips/harness"]
+# Standalone weapon-swap winmm.dll (README-weaponswap.md): only the weapon-set
+# pass, no co-op, no network, own %LOCALAPPDATA%\wartales-weaponswap.
+weaponswap = []
 
 [dependencies]
 # The bytecode patcher, called through its Rust API.

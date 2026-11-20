@@ -23,7 +23,11 @@ pub const MAX_VALUE: usize = 512;
 pub fn dir() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
         .map_or_else(std::env::temp_dir, PathBuf::from)
-        .join("wartales-mp")
+        .join(if cfg!(feature = "weaponswap") {
+            "wartales-weaponswap"
+        } else {
+            "wartales-mp"
+        })
 }
 
 /// Rotates the previous log to .1 and opens a fresh one. If the file cannot

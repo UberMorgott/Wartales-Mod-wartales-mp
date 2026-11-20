@@ -267,6 +267,20 @@ pub fn patch_image(image: &[u8]) -> Result<Vec<u8>> {
         harness::patch_harness(&mut code);
         progress_step(before);
     }
+    finish(&code, image.len())
+}
+
+/// Only the weapon-set pass (the standalone weapon-swap DLL, winmm feature
+/// `weaponswap`); fails when it does not match the image.
+pub fn patch_weapon_set_only(image: &[u8]) -> Result<Vec<u8>> {
+    SKIPPED.with(|s| s.borrow_mut().clear());
+    let mut code = Bytecode::deserialize(&mut Cursor::new(image)).context("read bytecode")?;
+    weapon_set::patch_weapon_set(&mut code);
+    finish(&code, image.len())
+}
+
+/// Refuses the image if any pass skipped, else serializes it.
+fn finish(code: &Bytecode, len: usize) -> Result<Vec<u8>> {
     let skipped = SKIPPED.with(|s| std::mem::take(&mut *s.borrow_mut()));
     if !skipped.is_empty() {
         bail!(
@@ -275,7 +289,7 @@ pub fn patch_image(image: &[u8]) -> Result<Vec<u8>> {
             skipped.join("; ")
         );
     }
-    let mut out = Vec::with_capacity(image.len() + 4096);
+    let mut out = Vec::with_capacity(len + 4096);
     code.serialize(&mut out).context("write bytecode")?;
     Ok(out)
 }

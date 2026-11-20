@@ -11,3 +11,5 @@
 # winmm/ (Rust, wartales-mp: the whole winmm.dll)
 /winmm/target/
 /winmm/target-test/
+/dist-weaponswap/
+/winmm/target-weaponswap/

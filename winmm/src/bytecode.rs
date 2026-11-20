@@ -188,9 +188,15 @@ fn prepare(full: &Path, copy: &Path) -> bool {
             *ok
         }
         _ => {
-            crate::splash::begin(); // patching takes seconds before the game has a window
+            // The splash and its failure box are co-op branded; the weapon-swap DLL only logs.
+            let splash = !cfg!(feature = "weaponswap");
+            if splash {
+                crate::splash::begin(); // patching takes seconds before the game has a window
+            }
             let ok = materialise(full, copy);
-            crate::splash::patched(ok);
+            if splash {
+                crate::splash::patched(ok);
+            }
             *prepared = Some((full.to_path_buf(), ok));
             ok
         }
@@ -234,25 +240,34 @@ fn materialise(source: &Path, copy: &Path) -> bool {
         img.len(),
         fnv1a(&img)
     ));
-    match crate::hlpatch::apply(&mut img) {
-        Ok(at) => {
-            for (i, (p, pos)) in crate::hlpatch::PATCHES.iter().zip(at).enumerate() {
-                shim_log(&format!(
-                    "patch {i}: offset {pos} 0x{:02x} -> 0x{:02x}",
-                    p.from, p.to
-                ));
+    // The weapon-swap DLL ships only the weapon-set pass: no co-op needle patches.
+    let weaponswap = cfg!(feature = "weaponswap");
+    if !weaponswap {
+        match crate::hlpatch::apply(&mut img) {
+            Ok(at) => {
+                for (i, (p, pos)) in crate::hlpatch::PATCHES.iter().zip(at).enumerate() {
+                    shim_log(&format!(
+                        "patch {i}: offset {pos} 0x{:02x} -> 0x{:02x}",
+                        p.from, p.to
+                    ));
+                }
+            }
+            Err(e) => {
+                shim_log(&format!("{e}, image left untouched"));
+                return false;
             }
         }
-        Err(e) => {
-            shim_log(&format!("{e}, image left untouched"));
-            return false;
-        }
+        shim_log(&format!(
+            "bytecode: patched image fnv1a {:016x}",
+            fnv1a(&img)
+        ));
     }
-    shim_log(&format!(
-        "bytecode: patched image fnv1a {:016x}",
-        fnv1a(&img)
-    ));
-    let tips = capture_stderr(|| wartales_tips::patch_image(&img));
+    let patch = if weaponswap {
+        wartales_tips::patch_weapon_set_only
+    } else {
+        wartales_tips::patch_image
+    };
+    let tips = capture_stderr(|| patch(&img));
     let img = match tips {
         Ok(out) => {
             shim_log(&format!(

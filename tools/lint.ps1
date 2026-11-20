@@ -7,6 +7,7 @@ $steps = @(
     @('fmt', '--check'),
     @('clippy', '--all-targets', '--', '-D', 'warnings'),
     @('clippy', '--all-targets', '--features', 'harness', '--', '-D', 'warnings'),
+    @('clippy', '--all-targets', '--features', 'weaponswap', '--', '-D', 'warnings'),
     @('deny', 'check')
 )
 Push-Location $crate
