@@ -855,7 +855,7 @@ impl Server {
             }
         }
         let log = &self.opt.log;
-        let host_game = host.map(|h| h.game_id()).unwrap_or_default();
+        let host_game = host.map_or_default(|h| h.game_id());
         if !steam_only.is_empty() {
             logf!(
                 log,

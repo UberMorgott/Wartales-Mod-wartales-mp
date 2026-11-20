@@ -309,12 +309,7 @@ impl Server {
                 Some("no endpoint resolver".into()),
             ),
         };
-        let sdr = self
-            .opt
-            .sdr_status
-            .as_ref()
-            .map(|f| f())
-            .unwrap_or_default();
+        let sdr = self.opt.sdr_status.as_ref().map_or_default(|f| f());
         let punch = self.opt.punch.as_ref().is_some_and(|p| p.ready());
         super::transport::choose_transport(&self.opt.transport, &ep, ep_err.as_deref(), &sdr, punch)
     }

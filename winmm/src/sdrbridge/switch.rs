@@ -127,8 +127,7 @@ impl Wire for Endpoint {
             .lock()
             .unwrap()
             .get_mut(&self.id)
-            .map(|q| q.drain(..).collect())
-            .unwrap_or_default()
+            .map_or_default(|q| q.drain(..).collect())
     }
 
     fn set_lobby_invite(&self, invite: &str) -> bool {
