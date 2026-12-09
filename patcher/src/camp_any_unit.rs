@@ -30,27 +30,45 @@
 // isControllable == isPlayer and nothing changes there. isControllable itself
 // is untouched (battle control, item actions, choosers keep owner checks).
 //
-// Sites are found by the call's debug position (file:line); exactly one call per
-// position and four in all are required, else the pass is skipped (logged).
+// Sites are matched structurally (CampEntryEntity.canDrag, CampWindow.syncReserve's
+// tip/click closures, Camp.removeUnit); exactly one call per site and four in all
+// are required, else the pass is skipped (logged).
 
 use super::*;
 
-/// The gated call sites: (debug file, line).
-const SITES: [(&str, usize); 4] = [
-    ("src/world/camp/CampEntryEntity.hx", 739),
-    ("src/world/camp/CampMode.hx", 115),
-    ("src/world/camp/CampMode.hx", 137),
-    ("src/st/player/Camp.hx", 1338),
+/// Human labels for the four gated call sites, in order: G1..G4.
+const LABELS: [&str; 4] = [
+    "CampEntryEntity.canDrag",
+    "CampWindow.syncReserve tip",
+    "CampWindow.syncReserve click",
+    "Camp.removeUnit",
 ];
 
 struct Plan {
-    /// (function index, op index) per SITES entry, in order.
+    /// (function index, op index) per LABELS entry, in order.
     sites: Vec<(usize, usize)>,
     is_player: RefFun,
 }
 
+fn only_ctrl_call(f: &Function, is_ctrl: RefFun, what: &str) -> Result<usize> {
+    let hits: Vec<usize> = f
+        .ops
+        .iter()
+        .enumerate()
+        .filter_map(|(i, op)| {
+            matches!(op, Opcode::Call1 { fun, .. } if *fun == is_ctrl).then_some(i)
+        })
+        .collect();
+    let [at] = hits[..] else {
+        bail!("{} isControllable calls in {what}, expected 1", hits.len());
+    };
+    Ok(at)
+}
+
 fn plan(code: &Bytecode) -> Result<Plan> {
     let bool_t = prim_type(code, "bool", |t| matches!(t, Type::Bool))?;
+    let void_t = prim_type(code, "void", |t| matches!(t, Type::Void))?;
+    let obj2_t = obj_type(code, "h2d.Object")?;
     let unit_t = obj_type(code, "st.Unit")?;
     let ctrl = method(code, unit_t, "isControllable")?;
     let player = method(code, unit_t, "isPlayer")?;
@@ -61,57 +79,96 @@ fn plan(code: &Bytecode) -> Result<Plan> {
     }
     let is_ctrl = ctrl.findex;
 
-    let files = SITES
-        .iter()
-        .map(|&(file, line)| Ok((debug_file(code, file)?, line)))
-        .collect::<Result<Vec<_>>>()?;
-    let mut hits: Vec<Vec<(usize, usize)>> = vec![Vec::new(); SITES.len()];
-    for (fi, f) in code.functions.iter().enumerate() {
-        let Some(dbg) = &f.debug_info else { continue };
-        for (i, op) in f.ops.iter().enumerate() {
-            if !matches!(op, Opcode::Call1 { fun, .. } if *fun == is_ctrl) {
-                continue;
-            }
-            if let Some(k) = files.iter().position(|&p| dbg.get(i) == Some(&p)) {
-                hits[k].push((fi, i));
-            }
-        }
-    }
-    let mut sites = Vec::new();
-    for (k, h) in hits.iter().enumerate() {
-        let (file, line) = SITES[k];
-        let [site] = h[..] else {
-            bail!(
-                "{} isControllable calls at {file}:{line}, expected 1",
-                h.len()
-            );
-        };
-        sites.push(site);
-    }
+    // G1: CampEntryEntity.canDrag
+    let can_drag = method(
+        code,
+        obj_type(code, "world.camp.CampEntryEntity")?,
+        "canDrag",
+    )?;
+    let g1 = (
+        fun_index(code, can_drag.findex)?,
+        only_ctrl_call(can_drag, is_ctrl, LABELS[0])?,
+    );
 
-    // The two named sites must sit in the functions the brief names.
-    let entry_t = obj_type(code, "world.camp.CampEntryEntity")?;
-    let camp_t = obj_type(code, "st.player.Camp")?;
-    for (k, owner_t, name) in [(0, entry_t, "canDrag"), (3, camp_t, "removeUnit")] {
-        let f = method(code, owner_t, name)?;
-        if code.functions[sites[k].0].findex != f.findex {
-            bail!("{}:{} is not in {name}", SITES[k].0, SITES[k].1);
+    // G2 & G3: CampWindow.syncReserve's reserve thumbnail tip (-> h2d.Object) and click (-> Void) closures
+    let sync_res = method(
+        code,
+        obj_type(code, "world.camp.CampWindow")?,
+        "syncReserve",
+    )?;
+    let (mut tips, mut clicks) = (Vec::new(), Vec::new());
+    let mut seen = Vec::new();
+    for op in &sync_res.ops {
+        let Opcode::InstanceClosure { fun, .. } = op else {
+            continue;
+        };
+        let fi = fun_index(code, *fun)?;
+        if seen.contains(&fi) {
+            continue;
+        }
+        seen.push(fi);
+        let f = &code.functions[fi];
+        let hits: Vec<usize> = f
+            .ops
+            .iter()
+            .enumerate()
+            .filter_map(|(i, o)| {
+                matches!(o, Opcode::Call1 { fun, .. } if *fun == is_ctrl).then_some(i)
+            })
+            .collect();
+        if hits.is_empty() {
+            continue;
+        }
+        let ret = f.t.as_fun(code).map(|t| t.ret);
+        for at in hits {
+            if ret == Some(obj2_t) {
+                tips.push((fi, at));
+            } else if ret == Some(void_t) {
+                clicks.push((fi, at));
+            } else {
+                bail!(
+                    "unexpected isControllable closure fn@{} in syncReserve",
+                    f.findex.0
+                );
+            }
         }
     }
+    let [g2] = tips[..] else {
+        bail!(
+            "{} isControllable calls in {}, expected 1",
+            tips.len(),
+            LABELS[1]
+        );
+    };
+    let [g3] = clicks[..] else {
+        bail!(
+            "{} isControllable calls in {}, expected 1",
+            clicks.len(),
+            LABELS[2]
+        );
+    };
+
+    // G4: Camp.removeUnit
+    let remove_unit = method(code, obj_type(code, "st.player.Camp")?, "removeUnit")?;
+    let g4 = (
+        fun_index(code, remove_unit.findex)?,
+        only_ctrl_call(remove_unit, is_ctrl, LABELS[3])?,
+    );
+
     Ok(Plan {
-        sites,
+        sites: vec![g1, g2, g3, g4],
         is_player: player.findex,
     })
 }
 
 fn apply(code: &mut Bytecode, p: &Plan) {
-    for (&(fi, i), (file, line)) in p.sites.iter().zip(SITES) {
+    for (&(fi, i), label) in p.sites.iter().zip(LABELS) {
         let f = &mut code.functions[fi];
         if let Opcode::Call1 { fun, .. } = &mut f.ops[i] {
             *fun = p.is_player;
         }
         eprintln!(
-            "patched camp any unit fn@{} op {i} ({file}:{line}): isControllable -> isPlayer",
+            "patched camp any unit fn@{} op {i} ({label}): isControllable -> isPlayer",
             f.findex.0
         );
     }

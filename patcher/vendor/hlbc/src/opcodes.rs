@@ -733,6 +733,23 @@ pub enum Opcode {
     },
     /// No-op, useful to mark removed opcodes without breaking jump offsets.
     Nop,
+    /// Prefetch an object or field into cache.
+    Prefetch {
+        value: Reg,
+        field: RefField,
+        // JumpOffset is i32; hlbc-derive 0.7 omits `*` on raw i32 in write().
+        mode: JumpOffset,
+    },
+    /// Inline assembly marker.
+    Asm {
+        mode: JumpOffset,
+        value: JumpOffset,
+        reg: Reg,
+    },
+    /// Exception type global for the preceding Trap.
+    Catch {
+        global: RefGlobal,
+    },
 }
 
 #[cfg(test)]

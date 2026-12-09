@@ -165,7 +165,7 @@ fn forwards_to_system32() {
         if ws {
             "tips: refused the image, nothing patched: "
         } else {
-            "patch: bytecode format 9, want 4 or 5, image left untouched"
+            "patch: bytecode format 9, want 4..=7, image left untouched"
         },
         "bytecode: handing out the untouched original",
         "bytecode: already refused in this process",

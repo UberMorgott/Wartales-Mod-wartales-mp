@@ -138,6 +138,7 @@ pub(crate) fn push_fn(
         findex,
         regs,
         ops,
+        lname: None,
         debug_info: Some(vec![(dbg_file, 1); n]),
         assigns: Some(vec![]),
         parent: None,

@@ -242,8 +242,23 @@ pub(crate) fn base(code: &Bytecode) -> Result<Base> {
         bail!("ping__impl: Ret register is not void");
     }
 
-    // PlaceView check, as Activity.setUnit__impl does it: check(world.$PlaceView, mode)
+    // hl.BaseType.check (used by mirrorWorker / forgeRecv / workSend) and
+    // PlaceView check in Activity.setUnit__impl (check or downcast).
+    let base_t = obj_type(code, "hl.BaseType")?;
+    let check = method(code, base_t, "check")?.findex;
+    want(code, check, "hl.BaseType.check", &[base_t, dyn_t], bool_)?;
+    let downcast = method(code, base_t, "downcast")?.findex;
+    want(
+        code,
+        downcast,
+        "hl.BaseType.downcast",
+        &[base_t, dyn_t],
+        dyn_t,
+    )?;
     let (pv_cls, pv_cls_t) = class_global(code, "world.PlaceView")?;
+    if !is_sub(code, pv_cls_t, base_t) {
+        bail!("world.$PlaceView is not a hl.BaseType");
+    }
     let set_unit = method(code, act_t, "setUnit__impl")?;
     let checks: Vec<RefFun> = set_unit
         .ops
@@ -259,14 +274,14 @@ pub(crate) fn base(code: &Bytecode) -> Result<Base> {
             _ => None,
         })
         .collect();
-    let [check] = checks[..] else {
+    let [pv_check] = checks[..] else {
         bail!(
             "Activity.setUnit__impl: {} PlaceView checks, want 1",
             checks.len()
         );
     };
-    if fname(code, check) != "check" || sig(code, check)?.1 != bool_ {
-        bail!("the PlaceView check is not a Bool check");
+    if pv_check != check && pv_check != downcast {
+        bail!("the PlaceView check is neither BaseType.check nor BaseType.downcast");
     }
 
     let refs_get = proto(code, refs_t, "get")?;
@@ -405,6 +420,11 @@ pub(crate) fn base(code: &Bytecode) -> Result<Base> {
 /// `check(CampMode, mode)`, `for (e in view.entryEntities) switch (e.entry.content) { case Unit(u): ... }`.
 pub(crate) fn camp(code: &Bytecode, b: &Base) -> Result<Camp> {
     let (cls, cls_t) = class_global(code, "world.camp.CampMode")?;
+    let base_t = obj_type(code, "hl.BaseType")?;
+    if !is_sub(code, cls_t, base_t) {
+        bail!("world.camp.$CampMode is not a hl.BaseType");
+    }
+    let downcast = method(code, base_t, "downcast")?.findex;
     let su = method(code, b.act_t, "setUnit__impl")?;
     let rt = |r: Reg| su.regs[r.0 as usize];
     let checks: Vec<RefFun> = su
@@ -415,7 +435,7 @@ pub(crate) fn camp(code: &Bytecode, b: &Base) -> Result<Camp> {
             _ => None,
         })
         .collect();
-    if checks != [b.check] {
+    if !matches!(checks[..], [f] if f == b.check || f == downcast) {
         bail!("Activity.setUnit__impl: no single CampMode check");
     }
     // case Unit(u): the EnumField read into a Unit register, compared with this.unit

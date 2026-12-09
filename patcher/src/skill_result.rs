@@ -58,13 +58,20 @@ fn plan(code: &Bytecode) -> Result<Plan> {
         })
         .filter_map(|r| {
             exec.ops.iter().find_map(|o| match o {
-                Opcode::InstanceClosure { dst, fun, obj: Reg(0) } if *dst == r => Some(*fun),
+                Opcode::InstanceClosure {
+                    dst,
+                    fun,
+                    obj: Reg(0),
+                } if *dst == r => Some(*fun),
                 _ => None,
             })
         })
         .collect();
     let [cb] = cbs[..] else {
-        bail!("executeSkill: expected one battleExecuteSkill callback, found {}", cbs.len());
+        bail!(
+            "executeSkill: expected one battleExecuteSkill callback, found {}",
+            cbs.len()
+        );
     };
     let fi = fun_index(code, cb)?;
     let f = &code.functions[fi];
@@ -75,7 +82,10 @@ fn plan(code: &Bytecode) -> Result<Plan> {
         bail!("skill request callback: not bound to the battle");
     }
     match &f.ops[..] {
-        [.., Opcode::Call2 { fun, arg0: Reg(0), .. }, Opcode::Ret { .. }] if *fun == set_lock => {}
+        [.., Opcode::Call2 {
+            fun, arg0: Reg(0), ..
+        }, Opcode::Ret { .. }]
+            if *fun == set_lock => {}
         _ => bail!("skill request callback: does not end with `set_lockCounter(..); return`"),
     }
     Ok(Plan {

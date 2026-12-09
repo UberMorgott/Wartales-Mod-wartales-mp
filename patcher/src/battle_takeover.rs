@@ -143,17 +143,53 @@ fn apply(code: &mut Bytecode, p: &Plan) {
         f,
         0,
         vec![
-            Opcode::GetThis { dst: g, field: p.unit_game },
-            Opcode::JNull { reg: g, offset: end(1) },
-            Opcode::Field { dst: k, obj: g, field: p.game_auth },
-            Opcode::JFalse { cond: k, offset: end(3) },
-            Opcode::Field { dst: b, obj: g, field: p.game_battle },
-            Opcode::JNull { reg: b, offset: end(5) },
-            Opcode::GetThis { dst: o, field: p.unit_owner },
-            Opcode::JNull { reg: o, offset: end(7) },
-            Opcode::Field { dst: k, obj: o, field: p.bp_connected },
-            Opcode::JTrue { cond: k, offset: end(9) },
-            Opcode::Bool { dst: k, value: ValBool(true) },
+            Opcode::GetThis {
+                dst: g,
+                field: p.unit_game,
+            },
+            Opcode::JNull {
+                reg: g,
+                offset: end(1),
+            },
+            Opcode::Field {
+                dst: k,
+                obj: g,
+                field: p.game_auth,
+            },
+            Opcode::JFalse {
+                cond: k,
+                offset: end(3),
+            },
+            Opcode::Field {
+                dst: b,
+                obj: g,
+                field: p.game_battle,
+            },
+            Opcode::JNull {
+                reg: b,
+                offset: end(5),
+            },
+            Opcode::GetThis {
+                dst: o,
+                field: p.unit_owner,
+            },
+            Opcode::JNull {
+                reg: o,
+                offset: end(7),
+            },
+            Opcode::Field {
+                dst: k,
+                obj: o,
+                field: p.bp_connected,
+            },
+            Opcode::JTrue {
+                cond: k,
+                offset: end(9),
+            },
+            Opcode::Bool {
+                dst: k,
+                value: ValBool(true),
+            },
             Opcode::Ret { ret: k },
         ],
     );
@@ -170,13 +206,37 @@ fn apply(code: &mut Bytecode, p: &Plan) {
         f,
         p.mount_at,
         vec![
-            Opcode::JNull { reg: x, offset: to(7, 0) },
-            Opcode::Field { dst: g, obj: x, field: p.bp_game },
-            Opcode::JNull { reg: g, offset: to(7, 2) },
-            Opcode::Field { dst: k, obj: g, field: p.game_auth },
-            Opcode::JFalse { cond: k, offset: to(7, 4) },
-            Opcode::Field { dst: k, obj: x, field: p.bp_connected },
-            Opcode::JFalse { cond: k, offset: to(8, 6) },
+            Opcode::JNull {
+                reg: x,
+                offset: to(7, 0),
+            },
+            Opcode::Field {
+                dst: g,
+                obj: x,
+                field: p.bp_game,
+            },
+            Opcode::JNull {
+                reg: g,
+                offset: to(7, 2),
+            },
+            Opcode::Field {
+                dst: k,
+                obj: g,
+                field: p.game_auth,
+            },
+            Opcode::JFalse {
+                cond: k,
+                offset: to(7, 4),
+            },
+            Opcode::Field {
+                dst: k,
+                obj: x,
+                field: p.bp_connected,
+            },
+            Opcode::JFalse {
+                cond: k,
+                offset: to(8, 6),
+            },
         ],
     );
     eprintln!(
@@ -227,7 +287,12 @@ mod tests {
         let at = p.mount_at;
         assert_eq!(b.ops.len(), a.ops.len() + 7);
         for i in [0, 2, 4] {
-            assert_eq!(jump_targets(b, at + i), [at + 7], "canPlayMount op {}", at + i);
+            assert_eq!(
+                jump_targets(b, at + i),
+                [at + 7],
+                "canPlayMount op {}",
+                at + i
+            );
         }
         assert_eq!(jump_targets(b, at + 6), [at + 8]);
         assert!(matches!(b.ops[at + 7], Opcode::JNotEq { .. }));

@@ -51,7 +51,6 @@ struct Plan {
     ui_t: RefType,
     ui_unit: (RefField, RefType),
     in_troop: RefFun,
-    in_troop_t: RefType,
     w_close: RefField,
     bool_: RefType,
     i32_: RefType,
@@ -141,10 +140,9 @@ fn plan(code: &Bytecode) -> Result<Plan> {
         bail!("UnitInfo.unit is not an st.Unit");
     }
     let in_troop = method(code, unit_t, "isInTroop")?.findex;
-    let in_troop_t = match sig(code, in_troop)? {
-        (a, r) if a == [unit_t] && matches!(code.types[r.0], Type::Null(x) if x == bool_) => r,
-        _ => bail!("unexpected Unit.isInTroop signature"),
-    };
+    if sig(code, in_troop)? != (vec![unit_t], bool_) {
+        bail!("unexpected Unit.isInTroop signature");
+    }
     let w_close = slot(code, win_t, "close")?;
     Ok(Plan {
         h_fi,
@@ -165,7 +163,6 @@ fn plan(code: &Bytecode) -> Result<Plan> {
         ui_t,
         ui_unit,
         in_troop,
-        in_troop_t,
         w_close,
         bool_,
         i32_,
@@ -207,13 +204,7 @@ fn add_recruit(code: &mut Bytecode, p: &Plan) -> Result<RefFun> {
         r.r(p.dyn_t),
         r.r(p.win_t),
     );
-    let (uc, b, ui, un, nb) = (
-        r.r(p.ui_cls.1),
-        r.r(p.bool_),
-        r.r(p.ui_t),
-        r.r(p.ui_unit.1),
-        r.r(p.in_troop_t),
-    );
+    let (uc, b, ui, un) = (r.r(p.ui_cls.1), r.r(p.bool_), r.r(p.ui_t), r.r(p.ui_unit.1));
     let mut a = Asm::new();
     a.jmp(
         Opcode::JNull {
@@ -317,7 +308,7 @@ fn add_recruit(code: &mut Bytecode, p: &Plan) -> Result<RefFun> {
         arg1: w,
     });
     a.jmp(Opcode::JFalse { cond: b, offset: 0 }, "win");
-    // guard 3: the sheet of a unit outside the troop (isInTroop null or false)
+    // guard 3: the sheet of a unit outside the troop (!isInTroop())
     a.op(Opcode::UnsafeCast { dst: ui, src: w });
     a.op(Opcode::Field {
         dst: un,
@@ -326,14 +317,11 @@ fn add_recruit(code: &mut Bytecode, p: &Plan) -> Result<RefFun> {
     });
     a.jmp(Opcode::JNull { reg: un, offset: 0 }, "win");
     a.op(Opcode::Call1 {
-        dst: nb,
+        dst: b,
         fun: p.in_troop,
         arg0: un,
     });
-    a.jmp(Opcode::JNull { reg: nb, offset: 0 }, "close");
-    a.op(Opcode::SafeCast { dst: b, src: nb });
     a.jmp(Opcode::JTrue { cond: b, offset: 0 }, "win");
-    a.label("close");
     a.op(Opcode::CallMethod {
         dst: v,
         field: p.w_close,
@@ -474,6 +462,7 @@ mod tests {
         let other_w = c.obj(&[]);
         c.key_set(&other_w, "cls".into(), V::S("x".into()));
         let unit = c.obj(&[]);
+        c.key_set(&unit, "troop".into(), V::B(false));
         let sheet = c.obj(&[(p.ui_unit.0, unit.clone())]);
         c.key_set(&sheet, "cls".into(), V::S("ui".into()));
         let wins = c.arr(p.a_len, p.a_raw.0, vec![other_w, sheet.clone()]);

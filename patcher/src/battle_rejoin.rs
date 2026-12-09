@@ -417,7 +417,13 @@ fn add_rejoin(code: &mut Bytecode, p: &Plan) -> Result<RefFun> {
         src: prev,
     };
     a.op(reset.clone());
-    a.jmp(Opcode::JFalse { cond: ok, offset: 0 }, "end");
+    a.jmp(
+        Opcode::JFalse {
+            cond: ok,
+            offset: 0,
+        },
+        "end",
+    );
     a.op(Opcode::GetGlobal {
         dst: txt,
         global: log,
@@ -530,14 +536,21 @@ mod tests {
         let nf = orig.functions.len();
         assert_eq!(back.functions.len(), nf + 1);
         for (i, (a, b)) in orig.functions.iter().zip(&back.functions).enumerate() {
-            assert_eq!(same(a, b), i != p.join_fi && i != p.enter_fi, "function #{i}");
+            assert_eq!(
+                same(a, b),
+                i != p.join_fi && i != p.enter_fi,
+                "function #{i}"
+            );
         }
         let (a, b) = (&orig.functions[p.enter_fi], &back.functions[p.enter_fi]);
         shifted(a, b, p.enter_at, 2);
         check_types(&back, b, p.enter_at..p.enter_at + 2);
         check_flow(b);
         // The new guard jumps where the isAuth guard does.
-        assert_eq!(jump_targets(b, p.enter_at + 1), jump_targets(b, p.enter_at - 1));
+        assert_eq!(
+            jump_targets(b, p.enter_at + 1),
+            jump_targets(b, p.enter_at - 1)
+        );
         let f = &back.functions[nf];
         check_types(&back, f, 0..f.ops.len());
         check_flow(f);

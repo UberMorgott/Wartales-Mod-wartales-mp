@@ -68,27 +68,35 @@ fn plan(code: &Bytecode) -> Result<Plan> {
     let unit = Reg(2);
     let weapon = method(code, unit_t, "getCurrentEquippedWeapon")?.findex;
 
-    let calls: Vec<usize> = f
+    let calls: Vec<(usize, Reg, Reg)> = f
         .ops
         .iter()
         .enumerate()
         .filter_map(|(i, op)| match op {
-            Opcode::Call2 { fun, arg0, .. } if *fun == weapon && *arg0 == unit => Some(i),
+            Opcode::Call3 {
+                fun,
+                arg0,
+                arg1,
+                arg2,
+                ..
+            } if *fun == weapon && *arg0 == unit => Some((i, *arg1, *arg2)),
             _ => None,
         })
         .collect();
-    let [c] = calls[..] else {
+    let [(c, arg1, arg2)] = calls[..] else {
         bail!(
             "getHelpers: {} u.getCurrentEquippedWeapon calls, want 1",
             calls.len()
         );
     };
-    if c < 3 {
+    if c < 4 {
         bail!("getHelpers: getCurrentEquippedWeapon call too early");
     }
-    let at = c - 2;
-    if !matches!(f.ops[c - 1], Opcode::Bool { .. }) {
-        bail!("getHelpers: no Bool argument before getCurrentEquippedWeapon");
+    let at = c - 3;
+    if !matches!(f.ops[c - 2], Opcode::Bool { dst, .. } if dst == arg1)
+        || !matches!(f.ops[c - 1], Opcode::Null { dst } if dst == arg2)
+    {
+        bail!("getHelpers: unexpected arguments before getCurrentEquippedWeapon");
     }
     // The `sk.id != "Inhalation"` test right before the block gives its end.
     let Opcode::JNotEq { offset, .. } = f.ops[at - 1] else {
@@ -195,7 +203,7 @@ mod tests {
         .findex;
         assert!(b.ops[at..end]
             .iter()
-            .any(|op| matches!(op, Opcode::Call2 { fun, arg0: Reg(2), .. } if *fun == weapon)));
+            .any(|op| matches!(op, Opcode::Call3 { fun, arg0: Reg(2), .. } if *fun == weapon)));
 
         let mut again = read(&patched);
         assert!(plan(&again).is_err());

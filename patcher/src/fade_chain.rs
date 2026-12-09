@@ -274,6 +274,7 @@ fn apply(code: &mut Bytecode, p: Plan) -> Result<RefFun> {
         constructs: vec![EnumConstruct {
             name: RefString(0),
             params: vec![p.on_end.1, p.fp_t, p.game_t],
+            pnames: vec![],
         }],
     });
     let cap_t = RefType(code.types.len() - 1);

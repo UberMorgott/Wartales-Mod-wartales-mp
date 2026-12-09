@@ -161,12 +161,21 @@ fn regs_mut(op: &mut Opcode) -> Option<Vec<&mut Reg>> {
 /// is2HWeaponUser()`) reads back the active weapon, so the slot shows it and
 /// `localEquipSlot` passes it as `prev` (its bar skill gets removed). With mixed
 /// sets the active one can be 1H: the getter then returns `left` instead.
-fn plan_getter(code: &Bytecode, unit_t: RefType, ges: &Function) -> Result<Getter> {
-    let is2h = method(code, unit_t, "is2HWeaponUser")?.findex;
+fn plan_getter(code: &Bytecode, unit_t: RefType, ucd_t: RefType, ges: &Function) -> Result<Getter> {
+    let is2h_p = obj(code, ucd_t)?
+        .protos
+        .iter()
+        .find(|p| s(code, p.name) == "is2HWeaponUser")
+        .context("UnitClassData.is2HWeaponUser proto not found")?;
+    let is2h_slot = RefField(
+        usize::try_from(is2h_p.pindex).context("UnitClassData.is2HWeaponUser is not virtual")?,
+    );
     let at = ges
         .ops
         .iter()
-        .position(|o| matches!(o, Opcode::Call1 { fun, .. } if *fun == is2h))
+        .position(|o| {
+            matches!(o, Opcode::CallThis { field, args, .. } if *field == is2h_slot && args.is_empty())
+        })
         .context("getEquipSlots: is2HWeaponUser call not found")?;
     let fun = ges.ops[at..]
         .iter()
@@ -194,14 +203,18 @@ fn plan_getter(code: &Bytecode, unit_t: RefType, ges: &Function) -> Result<Gette
 
 fn plan(code: &Bytecode) -> Result<Plan> {
     let unit_t = obj_type(code, "st.Unit")?;
-    let f = method(code, unit_t, "getEquipSlots")?;
+    let ucd_t = obj_type(code, "st.unit.UnitClassData")?;
+    let f = method(code, ucd_t, "getEquipSlots")?;
     let fi = fun_index(code, f.findex)?;
     let (weapon, _) = field(code, unit_t, "weapon")?;
     let (secondary, _) = field(code, unit_t, "secondaryWeapon")?;
     let mut sites = Vec::new();
     for (i, w) in f.ops.windows(2).enumerate() {
-        if let [Opcode::GetThis { dst, field }, Opcode::JNull { reg, .. }] = w {
-            if dst == reg && (*field == weapon || *field == secondary) {
+        if let [Opcode::Field { dst, obj, field }, Opcode::JNull { reg, .. }] = w {
+            if dst == reg
+                && f.regs[obj.0 as usize] == unit_t
+                && (*field == weapon || *field == secondary)
+            {
                 sites.push(i + 1);
             }
         }
@@ -211,7 +224,7 @@ fn plan(code: &Bytecode) -> Result<Plan> {
             fi,
             sites,
             unequip: plan_unequip(code)?,
-            getter: plan_getter(code, unit_t, f)?,
+            getter: plan_getter(code, unit_t, ucd_t, f)?,
         }),
         0 => bail!("getEquipSlots: already applied or changed"),
         n => bail!("getEquipSlots: {n} weapon null checks, want 4"),

@@ -61,6 +61,10 @@ pub enum Error {
 pub struct Bytecode {
     /// Bytecode format version
     pub version: u8,
+    /// Build ID hash
+    ///
+    /// *Since bytecode v7*
+    pub build_id: Option<[u8; 16]>,
     /// Program entrypoint
     pub entrypoint: RefFun,
     /// i32 constant pool
@@ -127,6 +131,7 @@ impl Default for Bytecode {
     fn default() -> Self {
         Self {
             version: 5,
+            build_id: None,
             entrypoint: Default::default(),
             ints: vec![],
             floats: vec![],

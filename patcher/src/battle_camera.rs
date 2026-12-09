@@ -37,6 +37,9 @@ const OPEN_DISTANCE: f64 = 40.0;
 /// Ops of the dragMode switch in updateCamera.
 struct Pan {
     fi: usize,
+    bool_t: RefType,
+    /// The `Switch` on `dragMode`.
+    sw: usize,
     /// First op of the None/DragUnit case (keyboard + edge pan).
     pan: usize,
     /// The Rotate case's closing `JAlways -> end`.
@@ -53,6 +56,7 @@ struct Pan {
 
 fn drag_switch(code: &Bytecode) -> Result<Pan> {
     let battle_t = obj_type(code, "battle.Battle")?;
+    let bool_t = prim_type(code, "bool", |t| matches!(t, Type::Bool))?;
     let f = method(code, battle_t, "updateCamera")?;
     let fi = fun_index(code, f.findex)?;
     let (drag, drag_t) = field(code, battle_t, "dragMode")?;
@@ -149,11 +153,16 @@ fn drag_switch(code: &Bytecode) -> Result<Pan> {
     if !speed_store {
         bail!("updateCamera: drag block does not end with targetFollowSpeed = CameraSpeedInstant");
     }
+    if (0..o.len()).any(|i| jump_targets(f, i).contains(&sw)) {
+        bail!("updateCamera: a jump lands on the dragMode switch");
+    }
     if (0..o.len()).any(|i| jump_targets(f, i).contains(&fast)) {
         bail!("updateCamera: a jump lands on the CameraSpeedInstant store");
     }
     Ok(Pan {
         fi,
+        bool_t,
+        sw,
         pan,
         rot_end,
         edge: e + 3,
@@ -166,6 +175,7 @@ fn drag_switch(code: &Bytecode) -> Result<Pan> {
 fn apply_pan(code: &mut Bytecode, p: &Pan) {
     let one = int_const(code, 1);
     let f = &mut code.functions[p.fi];
+    let did_rot = new_reg(f, p.bool_t);
     let (Opcode::Int { dst: t, .. }, Opcode::EnumIndex { dst: v, .. }) =
         (f.ops[p.edge].clone(), f.ops[p.edge - 1].clone())
     else {
@@ -181,7 +191,17 @@ fn apply_pan(code: &mut Bytecode, p: &Pan) {
         offset: (p.after - p.fast) as i32,
     });
     insert_ops(f, p.fast, guard);
-    // Edge guard (it sits after the pan start), then the Label at the pan start.
+    // Rotate case sets did_rot = true before looping back to the switch header
+    // (a structured loop whose Label dominates Rotate, as the SSA JIT requires).
+    insert_ops(
+        f,
+        p.rot_end,
+        vec![Opcode::Bool {
+            dst: did_rot,
+            value: hlbc::types::ValBool(true),
+        }],
+    );
+    // Edge guard (it sits after the pan start).
     // The JEq lands at edge + 1 and jumps to the shifted skip (skip + 2).
     insert_ops(
         f,
@@ -195,15 +215,31 @@ fn apply_pan(code: &mut Bytecode, p: &Pan) {
             },
         ],
     );
-    insert_ops(f, p.pan, vec![Opcode::Label]);
-    let rot_end = p.rot_end + 3; // the inserts above it: Label + edge guard
+    // Loop header before Switch: did_rot = false; Label; if (did_rot) goto pan.
+    insert_ops(
+        f,
+        p.sw,
+        vec![
+            Opcode::Bool {
+                dst: did_rot,
+                value: hlbc::types::ValBool(false),
+            },
+            Opcode::Label,
+            Opcode::JTrue {
+                cond: did_rot,
+                offset: (p.pan - p.sw) as i32,
+            },
+        ],
+    );
+    let sw_label = p.sw + 1;
+    let rot_end = p.rot_end + 6; // +3 before sw, +2 edge guard, +1 did_rot=true
     let Opcode::JAlways { offset } = &mut f.ops[rot_end] else {
         unreachable!()
     };
-    *offset = p.pan as i32 - rot_end as i32 - 1;
+    *offset = sw_label as i32 - rot_end as i32 - 1;
     eprintln!(
         "patched battle camera fn@{}: keyboard pan while rotating (op {} -> {}), no edge scroll during rotate, no CameraSpeedInstant during rotate (op {})",
-        f.findex.0, p.rot_end, p.pan, p.fast
+        f.findex.0, p.rot_end, p.sw, p.fast
     );
 }
 
@@ -415,11 +451,12 @@ mod tests {
         let slide = field_of_virtual(code, prefs_t, "battleCameraSlideBorder")
             .unwrap()
             .0;
-        let exit = jump_targets(b, p.pan + 1)[0];
-        let mv = (p.pan..exit)
+        let pan = p.pan + 3;
+        let exit = jump_targets(b, pan)[0];
+        let mv = (pan..exit)
             .find(|&i| matches!(b.ops[i], Opcode::New { .. }))
             .unwrap();
-        let key_globals: Vec<RefGlobal> = (p.pan..exit)
+        let key_globals: Vec<RefGlobal> = (pan..exit)
             .filter_map(|i| match (&b.ops[i], &b.ops[i + 1]) {
                 (Opcode::GetGlobal { global, .. }, Opcode::Call1 { fun, .. })
                     if fname(code, *fun) == "isDown" =>
@@ -457,7 +494,7 @@ mod tests {
         let mut r = vec![V::Null; b.regs.len()];
         r[0] = this;
         r[4] = V::B(true);
-        let stop = s.span(b.findex, &mut r, p.pan, &[mv, exit]);
+        let stop = s.span(b.findex, &mut r, pan, &[mv, exit]);
         (stop == mv).then(|| (f(&r[3]), f(&r[9])))
     }
 
@@ -563,7 +600,7 @@ mod tests {
         let back = read(&patched);
 
         assert_eq!(back.types, orig.types);
-        let changed = [(p.fi, 8, 0), (wp.0, 0, 0), (op.0, 3, 1)];
+        let changed = [(p.fi, 11, 1), (wp.0, 0, 0), (op.0, 3, 1)];
         for (i, (a, b)) in orig.functions.iter().zip(&back.functions).enumerate() {
             match changed.iter().find(|c| c.0 == i) {
                 Some(&(_, ops, regs)) => {
@@ -578,19 +615,16 @@ mod tests {
         }
 
         let b = &back.functions[p.fi];
-        assert!(matches!(b.ops[p.pan], Opcode::Label));
-        assert_eq!(jump_targets(b, p.rot_end + 3), [p.pan]);
-        let sw = (0..p.pan)
-            .rev()
-            .find(|&i| matches!(b.ops[i], Opcode::Switch { .. }))
-            .unwrap();
-        assert_eq!(jump_targets(b, sw)[0], p.pan + 1);
-        // After the Label (+1): Int at edge + 1, JEq at edge + 2 -> skip (+3).
-        assert_eq!(jump_targets(b, p.edge + 2), [p.skip + 3]);
-        check_types(&back, b, p.edge + 1..p.edge + 3);
-        // After Label + edge guard (+3): 5 guard ops at fast + 3, JEq -> after (+8).
-        assert_eq!(jump_targets(b, p.fast + 7), [p.after + 8]);
-        check_types(&back, b, p.fast + 3..p.fast + 8);
+        assert!(matches!(b.ops[p.sw + 1], Opcode::Label));
+        assert_eq!(jump_targets(b, p.sw + 2), [p.pan + 3]);
+        assert_eq!(jump_targets(b, p.rot_end + 6), [p.sw + 1]);
+        assert_eq!(jump_targets(b, p.sw + 3)[0], p.pan + 3);
+        // After the 3-op loop header (+3): Int at edge + 3, JEq at edge + 4 -> skip (+5).
+        assert_eq!(jump_targets(b, p.edge + 4), [p.skip + 5]);
+        check_types(&back, b, p.edge + 3..p.edge + 5);
+        // After header + edge guard + did_rot=true (+6): 5 guard ops at fast + 6, JEq -> after (+11).
+        assert_eq!(jump_targets(b, p.fast + 10), [p.after + 11]);
+        check_types(&back, b, p.fast + 6..p.fast + 11);
         let (fi, w) = wp;
         let fl = |i: usize| match back.functions[fi].ops[i] {
             Opcode::Float { ptr, .. } => back.floats[ptr.0],
@@ -659,7 +693,8 @@ mod tests {
         let konst = s.c.obj(&[(value_f, V::F(40.0))]);
         s.c.put("in", "const", konst);
         let cam = s.c.obj(&[(tfs_f, V::F(7.0))]);
-        let state = s.c.obj(&[(field(code, state_t, "camera").unwrap().0, cam.clone())]);
+        let state =
+            s.c.obj(&[(field(code, state_t, "camera").unwrap().0, cam.clone())]);
         let drag = s.c.enm(mode, vec![]);
         let this = s.c.obj(&[
             (state_f, state),
@@ -667,7 +702,7 @@ mod tests {
         ]);
         let mut r = vec![V::Null; b.regs.len()];
         r[0] = this;
-        let (start, stop) = (p.fast + 3, p.after + 8);
+        let (start, stop) = (p.fast + 6, p.after + 11);
         assert_eq!(s.span(b.findex, &mut r, start, &[stop]), stop);
         f(&s.c.get(&cam, tfs_f))
     }
@@ -684,7 +719,11 @@ mod tests {
         let (none, rotate, pan, drag_unit) = (0, 1, 2, 3);
         assert_eq!(follow_speed_run(&orig, &code, &p, rotate), 7.0);
         for mode in [none, pan, drag_unit] {
-            assert_eq!(follow_speed_run(&orig, &code, &p, mode), 40.0, "mode {mode}");
+            assert_eq!(
+                follow_speed_run(&orig, &code, &p, mode),
+                40.0,
+                "mode {mode}"
+            );
         }
     }
 

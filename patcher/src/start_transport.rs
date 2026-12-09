@@ -198,9 +198,14 @@ fn plan(code: &Bytecode) -> Result<Plan> {
 
 fn apply(code: &mut Bytecode, p: Plan) {
     let f = &mut code.functions[p.setup_fi];
-    let Opcode::JFalse { offset, .. } = f.ops[1] else { unreachable!() };
+    let Opcode::JFalse { offset, .. } = f.ops[1] else {
+        unreachable!()
+    };
     f.ops[1] = Opcode::JAlways { offset };
-    eprintln!("patched start transport fn@{} op 1: the host always asks instance/get", f.findex.0);
+    eprintln!(
+        "patched start transport fn@{} op 1: the host always asks instance/get",
+        f.findex.0
+    );
     let steam = int_const(code, p.steam);
     let unknown = int_const(code, p.unknown);
     let f = &mut code.functions[p.fi];
@@ -296,17 +301,24 @@ mod tests {
         let back = read(&patched);
         for (i, (a, b)) in orig.functions.iter().zip(&back.functions).enumerate() {
             let same = format!("{:?}", a.ops) == format!("{:?}", b.ops) && a.regs == b.regs;
-            assert_eq!(same, i != fi && i != setup, "function #{i} (fn@{})", a.findex.0);
+            assert_eq!(
+                same,
+                i != fi && i != setup,
+                "function #{i} (fn@{})",
+                a.findex.0
+            );
         }
         // setupPlatform: only the isSteamOnly jump, same target.
         let (a, b) = (&orig.functions[setup], &back.functions[setup]);
-        let (Opcode::JFalse { offset: o1, .. }, Opcode::JAlways { offset: o2 }) = (&a.ops[1], &b.ops[1])
+        let (Opcode::JFalse { offset: o1, .. }, Opcode::JAlways { offset: o2 }) =
+            (&a.ops[1], &b.ops[1])
         else {
             panic!("isSteamOnly jump");
         };
         assert_eq!(o1, o2);
         assert_eq!(a.ops.len(), b.ops.len());
-        assert!((0..a.ops.len()).all(|k| k == 1 || format!("{:?}", a.ops[k]) == format!("{:?}", b.ops[k])));
+        assert!((0..a.ops.len())
+            .all(|k| k == 1 || format!("{:?}", a.ops[k]) == format!("{:?}", b.ops[k])));
         let (a, b) = (&orig.functions[fi], &back.functions[fi]);
         let n = b.ops.len() - a.ops.len();
         assert_eq!(n, 11);

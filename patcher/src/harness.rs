@@ -497,13 +497,14 @@ struct WSet {
     content_arr: (RefField, RefType),
     pick_single: RefEnumConstruct,
     pick_select: RefField,
-    /// Unit.netEquipSlot(slot, prev, item, keep, onResult) and its onResult type;
+    /// Unit.netEquipSlot(slot, prev, item, keep, [extra: String,] onResult), its onResult type,
+    /// and whether the rev 49727+ optional String argument is present before onResult;
     /// PlayerInventory.addItem(inv, item, ref count) (abstract, static) and its ref type.
-    net_equip: (RefFun, RefType),
+    net_equip: (RefFun, RefType, bool),
     add_item: (RefFun, RefType),
     drop: RefFun,
     learn: RefFun,
-    slots: RefFun,
+    slots: (RefFun, Option<(RefType, RefType)>),
     slot_t: RefType,
     ident: RefField,
     get: (RefField, RefType),
@@ -535,8 +536,8 @@ struct Shield {
     scene_ctx: (RefField, RefType),
     sync: RefFun,
     stats: (RefField, RefType),
-    taken: RefField,
-    reduce: RefField,
+    taken: RefFun,
+    reduce: RefFun,
 }
 
 /// The open LockPick / NinePuzzle window (`activity` field each), Window.windowRoot,
@@ -1211,12 +1212,12 @@ fn plan(code: &Bytecode) -> Result<Ctx> {
             if !matches!(code.types[nb.0], Type::Null(x) if x == bool_t) {
                 bail!("playerGoto: 4th arg is not a Null<Bool>");
             }
-            (mfn(ctrl_t, "playerGoto", &[ctrl_t, f64_t, f64_t, nb], void_t)?, nb)
+            (
+                mfn(ctrl_t, "playerGoto", &[ctrl_t, f64_t, f64_t, nb], void_t)?,
+                nb,
+            )
         },
-        steam_ach_fi: fun_index(
-            code,
-            sfn("steam.$Api", "setAchievement", &[str_t], bool_t)?,
-        )?,
+        steam_ach_fi: fun_index(code, sfn("steam.$Api", "setAchievement", &[str_t], bool_t)?)?,
         cu: {
             let t = obj_type(code, "ui.win.ChooseUnit")?;
             let uinf_t = obj_type(code, "ui.win.UInf")?;
@@ -1255,7 +1256,12 @@ fn plan(code: &Bytecode) -> Result<Ctx> {
                     }
                     e.0
                 },
-                allow: typed(code, obj_type(code, "ui.comp.SkillSlot")?, "allowDrag", bool_t)?,
+                allow: typed(
+                    code,
+                    obj_type(code, "ui.comp.SkillSlot")?,
+                    "allowDrag",
+                    bool_t,
+                )?,
                 slot_t: obj_type(code, "ui.comp.SkillSlot")?,
             }
         },
@@ -1540,7 +1546,10 @@ fn plan(code: &Bytecode) -> Result<Ctx> {
             f.findex
         },
         bp_locked: field(code, player_t, "lockedWith")?,
-        bp_xy: (typed(code, player_t, "x", f64_t)?, typed(code, player_t, "y", f64_t)?),
+        bp_xy: (
+            typed(code, player_t, "x", f64_t)?,
+            typed(code, player_t, "y", f64_t)?,
+        ),
         get_locked: mfn(game_t, "getPlayerLocked", &[game_t, bool_t], arr_t)?,
         leave_state: {
             let t = obj_type(code, "ent.Place")?;
@@ -1611,10 +1620,19 @@ fn plan(code: &Bytecode) -> Result<Ctx> {
         wset: {
             let item_t = obj_type(code, "st.Item")?;
             let slots = method(code, unit_t, "getEquipSlots")?;
-            let (_, ret) = sig(code, slots.findex)?;
+            let (sa, ret) = sig(code, slots.findex)?;
             if ret != arr_t {
                 bail!("getEquipSlots: not an ArrayObj");
             }
+            let slots_extra = match sa.as_slice() {
+                [a] if *a == unit_t => None,
+                [a, b, c]
+                    if *a == unit_t && matches!(code.types[c.0], Type::Ref(x) if x == bool_t) =>
+                {
+                    Some((*b, *c))
+                }
+                _ => bail!("getEquipSlots: unexpected signature"),
+            };
             // the slot virtual: autoUnequip's third argument
             let au = static_fn(code, "ui.comp.$ItemSlot", "autoUnequip")?;
             let slot_t = *fun_args(code, au).get(2).context("autoUnequip: no slot")?;
@@ -1632,11 +1650,17 @@ fn plan(code: &Bytecode) -> Result<Ctx> {
             }
             let neq = method(code, unit_t, "netEquipSlot")?;
             let na = fun_args(code, neq);
-            if na.len() != 6 || na[..4] != [unit_t, str_t, item_t, item_t] {
-                bail!("Unit.netEquipSlot: unexpected signature");
-            }
+            let (neq_extra_str, neq_cb) = match na.len() {
+                6 if na[..4] == [unit_t, str_t, item_t, item_t] => (false, na[5]),
+                7 if na[..4] == [unit_t, str_t, item_t, item_t] && na[5] == str_t => (true, na[6]),
+                _ => bail!("Unit.netEquipSlot: unexpected signature"),
+            };
             // UnitInfo's equip-slot drop callback: addItem(me.inventory, item, ref 0)
-            let add = static_fn(code, "st.player._PlayerInventory.$PlayerInventory_Impl_", "addItem")?;
+            let add = static_fn(
+                code,
+                "st.player._PlayerInventory.$PlayerInventory_Impl_",
+                "addItem",
+            )?;
             let aa = fun_args(code, add);
             if aa.len() != 3 || aa[..2] != [inv_t, item_t] {
                 bail!("PlayerInventory.addItem: unexpected signature");
@@ -1658,7 +1682,7 @@ fn plan(code: &Bytecode) -> Result<Ctx> {
                 content_arr: field(code, content.1, "array")?,
                 pick_single: RefEnumConstruct(ps),
                 pick_select: typed(code, pick.1, "select", bool_t)?,
-                net_equip: (neq.findex, na[5]),
+                net_equip: (neq.findex, neq_cb, neq_extra_str),
                 add_item: (add.findex, aa[2]),
                 drop: mfn(
                     player_t,
@@ -1667,7 +1691,7 @@ fn plan(code: &Bytecode) -> Result<Ctx> {
                     bool_t,
                 )?,
                 learn: mfn(unit_t, "learnSkill", &[unit_t, str_t], void_t)?,
-                slots: slots.findex,
+                slots: (slots.findex, slots_extra),
                 slot_t,
                 ident: ident.0,
                 get: (get.0, get.1),
@@ -1710,8 +1734,8 @@ fn plan(code: &Bytecode) -> Result<Ctx> {
                 scene_ctx,
                 sync: mfn(bars.1, "sync", &[bars.1, scene_ctx.1], void_t)?,
                 stats,
-                taken: typed(code, stats.1, "damageTakenPercent", i32_t)?,
-                reduce: typed(code, stats.1, "damageReducePercent", i32_t)?,
+                taken: mfn(stats.1, "get_damageTakenPercent", &[stats.1], i32_t)?,
+                reduce: mfn(stats.1, "get_damageReducePercent", &[stats.1], i32_t)?,
             }
         },
     })
@@ -2051,7 +2075,14 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
         a.call(v, c.wset.add_item.0, &[inv, Reg(0), rn]);
         a.label("ret");
         a.op(Opcode::Ret { ret: v });
-        push_fn(code, vec![c.wset.item_t, c.bool_t], c.void_t, r.0, a.finish(), c.dbg)?
+        push_fn(
+            code,
+            vec![c.wset.item_t, c.bool_t],
+            c.void_t,
+            r.0,
+            a.finish(),
+            c.dbg,
+        )?
     };
     let k = |code: &mut Bytecode, v: i32| int_const(code, v);
     let (k0, k1, k2, k3, k4, k5, k6, k7, k8, k9) = (
@@ -2281,7 +2312,12 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
     let jcb = r.r(c.ujob.cb_t);
     let tw = r.r(c.tutorial.0);
     let lpw = r.r(c.lpstop.0);
-    let (npw, sl, sl_e, o3) = (r.r(c.np.t), r.r(c.np.slot_t), r.r(c.np.slot_t), r.r(c.np.o3_t));
+    let (npw, sl, sl_e, o3) = (
+        r.r(c.np.t),
+        r.r(c.np.slot_t),
+        r.r(c.np.slot_t),
+        r.r(c.np.o3_t),
+    );
     let (sdel, scls, pcl) = (
         r.r(c.sdrag.el_t),
         r.r(c.sdrag.slot_cls.1),
@@ -2323,6 +2359,7 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
         r.r(c.set_rest.1),
     );
     let wprev = r.r(c.wset.item_t);
+    let wslots_extra = c.wset.slots.1.map(|(t1, t2)| (r.r(t1), r.r(t2)));
     let (wslot, wget, witem, wnb, wl2, wl3) = (
         r.r(c.wset.slot_t),
         r.r(c.wset.get.1),
@@ -3156,7 +3193,10 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
     });
     a.call(win, find, &[ty]);
     a.if_null(win, "ack");
-    a.op(Opcode::SafeCast { dst: uinfo, src: win });
+    a.op(Opcode::SafeCast {
+        dst: uinfo,
+        src: win,
+    });
     a.call(ni, c.parse_int, &[s]);
     a.if_null(ni, "tree_switch");
     a.fld(tflow, uinfo, c.tree.2 .0);
@@ -3183,7 +3223,10 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
     });
     a.call(win, find, &[ty]);
     a.if_null(win, "ack");
-    a.op(Opcode::SafeCast { dst: uinfo, src: win });
+    a.op(Opcode::SafeCast {
+        dst: uinfo,
+        src: win,
+    });
     a.gg(res, s_unknown);
     a.call(ni, c.parse_int, &[s]);
     a.if_null(ni, "ack");
@@ -3194,7 +3237,10 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
     a.if_null(tflow, "ack");
     a.fld(hobj, tflow, c.skill_content.1 .0);
     a.if_null(hobj, "ack");
-    a.op(Opcode::SafeCast { dst: tflow, src: hobj });
+    a.op(Opcode::SafeCast {
+        dst: tflow,
+        src: hobj,
+    });
     a.op(Opcode::ToSFloat { dst: fl, src: i });
     a.call(fl, c.tree.3, &[tflow, fl]);
     a.gg(res, s_ok);
@@ -3473,7 +3519,10 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
     a.fld(gprefs, gcls, c.game_prefs.0);
     a.if_null(gprefs, "ack");
     a.setf(gprefs, c.sdrag.edit, b);
-    a.op(Opcode::SafeCast { dst: sslot, src: ob });
+    a.op(Opcode::SafeCast {
+        dst: sslot,
+        src: ob,
+    });
     a.setf(sslot, c.sdrag.allow, b);
     a.op(Opcode::SafeCast { dst: sdel, src: ob });
     a.fld(pcl, sdel, c.sdrag.on_push.0);
@@ -3511,7 +3560,10 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
     });
     a.call(win, find, &[ty]);
     a.if_null(win, "ack");
-    a.op(Opcode::SafeCast { dst: pdlg, src: win });
+    a.op(Opcode::SafeCast {
+        dst: pdlg,
+        src: win,
+    });
     a.gg(res, s_unknown);
     a.call(ni, c.parse_int, &[s]);
     a.if_null(ni, "ack");
@@ -4192,7 +4244,13 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
     a.call(s, c.substr, &[s, i, ni]);
     a.gg(res, s_noelem);
     // the slot
-    a.call(list, c.wset.slots, &[unit]);
+    if let Some((wucd, wrb)) = wslots_extra {
+        a.op(Opcode::Null { dst: wucd });
+        a.op(Opcode::Null { dst: wrb });
+        a.call(list, c.wset.slots.0, &[unit, wucd, wrb]);
+    } else {
+        a.call(list, c.wset.slots.0, &[unit]);
+    }
     a.if_null(list, "ack");
     a.fld(n, list, c.arr_len);
     a.fld(arr, list, c.arr_arr.0);
@@ -4320,7 +4378,20 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
         fun: equip_cb,
         obj: witem,
     });
-    a.call(void, c.wset.net_equip.0, &[unit, s2, wprev, witem, wnb, ecb]);
+    if c.wset.net_equip.2 {
+        a.op(Opcode::Null { dst: path });
+        a.call(
+            void,
+            c.wset.net_equip.0,
+            &[unit, s2, wprev, witem, wnb, path, ecb],
+        );
+    } else {
+        a.call(
+            void,
+            c.wset.net_equip.0,
+            &[unit, s2, wprev, witem, wnb, ecb],
+        );
+    }
     a.gg(res, s_ok);
     a.go("ack");
     a.label("not_equip");
@@ -4433,7 +4504,10 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
     w.a.gg(pvc, c.pv_cls.0);
     w.a.call(b, c.base_check, &[pvc, mode]);
     w.a.if_false(b, "au_q");
-    w.a.op(Opcode::UnsafeCast { dst: pvv, src: mode });
+    w.a.op(Opcode::UnsafeCast {
+        dst: pvv,
+        src: mode,
+    });
     w.a.fld(aum, pvv, c.pv_units.0);
     w.a.label("au_q");
     w.obj_q(aum);
@@ -4686,8 +4760,12 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
     w.val(sgv);
     w.a.fld(sst, bu, c.shield.stats.0);
     w.a.if_null(sst, "sh_st");
-    w.kv(code, "taken", sst, c.shield.taken, i);
-    w.kv(code, "reduce", sst, c.shield.reduce, i);
+    w.lit(code, ",\"taken\":");
+    w.a.call(i, c.shield.taken, &[sst]);
+    w.val(i);
+    w.lit(code, ",\"reduce\":");
+    w.a.call(i, c.shield.reduce, &[sst]);
+    w.val(i);
     w.a.label("sh_st");
     w.lit(code, ",\"skills\":[");
     w.a.call(list, c.active_skills, &[bu]);
@@ -4792,7 +4870,13 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
     w.a.fld(wl3, unit, c.wset.left.0);
     w.obj_q(wl3);
     w.lit(code, ",\"slots\":");
-    w.a.call(list2, c.wset.slots, &[unit]);
+    if let Some((wucd, wrb)) = wslots_extra {
+        w.a.op(Opcode::Null { dst: wucd });
+        w.a.op(Opcode::Null { dst: wrb });
+        w.a.call(list2, c.wset.slots.0, &[unit, wucd, wrb]);
+    } else {
+        w.a.call(list2, c.wset.slots.0, &[unit]);
+    }
     w.obj_q(list2);
     w.lit(code, "}");
     w.a.op(Opcode::Incr { dst: ix });
@@ -5458,8 +5542,17 @@ mod tests {
         assert!(!matches!(b.ops[at - 1], Opcode::NullCheck { .. }));
         check_types(&back, b, at..at + 1);
         crate::asm::testutil::shifted(a, b, at, 1);
-        let (a, b) = (&orig.functions[p.steam_ach_fi], &back.functions[p.steam_ach_fi]);
-        assert!(matches!(b.ops[0], Opcode::Bool { value: ValBool(false), .. }));
+        let (a, b) = (
+            &orig.functions[p.steam_ach_fi],
+            &back.functions[p.steam_ach_fi],
+        );
+        assert!(matches!(
+            b.ops[0],
+            Opcode::Bool {
+                value: ValBool(false),
+                ..
+            }
+        ));
         assert!(matches!(b.ops[1], Opcode::Ret { .. }));
         check_types(&back, b, 0..2);
         crate::asm::testutil::shifted(a, b, 0, 2);

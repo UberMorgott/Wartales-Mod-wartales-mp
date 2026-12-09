@@ -81,6 +81,10 @@ pub struct EnumConstruct {
     pub name: RefString,
     /// Variant fields types
     pub params: Vec<RefType>,
+    /// Variant parameter names
+    ///
+    /// *Since bytecode v7*
+    pub pnames: Vec<Option<RefString>>,
 }
 
 impl EnumConstruct {
@@ -168,6 +172,7 @@ pub enum Type {
     Method(TypeFun),
     Struct(TypeObj),
     Packed(RefType),
+    Guid,
 }
 
 impl Type {
@@ -304,10 +309,14 @@ pub struct Function {
     pub regs: Vec<RefType>,
     /// Instructions
     pub ops: Vec<Opcode>,
+    /// Local/lambda function name
+    ///
+    /// *Since bytecode v7*
+    pub lname: Option<RefString>,
     /// *Debug* File and line information for each instruction
     pub debug_info: Option<Vec<(usize, usize)>>,
-    /// *Debug* Information about some variables names for some instructions
-    pub assigns: Option<Vec<(RefString, usize)>>,
+    /// *Debug* Information about some variables names for some instructions: (name, pos + 1, scope_end + 1 in v6+)
+    pub assigns: Option<Vec<(RefString, usize, i32)>>,
 
     // Fields below are not part of the bytecode
     /// Parent type (Obj/Struct) this function is a member of.
@@ -346,9 +355,9 @@ impl Function {
     pub fn arg_name(&self, code: &Bytecode, pos: usize) -> Option<Str> {
         self.assigns.as_ref().and_then(|a| {
             a.iter()
-                .filter(|&&(_, i)| i == 0)
+                .filter(|&&(_, i, _)| i == 0)
                 .enumerate()
-                .find_map(|(j, &(s, _))| {
+                .find_map(|(j, &(s, _, _))| {
                     if j == pos {
                         Some(code[s].clone())
                     } else {
@@ -361,7 +370,7 @@ impl Function {
     /// Uses the assigns to find the name of a variable
     pub fn var_name(&self, code: &Bytecode, pos: usize) -> Option<Str> {
         self.assigns.as_ref().and_then(|a| {
-            a.iter().find_map(|&(s, i)| {
+            a.iter().find_map(|&(s, i, _)| {
                 if pos + 1 == i {
                     Some(code[s].clone())
                 } else {

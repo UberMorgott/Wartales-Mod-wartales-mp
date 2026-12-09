@@ -84,7 +84,10 @@ fn texts_read(code: &Bytecode, f: &Function, label: &str) -> Result<TextsRead> {
         })
         .collect();
     let [i] = hits[..] else {
-        bail!("getFileName: expected one read of ui.{label}, found {}", hits.len());
+        bail!(
+            "getFileName: expected one read of ui.{label}, found {}",
+            hits.len()
+        );
     };
     if i < 6 {
         bail!("getFileName: ui.{label} read too early");
@@ -92,12 +95,24 @@ fn texts_read(code: &Bytecode, f: &Function, label: &str) -> Result<TextsRead> {
     let o = &f.ops[i - 6..=i];
     let (
         Opcode::GetGlobal { dst: tx, global },
-        Opcode::Field { dst: d, obj: tx2, field: data_f },
+        Opcode::Field {
+            dst: d,
+            obj: tx2,
+            field: data_f,
+        },
         Opcode::NullCheck { reg: d2 },
-        Opcode::DynGet { dst: u, obj: d3, field: ui_s },
+        Opcode::DynGet {
+            dst: u,
+            obj: d3,
+            field: ui_s,
+        },
         Opcode::ToVirtual { dst: v, src: u2 },
         Opcode::NullCheck { reg: v2 },
-        Opcode::Field { dst: l, obj: v3, field: label_f },
+        Opcode::Field {
+            dst: l,
+            obj: v3,
+            field: label_f,
+        },
     ) = (&o[0], &o[1], &o[2], &o[3], &o[4], &o[5], &o[6])
     else {
         bail!("getFileName: unexpected Texts.DATA[\"ui\"].{label} shape");
@@ -145,7 +160,13 @@ fn index_of(code: &Bytecode, f: &Function, file: Reg, name: &str) -> Result<Inde
         },
         Opcode::Int { dst: m, ptr },
         Opcode::JEq { a, b, .. },
-    ) = (&f.ops[i], &f.ops[i + 1], &f.ops[i + 2], &f.ops[i + 3], &f.ops[i + 4])
+    ) = (
+        &f.ops[i],
+        &f.ops[i + 1],
+        &f.ops[i + 2],
+        &f.ops[i + 3],
+        &f.ops[i + 4],
+    )
     else {
         bail!("getFileName: unexpected indexOf({name:?}) shape");
     };
@@ -225,7 +246,10 @@ fn plan(code: &Bytecode) -> Result<Plan> {
         })
         .collect();
     let [(k, file, get_save_file)] = calls[..] else {
-        bail!("getFileName: expected one getSaveFile(g), found {}", calls.len());
+        bail!(
+            "getFileName: expected one getSaveFile(g), found {}",
+            calls.len()
+        );
     };
     if sig(code, get_save_file)? != (vec![g_t], str_t) {
         bail!("getSaveFile: unexpected signature");
@@ -234,7 +258,10 @@ fn plan(code: &Bytecode) -> Result<Plan> {
         .filter(|&i| jump_targets(gf, i).contains(&k))
         .collect();
     let [gf_jump] = jumps[..] else {
-        bail!("getFileName: expected one jump to the non-admin branch, found {}", jumps.len());
+        bail!(
+            "getFileName: expected one jump to the non-admin branch, found {}",
+            jumps.len()
+        );
     };
     if !matches!(gf.ops[gf_jump], Opcode::JFalse { .. }) {
         bail!("getFileName: the non-admin branch is not a JFalse target");
@@ -299,7 +326,13 @@ fn add_save_kind_name(code: &mut Bytecode, p: &Plan) -> Result<RefFun> {
         fun: p.get_save_file,
         arg0: g,
     });
-    a.jmp(Opcode::JNull { reg: file, offset: 0 }, "ret");
+    a.jmp(
+        Opcode::JNull {
+            reg: file,
+            offset: 0,
+        },
+        "ret",
+    );
     a.op(Opcode::Int {
         dst: m1,
         ptr: io.minus_one,
@@ -358,7 +391,13 @@ fn add_save_kind_name(code: &mut Bytecode, p: &Plan) -> Result<RefFun> {
         a.jmp(Opcode::JAlways { offset: 0 }, "join");
     }
     a.label("join");
-    a.jmp(Opcode::JNull { reg: label, offset: 0 }, "ret");
+    a.jmp(
+        Opcode::JNull {
+            reg: label,
+            offset: 0,
+        },
+        "ret",
+    );
     a.op(Opcode::GetGlobal {
         dst: tmp,
         global: g_open,
@@ -387,7 +426,14 @@ fn add_save_kind_name(code: &mut Bytecode, p: &Plan) -> Result<RefFun> {
     });
     a.label("ret");
     a.op(Opcode::Ret { ret: name });
-    push_fn(code, vec![p.str_t, p.g_t], p.str_t, r.0, a.finish(), p.dbg_file)
+    push_fn(
+        code,
+        vec![p.str_t, p.g_t],
+        p.str_t,
+        r.0,
+        a.finish(),
+        p.dbg_file,
+    )
 }
 
 fn apply(code: &mut Bytecode, p: &Plan) -> Result<()> {

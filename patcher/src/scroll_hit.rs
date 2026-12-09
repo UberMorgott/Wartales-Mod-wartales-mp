@@ -95,9 +95,8 @@ fn site(
         .filter(|&i| {
             matches!(f.ops[i], Opcode::JTrue { offset: 1, .. })
                 && matches!(f.ops[i + 1], Opcode::JAlways { offset } if offset < 0)
-                && (i.saturating_sub(12)..i).any(
-                    |k| matches!(f.ops[k], Opcode::Field { field, .. } if field == visible),
-                )
+                && (i.saturating_sub(12)..i)
+                    .any(|k| matches!(f.ops[k], Opcode::Field { field, .. } if field == visible))
         })
         .collect();
     let [test] = tests[..] else {
@@ -278,7 +277,13 @@ fn add_inside(code: &mut Bytecode, p: &Plan) -> Result<RefFun> {
         global: p.flow_cls,
     });
     a.loop_head("loop");
-    a.jmp(Opcode::JNull { reg: cur, offset: 0 }, "inside");
+    a.jmp(
+        Opcode::JNull {
+            reg: cur,
+            offset: 0,
+        },
+        "inside",
+    );
     a.op(Opcode::Call2 {
         dst: b,
         fun: p.is_of_type,
@@ -293,8 +298,14 @@ fn add_inside(code: &mut Bytecode, p: &Plan) -> Result<RefFun> {
         field: p.overflow,
     });
     a.jmp(Opcode::JNull { reg: ov, offset: 0 }, "next");
-    a.op(Opcode::EnumIndex { dst: idx, value: ov });
-    a.op(Opcode::Int { dst: k, ptr: k_scroll });
+    a.op(Opcode::EnumIndex {
+        dst: idx,
+        value: ov,
+    });
+    a.op(Opcode::Int {
+        dst: k,
+        ptr: k_scroll,
+    });
     a.jmp(
         Opcode::JEq {
             a: idx,
@@ -303,7 +314,10 @@ fn add_inside(code: &mut Bytecode, p: &Plan) -> Result<RefFun> {
         },
         "clip",
     );
-    a.op(Opcode::Int { dst: k, ptr: k_hidden });
+    a.op(Opcode::Int {
+        dst: k,
+        ptr: k_hidden,
+    });
     a.jmp(
         Opcode::JNotEq {
             a: idx,

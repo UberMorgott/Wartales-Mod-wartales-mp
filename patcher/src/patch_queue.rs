@@ -113,13 +113,31 @@ fn apply(code: &mut Bytecode, p: &Plan) {
         f,
         p.at,
         vec![
-            Opcode::GetThis { dst: k, field: p.game_auth },
+            Opcode::GetThis {
+                dst: k,
+                field: p.game_auth,
+            },
             // host: skip to the EndTrap (6 = the vanilla op after the insert)
-            Opcode::JTrue { cond: k, offset: 6 - 1 - 1 },
-            Opcode::GetGlobal { dst: g, global: p.cls_g },
-            Opcode::Field { dst: a, obj: g, field: p.queue },
+            Opcode::JTrue {
+                cond: k,
+                offset: 6 - 1 - 1,
+            },
+            Opcode::GetGlobal {
+                dst: g,
+                global: p.cls_g,
+            },
+            Opcode::Field {
+                dst: a,
+                obj: g,
+                field: p.queue,
+            },
             Opcode::Int { dst: n, ptr: zero },
-            Opcode::Call2 { dst: v, fun: p.resize, arg0: a, arg1: n },
+            Opcode::Call2 {
+                dst: v,
+                fun: p.resize,
+                arg0: a,
+                arg1: n,
+            },
         ],
     );
     eprintln!(

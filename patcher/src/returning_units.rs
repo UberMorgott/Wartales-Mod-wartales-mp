@@ -52,7 +52,6 @@ struct Plan {
     str_t: RefType,
     dyn_t: RefType,
     bool_t: RefType,
-    nbool_t: RefType,
     i32_t: RefType,
     void_t: RefType,
     raw_t: RefType,
@@ -174,10 +173,7 @@ fn plan(code: &Bytecode) -> Result<Plan> {
     want_sig(code, map_new, "StringMap constructor", &[map_t], void_t)?;
 
     let in_troop = method(code, unit_t, "isInTroop")?.findex;
-    let (a, nbool_t) = sig(code, in_troop)?;
-    if a != [unit_t] || !matches!(code.types[nbool_t.0], Type::Null(b) if b == bool_t) {
-        bail!("st.Unit.isInTroop is not (st.Unit) -> Null<Bool>");
-    }
+    want_sig(code, in_troop, "st.Unit.isInTroop", &[unit_t], bool_t)?;
     let swap_owner = method(code, unit_t, "swapOwner")?.findex;
     want_sig(
         code,
@@ -303,7 +299,6 @@ fn plan(code: &Bytecode) -> Result<Plan> {
         str_t,
         dyn_t,
         bool_t,
-        nbool_t,
         i32_t,
         void_t,
         raw_t,
@@ -508,8 +503,7 @@ fn add_restore(code: &mut Bytecode, p: &Plan, g: &Globals) -> Result<RefFun> {
         r.r(p.unit_t),
         r.r(p.bp_t),
     );
-    let (nb, b, v, msg, t, dc) = (
-        r.r(p.nbool_t),
+    let (b, v, msg, t, dc) = (
         r.r(p.bool_t),
         r.r(p.void_t),
         r.r(p.str_t),
@@ -671,12 +665,10 @@ fn add_restore(code: &mut Bytecode, p: &Plan, g: &Globals) -> Result<RefFun> {
         "loop",
     );
     a.op(Opcode::Call1 {
-        dst: nb,
+        dst: b,
         fun: p.in_troop,
         arg0: u,
     });
-    a.jmp(Opcode::JNull { reg: nb, offset: 0 }, "loop");
-    a.op(Opcode::SafeCast { dst: b, src: nb });
     a.jmp(Opcode::JFalse { cond: b, offset: 0 }, "loop");
     a.op(Opcode::Call2 {
         dst: v,

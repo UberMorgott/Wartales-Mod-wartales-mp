@@ -400,6 +400,8 @@ mod tests {
                     Some(V::Null)
                 } else if fname(code, g) == "check" {
                     Some(V::B(false))
+                } else if fname(code, g) == "downcast" {
+                    Some(V::Null)
                 } else {
                     None
                 }

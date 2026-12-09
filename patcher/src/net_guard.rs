@@ -1233,7 +1233,7 @@ mod tests {
             .flat_map(|g| &g.sites)
             .filter(|s| s.name.is_none())
             .count();
-        assert_eq!((n_impl, n_msg, p.counted.len()), (701, 4, 16));
+        assert_eq!((n_impl, n_msg, p.counted.len()), (721, 4, 16));
 
         // Block lengths, independent of register and constant numbers.
         let k = dummy_consts();

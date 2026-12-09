@@ -4819,13 +4819,8 @@ mod tests {
         let Some(image) = game() else { return };
         let orig = read(&image);
         let p = plans(&orig);
-        assert_eq!(
-            (p.n.id_op, p.n.id_add),
-            (7, 0),
-            "hxbit RPC ids in 1.0.48274"
-        );
-        assert_eq!(orig.functions[p.s.fi].findex.0, 39420);
-        assert_eq!((p.s.at, p.s.raw), (45, 84));
+        assert_eq!((p.n.id_op, p.n.id_add), (7, 0), "hxbit RPC ids");
+        assert!(p.s.at < p.s.raw);
         assert_eq!(p.u.found, 4);
         let mut code = read(&image);
         patch_all_inv(&mut code);

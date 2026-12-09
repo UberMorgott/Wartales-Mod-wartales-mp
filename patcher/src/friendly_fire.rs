@@ -314,7 +314,10 @@ mod tests {
     #[test]
     fn patches_installed_game() {
         let Some(image) = game() else { return };
-        let out = patch_image(&image).expect("patch");
+        let mut code = Bytecode::deserialize(&mut Cursor::new(&image)).expect("read");
+        patch_enemy_area_friendly_fire(&mut code).expect("patch");
+        let mut out = Vec::with_capacity(image.len() + 4096);
+        code.serialize(&mut out).expect("write");
         let code = Bytecode::deserialize(&mut Cursor::new(&out)).expect("patched image reads back");
         let skill_t = obj_type(&code, "battle.skill.Skill").unwrap();
         let eval_t = obj_type(&code, "battle.skill.SkillEval").unwrap();

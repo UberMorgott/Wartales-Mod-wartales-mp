@@ -46,6 +46,7 @@ struct Plan {
     s3d_fi: usize,
     s3d_head: usize,
     s3d_at: usize,
+    s3d_jult: usize,
     s3d_get: usize,
     s3d_len: Reg,
     s3d_slot: Reg,
@@ -151,8 +152,11 @@ fn plan(code: &Bytecode) -> Result<Plan> {
     let [model] = loads("Model0")[..] else {
         bail!("initS3d: expected one \"Model0\" load");
     };
-    if model > cam {
-        bail!("initS3d: \"Model0\" is not looked up before the camera");
+    let [horse] = loads("HorseModel0")[..] else {
+        bail!("initS3d: expected one \"HorseModel0\" load");
+    };
+    if !(model < horse && horse < cam) {
+        bail!("initS3d: \"Model0\" / \"HorseModel0\" / \"Camera0\" out of order");
     }
     // The loop head: `GetThis units; NullCheck; Field len = units.length; Label; JSGte idx >= len; Mov slot = idx; Incr idx`.
     let heads: Vec<usize> = (3..model)
@@ -183,18 +187,23 @@ fn plan(code: &Bytecode) -> Result<Plan> {
         unreachable!()
     };
     let s3d_at = head + 4;
-    if !matches!(ops[s3d_at], Opcode::Call1 { .. }) {
-        bail!("initS3d: loop body does not start with the get_s3d call");
+    // Loop body starts with `var u = units[slot]` followed by `get_s3d()`.
+    if !matches!(ops.get(s3d_at), Some(Opcode::GetThis { field, .. }) if *field == units_f) {
+        bail!("initS3d: loop body does not start with `units[slot]` read");
     }
-    // The name suffix is `slot + 1` for both lookups.
+    let s3d_jult = s3d_at + 3;
+    if !matches!(ops.get(s3d_jult), Some(Opcode::JULt { a, .. }) if *a == s3d_slot) {
+        bail!("initS3d: expected `units[slot]` bounds check at op {s3d_jult}");
+    }
+    // The name suffix is `slot + 1` for Model0, HorseModel0, Camera0.
     let adds = (head..cam + 3)
         .filter(|&i| matches!(ops[i], Opcode::Add { a, .. } if a == s3d_slot))
         .count();
-    if adds != 2 {
-        bail!("initS3d: expected Model0/Camera0 suffixes `slot + 1`, found {adds}");
+    if adds != 3 {
+        bail!("initS3d: expected Model0/HorseModel0/Camera0 suffixes `slot + 1`, found {adds}");
     }
-    // `units[slot]` after the camera: `Field raw = units.array; GetArray d = raw[slot]; UnsafeCast u = d`.
-    let gets: Vec<usize> = (cam + 2..ops.len() - 1)
+    // `units[slot]` at body start: `Field raw = units.array; GetArray d = raw[slot]; UnsafeCast u = d`.
+    let gets: Vec<usize> = (s3d_at + 1..model)
         .filter(|&i| {
             matches!(
                 (&ops[i - 1], &ops[i], &ops[i + 1]),
@@ -212,6 +221,10 @@ fn plan(code: &Bytecode) -> Result<Plan> {
             gets.len()
         );
     };
+    if !matches!(ops.get(s3d_get + 2), Some(Opcode::Call1 { fun, .. }) if fun_name(code, *fun) == Some("get_s3d"))
+    {
+        bail!("initS3d: `units[slot]` read is not followed by get_s3d");
+    }
     let Some(back) = (0..ops.len())
         .rev()
         .find(|&i| matches!(ops[i], Opcode::JAlways { .. }))
@@ -320,6 +333,7 @@ fn plan(code: &Bytecode) -> Result<Plan> {
         s3d_fi,
         s3d_head: head,
         s3d_at,
+        s3d_jult,
         s3d_get,
         s3d_len,
         s3d_slot,
@@ -462,6 +476,9 @@ fn apply(code: &mut Bytecode, p: Plan) {
     // Later edits first so earlier indices stay valid.
     if let Opcode::GetArray { index, .. } = &mut f.ops[p.s3d_get] {
         *index = idx;
+    }
+    if let Opcode::JULt { a, .. } = &mut f.ops[p.s3d_jult] {
+        *a = idx;
     }
     insert_ops(f, p.s3d_at, body);
     let pre = vec![
@@ -650,7 +667,7 @@ mod tests {
         let p = plan(&orig).expect("plan");
         assert_eq!(p.slots, 5);
         let (sfi, afi) = (p.s3d_fi, p.as_fi);
-        let (head, at, get) = (p.s3d_head, p.s3d_at, p.s3d_get);
+        let (head, at, jult, get) = (p.s3d_head, p.s3d_at, p.s3d_jult, p.s3d_get);
         let (init, aat) = (p.as_init, p.as_at);
         let mut code = read(&image);
         patch_customize_slots(&mut code);
@@ -682,8 +699,11 @@ mod tests {
         assert_eq!(s.ops.len(), o.ops.len() + 22);
         assert_eq!(s.regs.len(), o.regs.len() + 11);
         let m = |i: usize| i + if i >= head { 4 } else { 0 } + if i >= at { 18 } else { 0 };
-        same_mapped(o, s, m, &[get]);
+        same_mapped(o, s, m, &[jult, get]);
         assert!(matches!(s.ops[head + 4], Opcode::Label));
+        assert!(
+            matches!(s.ops[m(jult)], Opcode::JULt { a, .. } if a.0 as usize == o.regs.len() + 4)
+        );
         assert!(
             matches!(s.ops[m(get)], Opcode::GetArray { index, .. } if index.0 as usize == o.regs.len() + 4)
         );

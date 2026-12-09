@@ -210,8 +210,10 @@ pub(crate) struct Plan {
     /// The CallMethod slot of that PlaceView call (the only one the block makes).
     #[cfg_attr(not(test), allow(dead_code))]
     cam_pi: RefField,
-    /// hl.BaseType.check; ui.win.ActivityWindow class global.
+    /// hl.BaseType.check (and optional downcast used by copied cam_ops); ui.win.ActivityWindow class global.
     base_check: RefFun,
+    #[cfg_attr(not(test), allow(dead_code))]
+    base_downcast: Option<RefFun>,
     aw_cls: (RefGlobal, RefType),
     /// The windows of CAMERA_ACTIVITIES: class global, type, `activity` field,
     /// stopActivity (the Leave button's onClick) and initInteractive (fn index,
@@ -603,7 +605,9 @@ pub(crate) fn plan(code: &Bytecode) -> Result<Plan> {
     // its lockCamera = false / padCursor.locked = false (gated for a spectator,
     // who never set them: a watcher's own minigame may hold them now)
     let c_only = |what: &str, want: &dyn Fn(&Opcode) -> bool| -> Result<usize> {
-        let at: Vec<usize> = (0..cancel.ops.len()).filter(|&k| want(&cancel.ops[k])).collect();
+        let at: Vec<usize> = (0..cancel.ops.len())
+            .filter(|&k| want(&cancel.ops[k]))
+            .collect();
         match at[..] {
             [k] if !jump_targets_any(cancel, k) => Ok(k),
             _ => bail!("Activity._cancel__impl: not one plain {what} write"),
@@ -624,6 +628,7 @@ pub(crate) fn plan(code: &Bytecode) -> Result<Plan> {
     let view_t = obj_type(code, "world.PlaceView")?;
     let base_t = obj_type(code, "hl.BaseType")?;
     let base_check = method(code, base_t, "check")?.findex;
+    let base_downcast = method(code, base_t, "downcast").ok().map(|f| f.findex);
     let cam_s = c_lock_at + 1;
     let cam_e = 1
         + (cam_s..cancel.ops.len())
@@ -649,7 +654,7 @@ pub(crate) fn plan(code: &Bytecode) -> Result<Plan> {
         });
     let calls_ok = cam_ops
         .iter()
-        .all(|o| call_of(o).is_none_or(|(g, _)| g == base_check));
+        .all(|o| call_of(o).is_none_or(|(g, _)| g == base_check || Some(g) == base_downcast));
     if !matches!(cam_ops[0], Opcode::GetThis { field, .. } if field == a_game)
         || !cam_ops
             .iter()
@@ -847,6 +852,7 @@ pub(crate) fn plan(code: &Bytecode) -> Result<Plan> {
         cam_regs,
         cam_pi,
         base_check,
+        base_downcast,
         aw_cls,
         cam_wins,
         flow_int,
@@ -1266,7 +1272,13 @@ fn add_tut(code: &mut Bytecode, p: &Plan, spect: RefFun) -> Result<RefFun> {
         obj: Reg(4),
         field: p.a_host,
     });
-    a.jmp(Opcode::JNull { reg: host, offset: 0 }, "solo");
+    a.jmp(
+        Opcode::JNull {
+            reg: host,
+            offset: 0,
+        },
+        "solo",
+    );
     // the host only: a client's window registers once its ownership arrived
     // (cb run early threw "Can't register ... without ownership"); a client's
     // minigame is covered meanwhile by the host's own copy / start record
@@ -1275,7 +1287,13 @@ fn add_tut(code: &mut Bytecode, p: &Plan, spect: RefFun) -> Result<RefFun> {
         obj: Reg(4),
         field: p.a_game,
     });
-    a.jmp(Opcode::JNull { reg: game, offset: 0 }, "solo");
+    a.jmp(
+        Opcode::JNull {
+            reg: game,
+            offset: 0,
+        },
+        "solo",
+    );
     a.op(Opcode::Field {
         dst: b,
         obj: game,
@@ -2566,7 +2584,9 @@ mod tests {
         assert!(matches!(b.ops[s - 1], Opcode::JAlways { offset: 1 }));
         // cameraSave: watchers on their own camera; lock / pad: every spectator
         for (site, want) in [(p.lock_at, sr), (p.pad_at, sr), (p.cam_at, g)] {
-            assert!(matches!(b.ops[at(site) - 1], Opcode::JTrue { cond, offset: 1 } if cond == want));
+            assert!(
+                matches!(b.ops[at(site) - 1], Opcode::JTrue { cond, offset: 1 } if cond == want)
+            );
         }
         for i in 0..a.ops.len() {
             let want: Vec<usize> = jump_targets(a, i).into_iter().map(at).collect();
@@ -2584,7 +2604,9 @@ mod tests {
         // the two gated writes: a JTrue q right before each
         let cat = |i: usize| 2 + i + usize::from(i >= p.c_lock_at) + usize::from(i >= p.c_pad_at);
         for site in [p.c_lock_at, p.c_pad_at] {
-            assert!(matches!(cb.ops[cat(site) - 1], Opcode::JTrue { cond, offset: 1 } if cond == q));
+            assert!(
+                matches!(cb.ops[cat(site) - 1], Opcode::JTrue { cond, offset: 1 } if cond == q)
+            );
         }
         check_flow(cb);
         // the three call sites keep their registers, plus this
@@ -2652,7 +2674,12 @@ mod tests {
         for f in &back.functions[n..] {
             for op in &f.ops {
                 if let Some((g, _)) = call_of(op) {
-                    assert!(allowed.contains(&g), "fn@{} calls fn@{}", f.findex.0, g.0);
+                    assert!(
+                        allowed.contains(&g) || Some(g) == p.base_downcast,
+                        "fn@{} calls fn@{}",
+                        f.findex.0,
+                        g.0
+                    );
                 }
                 if let Opcode::CallMethod { field, .. } = op {
                     assert!(

@@ -8,6 +8,7 @@
 // never half-patched. Only the print-only diagnostic diag is skipped alone. What each pass does: patcher/README.md.
 
 mod activity_injury;
+mod activity_join;
 mod alive_bind;
 mod all_inv;
 mod alt_world;
@@ -28,17 +29,13 @@ mod coop_spectate;
 mod customize_slots;
 mod debrief;
 mod diag;
-mod reload_route;
-mod reconnect;
-mod start_transport;
 mod dialog_inventory;
 mod dialog_recruit;
 mod dlc_untouched;
 mod drag_cancel;
-mod fade_chain;
-mod activity_join;
-mod fake_npc;
 mod drop_in;
+mod fade_chain;
+mod fake_npc;
 mod follow;
 mod force_leave;
 mod forge_mirror;
@@ -46,27 +43,34 @@ mod friendly_fire;
 #[cfg(feature = "harness")]
 mod harness;
 mod hold_speed;
+mod reconnect;
+mod reload_route;
+mod start_transport;
 // A call to a patch-added function right after a NullCheck on its first argument makes the
 // HashLink JIT hash a NULL function name and crash at startup; a Nop breaks that (see jit_names.rs).
+mod jit_globals;
 mod jit_names;
 mod job_confirm;
 mod job_xp;
 mod loading_draw;
 mod lock_diag;
 mod log_error_cast;
-mod loot_level;
 mod loot_all;
+mod loot_level;
 mod marker_names;
 mod master_config;
 mod mirror;
 mod mod_version;
+mod mode_windows;
 mod net_guard;
 mod npc_inspect;
+mod own_top;
 mod party_inventory;
 mod patch_queue;
 mod ping_cell;
 mod prepared_skill;
 mod ready_start;
+mod rest_report;
 mod returning_units;
 mod rpc_cancel;
 mod save_kind;
@@ -91,9 +95,6 @@ mod title_version;
 mod tooltip_input;
 mod weapon_set;
 mod window_close;
-mod own_top;
-mod mode_windows;
-mod rest_report;
 mod window_drag;
 mod work_mirror;
 
@@ -267,6 +268,7 @@ pub fn patch_image(image: &[u8]) -> Result<Vec<u8>> {
         harness::patch_harness(&mut code);
         progress_step(before);
     }
+    jit_globals::patch_jit_globals(&mut code);
     finish(&code, image.len())
 }
 
@@ -609,9 +611,12 @@ fn insert_ops(f: &mut Function, at: usize, new_ops: Vec<Opcode>) {
     }
     if let Some(assigns) = &mut f.assigns {
         let len = f.ops.len();
-        for (_, pos) in assigns.iter_mut() {
+        for (_, pos, scope_end) in assigns.iter_mut() {
             if *pos < len && *pos >= at {
                 *pos += n as usize;
+            }
+            if *scope_end > 0 && (*scope_end as usize) <= len && (*scope_end as usize) >= at {
+                *scope_end += n as i32;
             }
         }
     }
@@ -658,7 +663,7 @@ fn prim_type(code: &Bytecode, what: &str, pred: impl Fn(&Type) -> bool) -> Resul
 }
 
 /// New function `(ui.comp.ItemIcon) -> h2d.Object`:
-/// `try { return new ItemTip(this.item, null, null, null); } catch (_) { return new h2d.Flow(null); }`.
+/// `try { return new ItemTip(this.item, null, null, null, null); } catch (_) { return new h2d.Flow(null); }`.
 /// A tooltip that throws while building is replaced by an empty one instead of
 /// reaching the game's uncaught-exception screen. Bound with InstanceClosure it
 /// becomes the `() -> h2d.Object` that `Element.getTipContent` expects.
@@ -675,7 +680,7 @@ fn add_icon_tip_function(code: &mut Bytecode, dbg_file: usize) -> Result<RefFun>
     let ctor = method(code, tip_t, "__constructor__")?;
     let ctor_args = fun_args(code, ctor);
     let ctor_findex = ctor.findex;
-    if ctor_args.len() != 5 || ctor_args[1] != item_t {
+    if ctor_args.len() != 6 || ctor_args[1] != item_t {
         bail!("unexpected ItemTip constructor signature");
     }
     let flow_t = obj_type(code, "h2d.Flow")?;
@@ -689,7 +694,7 @@ fn add_icon_tip_function(code: &mut Bytecode, dbg_file: usize) -> Result<RefFun>
     }));
     let fun_t = RefType(code.types.len() - 1);
     let r = Reg;
-    // r0 icon, r1 item, r2 tip, r3..r5 null args, r6 void, r7 exc, r8 fallback flow, r9 null parent
+    // r0 icon, r1 item, r2 tip, r3..r6 null args, r7 void, r8 exc, r9 fallback flow, r10 null parent
     let mut ops = vec![
         Opcode::Field {
             dst: r(1),
@@ -697,31 +702,32 @@ fn add_icon_tip_function(code: &mut Bytecode, dbg_file: usize) -> Result<RefFun>
             field: item_f,
         },
         Opcode::Trap {
-            exc: r(7),
+            exc: r(8),
             offset: 0,
         }, // 1 -> CATCH
         Opcode::New { dst: r(2) },
         Opcode::Null { dst: r(3) },
         Opcode::Null { dst: r(4) },
         Opcode::Null { dst: r(5) },
+        Opcode::Null { dst: r(6) },
         Opcode::CallN {
-            dst: r(6),
+            dst: r(7),
             fun: ctor_findex,
-            args: vec![r(2), r(1), r(3), r(4), r(5)],
+            args: vec![r(2), r(1), r(3), r(4), r(5), r(6)],
         },
-        Opcode::EndTrap { exc: r(7) },
+        Opcode::EndTrap { exc: r(8) },
         Opcode::Ret { ret: r(2) },
-        Opcode::New { dst: r(8) }, // 9 CATCH
-        Opcode::Null { dst: r(9) },
+        Opcode::New { dst: r(9) }, // 10 CATCH
+        Opcode::Null { dst: r(10) },
         Opcode::Call2 {
-            dst: r(6),
+            dst: r(7),
             fun: flow_ctor_findex,
-            arg0: r(8),
-            arg1: r(9),
+            arg0: r(9),
+            arg1: r(10),
         },
-        Opcode::Ret { ret: r(8) },
+        Opcode::Ret { ret: r(9) },
     ];
-    resolve_jumps(&mut ops, &[(1, 9)]);
+    resolve_jumps(&mut ops, &[(1, 10)]);
     let nops = ops.len();
     code.functions.push(Function {
         name: hlbc::types::RefString(0),
@@ -734,12 +740,14 @@ fn add_icon_tip_function(code: &mut Bytecode, dbg_file: usize) -> Result<RefFun>
             ctor_args[2],
             ctor_args[3],
             ctor_args[4],
+            ctor_args[5],
             RefType(0),
             dyn_t,
             flow_t,
             flow_parent_t,
         ],
         ops,
+        lname: None,
         debug_info: Some(vec![(dbg_file, 1); nops]),
         assigns: Some(vec![]),
         parent: None,
@@ -933,7 +941,10 @@ fn add_class_tip_function(code: &mut Bytecode, cls_t: RefType, dbg_file: usize) 
     if base_skills_t != arr_t {
         bail!("unitClass.baseSkills is not an ArrayObj");
     }
-    let entry_t = virtual_type(code, &["learnLevel", "minLevel", "requires", "skill"])?;
+    let entry_t = virtual_type(
+        code,
+        &["goals", "learnLevel", "minLevel", "requires", "skill"],
+    )?;
     let (min_level_f, level_t) = field_of_virtual(code, entry_t, "minLevel")?;
     let (learn_level_f, learn_level_t) = field_of_virtual(code, entry_t, "learnLevel")?;
     if learn_level_t != level_t || !matches!(&code.types[level_t.0], Type::Null(t) if *t == i32_t) {
@@ -1158,6 +1169,7 @@ fn add_class_tip_function(code: &mut Bytecode, cls_t: RefType, dbg_file: usize) 
         findex,
         regs,
         ops,
+        lname: None,
         debug_info: Some(vec![(dbg_file, 2); nops]),
         assigns: Some(vec![]),
         parent: None,
@@ -1368,15 +1380,52 @@ mod tests {
         traps
     }
 
-    /// A bytecode format other than 4 or 5 is refused before anything is parsed.
+    /// A bytecode format other than 4..=7 is refused before anything is parsed.
     #[test]
     fn unsupported_bytecode_version_is_refused() {
-        for v in [3u8, 6] {
+        for v in [3u8, 8] {
             let err = patch_image(&[b'H', b'L', b'B', v, 0, 0, 0, 0]).unwrap_err();
             assert!(
                 format!("{err:#}").contains("nsupported"),
                 "version {v}: {err:#}"
             );
+        }
+    }
+
+    /// Byte-for-byte round-trip on live v7 hlboot.dat and sdlboot.dat, plus v7
+    /// header file_size recomputation when the serialized image grows.
+    #[test]
+    fn v7_roundtrip_and_file_size() {
+        for path in [
+            r"D:\Steam\steamapps\common\Wartales\hlboot.dat",
+            r"D:\Steam\steamapps\common\Wartales\sdlboot.dat",
+        ] {
+            let Ok(data) = std::fs::read(path) else {
+                eprintln!("skipped: {path} not found");
+                continue;
+            };
+            let mut code = Bytecode::deserialize(&mut data.as_slice())
+                .unwrap_or_else(|e| panic!("deserialize {path}: {e}"));
+            let mut out = Vec::with_capacity(data.len());
+            code.serialize(&mut out)
+                .unwrap_or_else(|e| panic!("serialize {path}: {e}"));
+            assert_eq!(out.len(), data.len(), "{path}: length mismatch");
+            if out != data {
+                let first = out.iter().zip(&data).position(|(a, b)| a != b).unwrap();
+                panic!(
+                    "{path}: byte mismatch at offset {first} (got 0x{:02x}, want 0x{:02x})",
+                    out[first], data[first]
+                );
+            }
+            if code.version >= 7 {
+                // Growing the image must patch the v7 header file_size so re-deserializing succeeds.
+                code.strings.push(hlbc::Str::from("wartales_v7_size_check"));
+                let mut grown = Vec::with_capacity(data.len() + 64);
+                code.serialize(&mut grown).expect("serialize grown");
+                let hdr_size = i32::from_le_bytes(grown[4..8].try_into().unwrap()) as usize;
+                assert_eq!(hdr_size, grown.len(), "{path}: v7 file_size not updated");
+                Bytecode::deserialize(&mut grown.as_slice()).expect("re-deserialize grown");
+            }
         }
     }
 
@@ -1464,8 +1513,11 @@ mod tests {
         assert!(matches!(class_fn.ops[at - 7], Opcode::Trap { .. }));
 
         // The starting-skill filter reads minLevel and learnLevel before get_skill.
-        let entry_t =
-            virtual_type(&back, &["learnLevel", "minLevel", "requires", "skill"]).unwrap();
+        let entry_t = virtual_type(
+            &back,
+            &["goals", "learnLevel", "minLevel", "requires", "skill"],
+        )
+        .unwrap();
         let (min_f, _) = field_of_virtual(&back, entry_t, "minLevel").unwrap();
         let (learn_f, _) = field_of_virtual(&back, entry_t, "learnLevel").unwrap();
         let reads = |fld: RefField| {

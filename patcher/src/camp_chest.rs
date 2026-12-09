@@ -156,6 +156,7 @@ fn apply(code: &mut Bytecode, p: Plan) -> Result<()> {
         findex,
         regs,
         ops,
+        lname: None,
         debug_info: dbg,
         assigns: Some(vec![]),
         parent: None,

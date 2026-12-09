@@ -58,8 +58,11 @@ struct Site {
 
 struct Plan {
     fi: usize,
-    /// The update op `Call1 getUnitsToRepair(this)` that feeds the cure count.
-    cure_at: usize,
+    /// Optional op `Call1 getUnitsToRepair(this)` in the cure block (fixed in vanilla rev 49727).
+    cure_at: Option<usize>,
+    /// Index of the cure block's unit-list call (for test ordering/mutation).
+    #[cfg(test)]
+    cure_list_at: usize,
     heal: RefFun,
     set_enable: RefFun,
     sites: Vec<Site>,
@@ -100,26 +103,25 @@ fn plan(code: &Bytecode) -> Result<Plan> {
             _ => None,
         })
         .collect();
-    let [(cure_at, list)] = lists[..] else {
+    let [(cure_list_at, list)] = lists[..] else {
         bail!(
             "Debrief.update: {} unit lists in the cure block (want 1)",
             lists.len()
         );
     };
-    if list == heal {
-        bail!("Debrief.update: already applied");
-    }
-    // The list feeds the injury count: getInjuries on its units, then the remedy
-    // counts, then the enable test and rebuild.
-    let tail = &o[cure_at..];
+    let cure_at = (list == repair).then_some(cure_list_at);
+    // The list feeds either getCurePlan (rev 49727+) or inline getInjuries + countWithChest,
+    // then the enable test and rebuild.
+    let tail = &o[cure_list_at..];
     let has = |name: &str| {
         tail.iter().any(|x| match x {
             Opcode::Call1 { fun, .. } | Opcode::Call2 { fun, .. } => fname(code, *fun) == name,
             _ => false,
         })
     };
-    if !has("getInjuries") || !has("countWithChest") || !has("rebuild") {
-        bail!("Debrief.update: cure block is not the injury / remedy / rebuild test");
+    let cure_ok = has("getCurePlan") || (has("getInjuries") && has("countWithChest"));
+    if !cure_ok {
+        bail!("Debrief.update: cure block is not the cure plan / injury check");
     }
 
     // ---- the two availability rebuilds ----
@@ -184,6 +186,13 @@ fn plan(code: &Bytecode) -> Result<Plan> {
             desired,
         });
     }
+    if sites.is_empty()
+        && cure_at.is_none()
+        && o.iter()
+            .any(|x| matches!(x, Opcode::Call2 { fun, .. } if *fun == set_enable.findex))
+    {
+        bail!("Debrief.update: already applied");
+    }
     if sites.len() != 2 {
         bail!(
             "Debrief.update: {} availability rebuilds (want 2)",
@@ -191,12 +200,14 @@ fn plan(code: &Bytecode) -> Result<Plan> {
         );
     }
     // The cure list is read before the cure block's rebuild (the second site).
-    if !(sites[0].at < cure && cure_at < sites[1].at) {
+    if !(sites[0].at < cure && cure_list_at < sites[1].at) {
         bail!("Debrief.update: repair / cure blocks out of order");
     }
     Ok(Plan {
         fi,
         cure_at,
+        #[cfg(test)]
+        cure_list_at,
         heal,
         set_enable: set_enable.findex,
         sites,
@@ -205,14 +216,16 @@ fn plan(code: &Bytecode) -> Result<Plan> {
 
 fn apply(code: &mut Bytecode, p: Plan) {
     let f = &mut code.functions[p.fi];
-    let Opcode::Call1 { dst, arg0, .. } = f.ops[p.cure_at] else {
-        unreachable!()
-    };
-    f.ops[p.cure_at] = Opcode::Call1 {
-        dst,
-        fun: p.heal,
-        arg0,
-    };
+    if let Some(cure_at) = p.cure_at {
+        let Opcode::Call1 { dst, arg0, .. } = f.ops[cure_at] else {
+            unreachable!()
+        };
+        f.ops[cure_at] = Opcode::Call1 {
+            dst,
+            fun: p.heal,
+            arg0,
+        };
+    }
     for s in &p.sites {
         f.ops[s.at] = Opcode::Call2 {
             dst: s.desired,
@@ -222,10 +235,10 @@ fn apply(code: &mut Bytecode, p: Plan) {
         };
     }
     eprintln!(
-        "patched debrief fn@{}: co-op cure check counts the units to heal (op {}), repair/cure availability sets the button, no rebuild (ops {:?})",
+        "patched debrief fn@{}: repair/cure availability sets the button, no rebuild (ops {:?}, cure list fix: {:?})",
         f.findex.0,
+        p.sites.iter().map(|s| s.at).collect::<Vec<_>>(),
         p.cure_at,
-        p.sites.iter().map(|s| s.at).collect::<Vec<_>>()
     );
 }
 
@@ -267,17 +280,19 @@ mod tests {
                 )
             })
             .collect();
-        let Opcode::Call1 { dst, arg0, .. } = orig.functions[fi].ops[p.cure_at] else {
-            panic!("cure list is not Call1");
-        };
-        want.push((
-            p.cure_at,
-            Opcode::Call1 {
-                dst,
-                fun: p.heal,
-                arg0,
-            },
-        ));
+        if let Some(cure_at) = p.cure_at {
+            let Opcode::Call1 { dst, arg0, .. } = orig.functions[fi].ops[cure_at] else {
+                panic!("cure list is not Call1");
+            };
+            want.push((
+                cure_at,
+                Opcode::Call1 {
+                    dst,
+                    fun: p.heal,
+                    arg0,
+                },
+            ));
+        }
         let mut code = read(&image);
         patch_debrief(&mut code);
         let patched = write(&code);
@@ -321,17 +336,17 @@ mod tests {
     fn refuses_unexpected_shapes() {
         let Some(image) = game() else { return };
         let p = plan(&read(&image)).expect("plan");
-        let (fi, cure_at, site) = (p.fi, p.cure_at, p.sites[0].at);
+        let (fi, cure_at, site) = (p.fi, p.cure_list_at, p.sites[0].at);
 
         let mut code = read(&image);
-        let injuries: Vec<usize> = (cure_at..code.functions[fi].ops.len())
+        let checks: Vec<usize> = (cure_at..code.functions[fi].ops.len())
             .filter(|&i| {
-                matches!(code.functions[fi].ops[i], Opcode::Call1 { fun, .. }
-                    if fname(&code, fun) == "getInjuries")
+                matches!(code.functions[fi].ops[i], Opcode::Call1 { fun, .. } | Opcode::Call2 { fun, .. }
+                    if matches!(fname(&code, fun), "getCurePlan" | "getInjuries"))
             })
             .collect();
-        assert!(!injuries.is_empty());
-        for i in injuries {
+        assert!(!checks.is_empty());
+        for i in checks {
             code.functions[fi].ops[i] = Opcode::Label;
         }
         let before = write(&code);
@@ -360,6 +375,7 @@ mod tests {
         Null,
         Bool(bool),
         Int(i32),
+        Float(f64),
         Obj(usize),
         Raw(Vec<V>),
         Ref(Box<V>),
@@ -419,6 +435,13 @@ mod tests {
         }
     }
 
+    fn float(v: &V) -> f64 {
+        match v {
+            V::Float(f) => *f,
+            o => panic!("float {o:?}"),
+        }
+    }
+
     fn run(code: &Bytecode, w: &mut World, fun: RefFun, args: &[V]) -> V {
         let f = &code.functions[fun_index(code, fun).unwrap()];
         let mut r = vec![V::Null; f.regs.len()];
@@ -436,8 +459,10 @@ mod tests {
                     assert_ne!(r[reg.0 as usize], V::Null, "null access op{i}")
                 }
                 Opcode::Null { dst } => r[dst.0 as usize] = V::Null,
+                Opcode::New { dst } => r[dst.0 as usize] = w.new_obj(&[]),
                 Opcode::Bool { dst, value } => r[dst.0 as usize] = V::Bool(value.0),
                 Opcode::Int { dst, ptr } => r[dst.0 as usize] = V::Int(code.ints[ptr.0]),
+                Opcode::Float { dst, ptr } => r[dst.0 as usize] = V::Float(code.floats[ptr.0]),
                 Opcode::GetGlobal { dst, .. } => r[dst.0 as usize] = V::Null,
                 Opcode::Mov { dst, src }
                 | Opcode::UnsafeCast { dst, src }
@@ -451,12 +476,22 @@ mod tests {
                 }
                 Opcode::Incr { dst } => r[dst.0 as usize] = V::Int(int(&r[dst.0 as usize]) + 1),
                 Opcode::Add { dst, a, b } => {
-                    let (x, y) = ints(a, b, &r);
-                    r[dst.0 as usize] = V::Int(x + y)
+                    r[dst.0 as usize] = match (&r[a.0 as usize], &r[b.0 as usize]) {
+                        (V::Float(x), V::Float(y)) => V::Float(x + y),
+                        _ => {
+                            let (x, y) = ints(a, b, &r);
+                            V::Int(x + y)
+                        }
+                    }
                 }
                 Opcode::Field { dst, obj: o, field } => {
                     let name = field_name(code, f.regs[o.0 as usize], *field);
                     r[dst.0 as usize] = w.get(&r[o.0 as usize], &name)
+                }
+                Opcode::SetField { obj: o, field, src } => {
+                    let name = field_name(code, f.regs[o.0 as usize], *field);
+                    let v = r[src.0 as usize].clone();
+                    w.set(&r[o.0 as usize].clone(), &name, v)
                 }
                 Opcode::GetThis { dst, field } => {
                     let name = field_name(code, f.regs[0], *field);
@@ -519,6 +554,11 @@ mod tests {
                 Opcode::JULt { a, b, offset } => {
                     let (x, y) = ints(a, b, &r);
                     if (x as u32) < (y as u32) {
+                        pc = at(*offset)
+                    }
+                }
+                Opcode::JNotLt { a, b, offset } => {
+                    if !(float(&r[a.0 as usize]) < float(&r[b.0 as usize])) {
                         pc = at(*offset)
                     }
                 }
@@ -606,6 +646,33 @@ mod tests {
                             // "Remedy" then "EstantRemedy": all remedies are plain ones.
                             V::Int(std::mem::take(&mut w.remedies))
                         }
+                        "__constructor__" => {
+                            // hxbit.ArrayProxyData.__constructor__(this, array)
+                            w.set(&a[0], "array", a[1].clone());
+                            V::Int(0)
+                        }
+                        "getCurePlan" => {
+                            let arr = w.get(&a[0], "array");
+                            let units = match w.get(&arr, "array") {
+                                V::Raw(v) => v,
+                                _ => vec![],
+                            };
+                            let mut curable = 0i32;
+                            for u in units {
+                                let inj_list = w.get(&u, "injuries");
+                                if let V::Raw(injs) = w.get(&inj_list, "array") {
+                                    for inj in injs {
+                                        let inf = w.get(&inj, "inf");
+                                        let props = w.get(&inf, "props");
+                                        if w.get(&props, "injury") == V::Int(1) {
+                                            curable += 1;
+                                        }
+                                    }
+                                }
+                            }
+                            let n = curable.min(w.remedies.max(0)) as usize;
+                            w.list(vec![V::Int(1); n])
+                        }
                         "getInjuries" => w.get(&a[0], "injuries"),
                         "get_inf" => w.get(&a[0], "inf"),
                         "rebuild" => {
@@ -633,7 +700,7 @@ mod tests {
             .findex;
         w.materials = materials;
         w.remedies = remedies;
-        run(code, w, update, &[this.clone(), V::Null]);
+        run(code, w, update, &[this.clone(), V::Float(1.0)]);
         let (rb, cb) = (w.get(this, "repairBtn"), w.get(this, "cureBtn"));
         (w.get(&rb, "enable"), w.get(&cb, "enable"))
     }
@@ -655,7 +722,12 @@ mod tests {
         w.heal_units = if heal { vec![unit] } else { vec![] };
         let rb = w.new_obj(&[("enable", V::Bool(true))]);
         let cb = w.new_obj(&[("enable", V::Bool(true))]);
-        w.new_obj(&[("game", game), ("repairBtn", rb), ("cureBtn", cb)])
+        w.new_obj(&[
+            ("game", game),
+            ("repairBtn", rb),
+            ("cureBtn", cb),
+            ("cureCheckTimer", V::Float(0.0)),
+        ])
     }
 
     /// The real update bytecode: vanilla rebuilds on every frame of a lasting
@@ -705,33 +777,39 @@ mod tests {
     }
 
     /// The cure check counts getUnitsToHeal, as init does: an injured unit with
-    /// intact armour and a remedy keeps cure enabled (vanilla's repair-list loop
-    /// counted 0 injuries and turned it off / rebuilt every frame).
+    /// intact armour and a remedy enables cure without rebuilding the window.
     #[test]
     fn replayed_cure_counts_units_to_heal() {
         let Some(image) = game() else { return };
         let vanilla = read(&image);
         // Nothing to repair and the repair button already off: only cure is tested.
-        let quiet = |w: &mut World, this: &V| {
+        let quiet = |w: &mut World, this: &V, cure_enable: bool| {
             let rb = w.get(this, "repairBtn");
             w.set(&rb, "enable", V::Bool(false));
+            let cb = w.get(this, "cureBtn");
+            w.set(&cb, "enable", V::Bool(cure_enable));
         };
+        // Cure disagrees with availability (disabled, but 1 healable unit + 1 remedy):
+        // vanilla rebuilds every frame.
         let mut w = World::default();
         let this = scene(&mut w, false, true);
-        quiet(&mut w, &this);
+        quiet(&mut w, &this, false);
         for _ in 0..3 {
             frame(&vanilla, &mut w, &this, 0, 1);
         }
-        assert_eq!(w.rebuilds, 3, "vanilla: cure disagrees with init every frame");
+        assert_eq!(
+            w.rebuilds, 3,
+            "vanilla: cure disagrees every frame -> rebuild"
+        );
 
         let mut patched = read(&image);
         patch_debrief(&mut patched);
         let patched = read(&write(&patched));
         let mut w = World::default();
         let this = scene(&mut w, false, true);
-        quiet(&mut w, &this);
+        quiet(&mut w, &this, false);
         for _ in 0..3 {
-            // Repair stays off; cure: one injury, one remedy -> stays on.
+            // Repair stays off; cure flips on (uses getUnitsToHeal, not getUnitsToRepair) and stays on.
             assert_eq!(
                 frame(&patched, &mut w, &this, 0, 1),
                 (V::Bool(false), V::Bool(true))

@@ -13,10 +13,25 @@ use crate::types::{
 use crate::{Bytecode, ConstantDef, Opcode, RefFun, RefFunKnown, RefGlobal, Str};
 use crate::{Error, Result};
 
+struct CountingReader<'a, R: ?Sized> {
+    inner: &'a mut R,
+    count: usize,
+}
+
+impl<R: Read + ?Sized> Read for CountingReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.count += n;
+        Ok(n)
+    }
+}
+
 impl Bytecode {
     /// Load the bytecode from any source.
     /// Must be a valid hashlink bytecode binary.
     pub fn deserialize(r: &mut impl Read) -> Result<Bytecode> {
+        let mut cr = CountingReader { inner: r, count: 0 };
+        let r = &mut cr;
         let mut header = [0u8; 3];
         r.read_exact(&mut header)?;
         if header != [b'H', b'L', b'B'] {
@@ -26,13 +41,26 @@ impl Bytecode {
             )));
         }
         let version = r.read_u8()?;
-        if !(4..=5).contains(&version) {
+        if !(4..=7).contains(&version) {
             return Err(Error::UnsupportedVersion {
                 version,
                 min: 4,
-                max: 5,
+                max: 7,
             });
         }
+        let (file_size, build_id) = if version >= 7 {
+            let sz = r.read_i32::<LittleEndian>()?;
+            if sz < 24 {
+                return Err(Error::MalformedBytecode(format!(
+                    "Invalid v7 file_size {sz}"
+                )));
+            }
+            let mut id = [0u8; 16];
+            r.read_exact(&mut id)?;
+            (Some(sz as usize), Some(id))
+        } else {
+            (None, None)
+        };
         let flags = read_varu(r)?;
         let has_debug = flags & 1 == 1;
         let nints = read_varu(r)? as usize;
@@ -88,7 +116,7 @@ impl Bytecode {
 
         let mut types = Vec::with_capacity(ntypes);
         for _ in 0..ntypes {
-            types.push(Type::read(r)?);
+            types.push(Type::read(r, version)?);
         }
 
         let mut globals = Vec::with_capacity(nglobals);
@@ -115,6 +143,15 @@ impl Bytecode {
         } else {
             None
         };
+
+        if let Some(expected) = file_size {
+            if r.count != expected {
+                return Err(Error::MalformedBytecode(format!(
+                    "Truncated or trailing bytecode: header file_size {expected}, read {}",
+                    r.count
+                )));
+            }
+        }
 
         // Parsing is finished, we now build links between everything
 
@@ -203,6 +240,7 @@ impl Bytecode {
 
         Ok(Bytecode {
             version,
+            build_id,
             entrypoint,
             ints,
             floats,
@@ -331,7 +369,7 @@ impl TypeObj {
 }
 
 impl Type {
-    pub(crate) fn read(r: &mut impl Read) -> Result<Self> {
+    pub(crate) fn read(r: &mut impl Read, version: u8) -> Result<Self> {
         use crate::Type::*;
         match r.read_u8()? {
             0 => Ok(Void),
@@ -373,7 +411,23 @@ impl Type {
                     for _ in 0..nparams {
                         params.push(RefType::read(r)?);
                     }
-                    constructs.push(EnumConstruct { name, params })
+                    let mut pnames = Vec::new();
+                    if version >= 7 && nparams > 0 {
+                        pnames.reserve(nparams);
+                        for _ in 0..nparams {
+                            let k = read_varu(r)? as usize;
+                            pnames.push(if k == 0 {
+                                None
+                            } else {
+                                Some(RefString(k - 1))
+                            });
+                        }
+                    }
+                    constructs.push(EnumConstruct {
+                        name,
+                        params,
+                        pnames,
+                    })
                 }
                 Ok(Enum {
                     name,
@@ -385,6 +439,7 @@ impl Type {
             20 => Ok(Method(TypeFun::read(r)?)),
             21 => Ok(Struct(TypeObj::read(r)?)),
             22 => Ok(Packed(RefType::read(r)?)),
+            23 => Ok(Guid),
             other => Err(Error::MalformedBytecode(format!(
                 "Invalid type kind '{other}'"
             ))),
@@ -417,6 +472,16 @@ impl Function {
         for _ in 0..nops {
             ops.push(Opcode::read(r)?);
         }
+        let lname = if version >= 7 {
+            let k = read_varu(r)? as usize;
+            if k == 0 {
+                None
+            } else {
+                Some(RefString(k - 1))
+            }
+        } else {
+            None
+        };
 
         // This is extracted from the hashlink source code, do not count on me to explain what it does
         let debug_info = if has_debug {
@@ -459,7 +524,10 @@ impl Function {
             let len = read_varu(r)? as usize;
             let mut assigns = Vec::with_capacity(len);
             for _ in 0..len {
-                assigns.push((RefString::read(r)?, read_vari(r)? as usize));
+                let name = RefString::read(r)?;
+                let pos = read_vari(r)? as usize;
+                let scope_end = if version >= 6 { read_vari(r)? } else { 0 };
+                assigns.push((name, pos, scope_end));
             }
             Some(assigns)
         } else {
@@ -471,6 +539,7 @@ impl Function {
             findex,
             regs,
             ops,
+            lname,
             debug_info,
             assigns,
             parent: None,

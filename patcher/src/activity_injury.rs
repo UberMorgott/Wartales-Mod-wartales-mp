@@ -282,6 +282,7 @@ fn apply(code: &mut Bytecode, p: Plan) -> Result<()> {
         findex: done,
         regs: vec![p.bool_t, p.void_t],
         ops: vec![Opcode::Ret { ret: Reg(1) }],
+        lname: None,
         debug_info: Some(vec![dbg]),
         assigns: Some(vec![]),
         parent: None,

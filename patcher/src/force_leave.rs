@@ -311,7 +311,7 @@ const LOCK_WINDOWS: [(&str, i32); 8] = [
     ("ui.win.UnitInfo", 3),
     ("ui.win.ChooseUnit", 0),
     ("ui.win.fief.FiefMandateDetails", 0),
-    ("ui.win.GarnisonManager", 0),
+    ("ui.win.GarnisonWindow", 0),
     ("ui.win.CounterChest", 0),
     ("ui.win.Craft", 2),
     ("ui.win.Alter", 2),
@@ -558,9 +558,8 @@ struct Plan {
     /// while it waited is dropped).
     w_game: RefField,
     w_removed: RefField,
-    /// st.Unit.isInTroop (guard 3: the player's own company) and its Null<Bool> result.
+    /// st.Unit.isInTroop (guard 3: the player's own company).
     in_troop: RefFun,
-    in_troop_t: RefType,
     // functions
     is_multi: RefFun,
     any_locked: (RefFun, RefType),
@@ -722,10 +721,9 @@ fn plan(code: &Bytecode) -> Result<Plan> {
     let act_unit = typed(act_t, "unit", unit_t)?;
     let u_owner = typed(unit_t, "owner", field(code, game_t, "me")?.1)?;
     let in_troop = method(code, unit_t, "isInTroop")?.findex;
-    let in_troop_t = match sig(code, in_troop)? {
-        (a, r) if a == [unit_t] && matches!(code.types[r.0], Type::Null(x) if x == t.bool_) => r,
-        _ => bail!("unexpected Unit.isInTroop signature"),
-    };
+    if sig(code, in_troop)? != (vec![unit_t], t.bool_) {
+        bail!("unexpected Unit.isInTroop signature");
+    }
     let mut locks = vec![];
     for (name, guard) in LOCK_WINDOWS {
         let ct = obj_type(code, name)?;
@@ -922,7 +920,10 @@ fn plan(code: &Bytecode) -> Result<Plan> {
     let (set_win, set_win_fi) = (sw.findex, fun_index(code, sw.findex)?);
     let sf = method(code, view_t, "setFocus")?;
     let sfa = fun_args(code, sf);
-    if sfa.len() != 3 || sfa[0] != view_t || !matches!(code.types[sfa[2].0], Type::Fun(ref f) if f.args.is_empty()) {
+    if sfa.len() != 3
+        || sfa[0] != view_t
+        || !matches!(code.types[sfa[2].0], Type::Fun(ref f) if f.args.is_empty())
+    {
         bail!("unexpected PlaceView.setFocus signature");
     }
     let (focus_fi, focus_args) = (fun_index(code, sf.findex)?, sfa);
@@ -1023,7 +1024,8 @@ fn plan(code: &Bytecode) -> Result<Plan> {
             bail!("{cls}.{name}: not one anyPlayerLocked call");
         };
         self_gates.push((fi, at));
-    }    let o2 = obj_type(code, "h2d.Object")?;
+    }
+    let o2 = obj_type(code, "h2d.Object")?;
     let sv = obj(code, o2)?
         .protos
         .iter()
@@ -1250,7 +1252,6 @@ fn plan(code: &Bytecode) -> Result<Plan> {
         w_game,
         w_removed,
         in_troop,
-        in_troop_t,
         is_multi,
         any_locked: (any_locked, lock_ref),
         get_locked,
@@ -2448,13 +2449,12 @@ fn add_closable(code: &mut Bytecode, p: &Plan, dyn_t: RefType) -> Result<RefFun>
     );
     // cand: the window just above `w` in its list when it is a location modal
     let cand = r.r(p.win_t);
-    let (npc, me, lw, ncr, un, nb) = (
+    let (npc, me, lw, ncr, un) = (
         r.r(t.bool_),
         r.r(p.g_me.1),
         r.r(p.bp_locked.1),
         r.r(p.npc_cls.1),
         r.r(unit_t),
-        r.r(p.in_troop_t),
     );
     let cls: Vec<(Reg, Option<Reg>)> = p
         .locks
@@ -2470,8 +2470,7 @@ fn add_closable(code: &mut Bytecode, p: &Plan, dyn_t: RefType) -> Result<RefFun>
     let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
     // Guard 3: falls through only for the sheet of a unit outside the troop
     // while this player is locked with an NPC; else jumps to `not`.
-    let sheet = |a: &mut Asm, l: &Lock, cw: Reg, not: &'static str, tag: &str| {
-        let out: &'static str = Box::leak(format!("{tag}_sheet").into_boxed_str());
+    let sheet = |a: &mut Asm, l: &Lock, cw: Reg, not: &'static str| {
         a.jmp(
             Opcode::JFalse {
                 cond: npc,
@@ -2486,16 +2485,12 @@ fn add_closable(code: &mut Bytecode, p: &Plan, dyn_t: RefType) -> Result<RefFun>
             field: l.unit.expect("guard 3 unit"),
         });
         a.jmp(Opcode::JNull { reg: un, offset: 0 }, not);
-        // isInTroop: null (no owner: a recruit / NPC) or Bool
         a.op(Opcode::Call1 {
-            dst: nb,
+            dst: b,
             fun: p.in_troop,
             arg0: un,
         });
-        a.jmp(Opcode::JNull { reg: nb, offset: 0 }, out);
-        a.op(Opcode::SafeCast { dst: b, src: nb });
         a.jmp(Opcode::JTrue { cond: b, offset: 0 }, not);
-        a.label(out);
     };
     // `w` (a modal window) belongs to the location: MODAL_OK -> `ok`, a lock
     // class (guard 3 only as the NPC sheet) -> `block` (it was not closable: it
@@ -2526,7 +2521,7 @@ fn add_closable(code: &mut Bytecode, p: &Plan, dyn_t: RefType) -> Result<RefFun>
                 if l.guard == 3 {
                     let next = leak(format!("{site}_n{j}"));
                     a.jmp(Opcode::JFalse { cond: b, offset: 0 }, next);
-                    sheet(a, l, cw.expect("guard 3 reg"), next, next);
+                    sheet(a, l, cw.expect("guard 3 reg"), next);
                     a.jmp(Opcode::JAlways { offset: 0 }, block);
                     a.label(next);
                 } else {
@@ -2688,7 +2683,7 @@ fn add_closable(code: &mut Bytecode, p: &Plan, dyn_t: RefType) -> Result<RefFun>
             if l.guard == 3 {
                 // the player's own sheet (or any while not NPC-locked): not a
                 // location window
-                sheet(&mut a, l, cw.expect("guard 3 reg"), SKIP[k][j], SKIP[k][j]);
+                sheet(&mut a, l, cw.expect("guard 3 reg"), SKIP[k][j]);
             }
             if let (Some(f), Some(cw)) = (l.act, cw) {
                 a.op(Opcode::UnsafeCast { dst: cw, src: w });
@@ -3239,7 +3234,13 @@ fn add_activity(code: &mut Bytecode, p: &Plan, dyn_t: RefType) -> Result<RefFun>
                 obj: Reg(0),
                 field: p.g_mode.0,
             });
-            a.jmp(Opcode::JNull { reg: mode, offset: 0 }, out);
+            a.jmp(
+                Opcode::JNull {
+                    reg: mode,
+                    offset: 0,
+                },
+                out,
+            );
             a.op(Opcode::Field {
                 dst: lst,
                 obj: mode,
@@ -3252,14 +3253,26 @@ fn add_activity(code: &mut Bytecode, p: &Plan, dyn_t: RefType) -> Result<RefFun>
                 obj: Reg(0),
                 field: p.g_gui.0,
             });
-            a.jmp(Opcode::JNull { reg: gui, offset: 0 }, out);
+            a.jmp(
+                Opcode::JNull {
+                    reg: gui,
+                    offset: 0,
+                },
+                out,
+            );
             a.op(Opcode::Field {
                 dst: lst,
                 obj: gui,
                 field: p.u_windows.0,
             });
         }
-        a.jmp(Opcode::JNull { reg: lst, offset: 0 }, out);
+        a.jmp(
+            Opcode::JNull {
+                reg: lst,
+                offset: 0,
+            },
+            out,
+        );
         top_down(&mut a, p, lst, i, zero, raw, d, w, head, out);
         a.op(Opcode::GetGlobal {
             dst: acr,
@@ -3323,7 +3336,14 @@ fn add_self_locked(code: &mut Bytecode, p: &Plan) -> Result<RefFun> {
         value: ValBool(false),
     });
     a.op(Opcode::Ret { ret: b });
-    push_fn(code, vec![p.game_t, p.any_locked.1], t.bool_, r.0, a.finish(), p.dbg_file)
+    push_fn(
+        code,
+        vec![p.game_t, p.any_locked.1],
+        t.bool_,
+        r.0,
+        a.finish(),
+        p.dbg_file,
+    )
 }
 /// `flShow(win)`, run from Controller.waitGameAlive (re-run every frame): a
 /// window flSetWin held back. Dropped once removed; queued again while this
@@ -3375,13 +3395,25 @@ fn add_show(code: &mut Bytecode, p: &Plan, minigame: RefFun) -> Result<RefFun> {
         obj: g,
         field: p.g_ctrl.0,
     });
-    a.jmp(Opcode::JNull { reg: ctrl, offset: 0 }, "ret");
+    a.jmp(
+        Opcode::JNull {
+            reg: ctrl,
+            offset: 0,
+        },
+        "ret",
+    );
     a.op(Opcode::Field {
         dst: lst,
         obj: ctrl,
         field: p.c_wait_alive.0,
     });
-    a.jmp(Opcode::JNull { reg: lst, offset: 0 }, "ret");
+    a.jmp(
+        Opcode::JNull {
+            reg: lst,
+            offset: 0,
+        },
+        "ret",
+    );
     a.op(Opcode::InstanceClosure {
         dst: cb,
         fun: me_f,
@@ -3400,7 +3432,13 @@ fn add_show(code: &mut Bytecode, p: &Plan, minigame: RefFun) -> Result<RefFun> {
         obj: g,
         field: p.g_mode.0,
     });
-    a.jmp(Opcode::JNull { reg: mode, offset: 0 }, "ret");
+    a.jmp(
+        Opcode::JNull {
+            reg: mode,
+            offset: 0,
+        },
+        "ret",
+    );
     a.op(Opcode::Bool {
         dst: b,
         value: ValBool(true),
@@ -3463,7 +3501,13 @@ fn add_set_win(
     );
     let (root, b2) = (r.r(p.w_root.1), r.r(t.bool_));
     let mut a = Asm::new();
-    a.jmp(Opcode::JNull { reg: Reg(1), offset: 0 }, "no");
+    a.jmp(
+        Opcode::JNull {
+            reg: Reg(1),
+            offset: 0,
+        },
+        "no",
+    );
     a.op(Opcode::Field {
         dst: b,
         obj: Reg(1),
@@ -3524,13 +3568,25 @@ fn add_set_win(
         obj: g,
         field: p.g_ctrl.0,
     });
-    a.jmp(Opcode::JNull { reg: ctrl, offset: 0 }, "no");
+    a.jmp(
+        Opcode::JNull {
+            reg: ctrl,
+            offset: 0,
+        },
+        "no",
+    );
     a.op(Opcode::Field {
         dst: lst,
         obj: ctrl,
         field: p.c_wait_alive.0,
     });
-    a.jmp(Opcode::JNull { reg: lst, offset: 0 }, "no");
+    a.jmp(
+        Opcode::JNull {
+            reg: lst,
+            offset: 0,
+        },
+        "no",
+    );
     a.op(Opcode::Bool {
         dst: b,
         value: ValBool(false),
@@ -3567,7 +3623,14 @@ fn add_set_win(
         value: ValBool(false),
     });
     a.op(Opcode::Ret { ret: b });
-    push_fn(code, vec![p.g_mode.1, p.win_t], t.bool_, r.0, a.finish(), p.dbg_file)
+    push_fn(
+        code,
+        vec![p.g_mode.1, p.win_t],
+        t.bool_,
+        r.0,
+        a.finish(),
+        p.dbg_file,
+    )
 }
 
 /// `flFocus(view, e, cb) -> Bool`, at op 0 of PlaceView.setFocus (the dialog
@@ -3577,12 +3640,7 @@ fn add_set_win(
 fn add_focus(code: &mut Bytecode, p: &Plan, minigame: RefFun) -> Result<RefFun> {
     let t = &p.t;
     let mut r = Regs(p.focus_args.clone());
-    let (gc, g, b, v) = (
-        r.r(p.g_cls.1),
-        r.r(p.game_t),
-        r.r(t.bool_),
-        r.r(t.void),
-    );
+    let (gc, g, b, v) = (r.r(p.g_cls.1), r.r(p.game_t), r.r(t.bool_), r.r(t.void));
     let mut a = Asm::new();
     a.op(Opcode::GetGlobal {
         dst: gc,
@@ -3600,7 +3658,13 @@ fn add_focus(code: &mut Bytecode, p: &Plan, minigame: RefFun) -> Result<RefFun> 
         arg0: g,
     });
     a.jmp(Opcode::JFalse { cond: b, offset: 0 }, "no");
-    a.jmp(Opcode::JNull { reg: Reg(2), offset: 0 }, "yes");
+    a.jmp(
+        Opcode::JNull {
+            reg: Reg(2),
+            offset: 0,
+        },
+        "yes",
+    );
     a.op(Opcode::CallClosure {
         dst: v,
         fun: Reg(2),
@@ -3618,7 +3682,14 @@ fn add_focus(code: &mut Bytecode, p: &Plan, minigame: RefFun) -> Result<RefFun> 
         value: ValBool(false),
     });
     a.op(Opcode::Ret { ret: b });
-    push_fn(code, p.focus_args.clone(), t.bool_, r.0, a.finish(), p.dbg_file)
+    push_fn(
+        code,
+        p.focus_args.clone(),
+        t.bool_,
+        r.0,
+        a.finish(),
+        p.dbg_file,
+    )
 }
 
 /// Show or hide window `w` through its own windowRoot (Window.createWindow
@@ -3631,7 +3702,13 @@ fn show_win(a: &mut Asm, p: &Plan, w: Reg, root: Reg, flag: Reg, b: Reg) {
         obj: w,
         field: p.w_root.0,
     });
-    a.jmp(Opcode::JNotNull { reg: root, offset: 0 }, "sw_root");
+    a.jmp(
+        Opcode::JNotNull {
+            reg: root,
+            offset: 0,
+        },
+        "sw_root",
+    );
     a.op(Opcode::Mov { dst: root, src: w });
     a.label("sw_root");
     a.op(if p.set_vis.1 >= 0 {
@@ -3707,7 +3784,13 @@ fn add_mine(code: &mut Bytecode, p: &Plan, dyn_t: RefType) -> Result<RefFun> {
     });
     a.jmp(Opcode::JNull { reg: d, offset: 0 }, "no");
     a.op(Opcode::SafeCast { dst: act, src: d });
-    a.jmp(Opcode::JNull { reg: act, offset: 0 }, "no");
+    a.jmp(
+        Opcode::JNull {
+            reg: act,
+            offset: 0,
+        },
+        "no",
+    );
     a.op(Opcode::Field {
         dst: un,
         obj: act,
@@ -3744,7 +3827,14 @@ fn add_mine(code: &mut Bytecode, p: &Plan, dyn_t: RefType) -> Result<RefFun> {
         value: ValBool(true),
     });
     a.op(Opcode::Ret { ret: b });
-    push_fn(code, vec![p.game_t, p.win_t], t.bool_, r.0, a.finish(), p.dbg_file)
+    push_fn(
+        code,
+        vec![p.game_t, p.win_t],
+        t.bool_,
+        r.0,
+        a.finish(),
+        p.dbg_file,
+    )
 }
 /// `flActRec(ctrl, player, element, callbId)` at Controller.startActivity__impl
 /// entry: on the host, another player's activity start records `player ->
@@ -4007,7 +4097,13 @@ fn add_hold(
         field: p.sp_array.0,
     });
     a.op(Opcode::SafeCast { dst: lst, src: spa });
-    a.jmp(Opcode::JNull { reg: lst, offset: 0 }, "no");
+    a.jmp(
+        Opcode::JNull {
+            reg: lst,
+            offset: 0,
+        },
+        "no",
+    );
     a.op(Opcode::Int { dst: zero, ptr: i0 });
     a.op(Opcode::Field {
         dst: n,
@@ -4117,7 +4213,14 @@ fn add_hold(
         value: ValBool(true),
     });
     a.op(Opcode::Ret { ret: b });
-    push_fn(code, vec![p.game_t, p.g_me.1], t.bool_, r.0, a.finish(), p.dbg_file)
+    push_fn(
+        code,
+        vec![p.game_t, p.g_me.1],
+        t.bool_,
+        r.0,
+        a.finish(),
+        p.dbg_file,
+    )
 }
 /// `flPump(ctrl)`, from Controller.waitGameAlive (every frame): while flHold the
 /// held switch keeps waiting; then it runs the queue the vanilla way
@@ -4194,7 +4297,10 @@ fn add_pump(
     });
     a.jmp(Opcode::JFalse { cond: b, offset: 0 }, "free");
     // still busy: the settle time starts again once it is free
-    a.op(Opcode::Float { dst: since, ptr: f0 });
+    a.op(Opcode::Float {
+        dst: since,
+        ptr: f0,
+    });
     a.op(Opcode::SetGlobal {
         global: free_since,
         src: since,
@@ -4220,7 +4326,10 @@ fn add_pump(
         global: free_since,
         src: now,
     });
-    a.op(Opcode::Mov { dst: since, src: now });
+    a.op(Opcode::Mov {
+        dst: since,
+        src: now,
+    });
     a.label("wait");
     a.op(Opcode::Float {
         dst: lim,
@@ -4245,7 +4354,13 @@ fn add_pump(
         obj: Reg(0),
         field: p.c_wait_alive.0,
     });
-    a.jmp(Opcode::JNull { reg: lst, offset: 0 }, "done");
+    a.jmp(
+        Opcode::JNull {
+            reg: lst,
+            offset: 0,
+        },
+        "done",
+    );
     a.op(Opcode::InstanceClosure {
         dst: cb,
         fun: me_f,
@@ -4259,7 +4374,10 @@ fn add_pump(
     });
     a.op(Opcode::Ret { ret: v });
     a.label("done");
-    a.op(Opcode::Float { dst: since, ptr: f0 });
+    a.op(Opcode::Float {
+        dst: since,
+        ptr: f0,
+    });
     a.op(Opcode::SetGlobal {
         global: free_since,
         src: since,
@@ -4286,7 +4404,13 @@ fn add_pump(
         obj: Reg(0),
         field: p.c_wait_locks.0,
     });
-    a.jmp(Opcode::JNull { reg: lst, offset: 0 }, "run");
+    a.jmp(
+        Opcode::JNull {
+            reg: lst,
+            offset: 0,
+        },
+        "run",
+    );
     a.op(Opcode::Field {
         dst: n,
         obj: lst,
@@ -4428,7 +4552,13 @@ fn add_sync_held(
         obj: Reg(0),
         field: p.c_wait_alive.0,
     });
-    a.jmp(Opcode::JNull { reg: lst, offset: 0 }, "no");
+    a.jmp(
+        Opcode::JNull {
+            reg: lst,
+            offset: 0,
+        },
+        "no",
+    );
     a.op(Opcode::SetGlobal {
         global: pumping,
         src: Reg(0),
@@ -4545,13 +4675,25 @@ fn add_defer(code: &mut Bytecode, p: &Plan, minigame: RefFun, mine: RefFun) -> R
         obj: g,
         field: p.g_ctrl.0,
     });
-    a.jmp(Opcode::JNull { reg: ctrl, offset: 0 }, "no");
+    a.jmp(
+        Opcode::JNull {
+            reg: ctrl,
+            offset: 0,
+        },
+        "no",
+    );
     a.op(Opcode::Field {
         dst: lst,
         obj: ctrl,
         field: p.c_wait_alive.0,
     });
-    a.jmp(Opcode::JNull { reg: lst, offset: 0 }, "no");
+    a.jmp(
+        Opcode::JNull {
+            reg: lst,
+            offset: 0,
+        },
+        "no",
+    );
     a.op(Opcode::GetGlobal {
         dst: b,
         global: logged,
@@ -7113,8 +7255,20 @@ fn apply(code: &mut Bytecode, p: &Plan) -> Result<Added> {
             *fun = self_locked;
         }
     }
-    guard_hook_args(&mut code.functions[p.set_win_fi], p.t.bool_, p.t.void, set_win, 2);
-    guard_hook_args(&mut code.functions[p.focus_fi], p.t.bool_, p.t.void, focus, 3);
+    guard_hook_args(
+        &mut code.functions[p.set_win_fi],
+        p.t.bool_,
+        p.t.void,
+        set_win,
+        2,
+    );
+    guard_hook_args(
+        &mut code.functions[p.focus_fi],
+        p.t.bool_,
+        p.t.void,
+        focus,
+        3,
+    );
     let release = add_release(code, p, &wg, minigame)?;
     let fns = Fns {
         why,
@@ -7288,7 +7442,13 @@ fn apply(code: &mut Bytecode, p: &Plan) -> Result<Added> {
 
 /// Indices of every function `apply` edits.
 fn touched(p: &Plan) -> Vec<usize> {
-    let mut v = vec![p.update_fi, p.try_close_fi, p.leave_fi, p.content_fi, p.alive_fi];
+    let mut v = vec![
+        p.update_fi,
+        p.try_close_fi,
+        p.leave_fi,
+        p.content_fi,
+        p.alive_fi,
+    ];
     v.extend([p.set_win_fi, p.focus_fi]);
     v.extend(p.self_gates.iter().map(|&(fi, _)| fi));
     v.extend(p.sync_sites.iter().map(|&(fi, _)| fi));
@@ -7471,7 +7631,9 @@ mod tests {
         for &(fi, at) in &p.sync_sites {
             let (a, b) = (&orig.functions[fi], &back.functions[fi]);
             assert_eq!(a.ops.len(), b.ops.len());
-            assert!(matches!(b.ops[at], Opcode::Call1 { fun, arg0: Reg(0), .. } if fun == added.sync_held));
+            assert!(
+                matches!(b.ops[at], Opcode::Call1 { fun, arg0: Reg(0), .. } if fun == added.sync_held)
+            );
             check_types(&back, b, at..at + 1);
         }
         // S: Npc.talk / Chest.action call flSelfLocked instead of anyPlayerLocked.
@@ -7483,7 +7645,10 @@ mod tests {
             check_types(&back, b, at..at + 1);
         }
         // W: `if (hook(args)) return;` in front of setWindow / setFocus.
-        for (fi, fun, n) in [(p.set_win_fi, added.set_win, 2), (p.focus_fi, added.focus, 3)] {
+        for (fi, fun, n) in [
+            (p.set_win_fi, added.set_win, 2),
+            (p.focus_fi, added.focus, 3),
+        ] {
             let (a, b) = (&orig.functions[fi], &back.functions[fi]);
             shifted(a, b, 0, 3);
             assert!(matches!(
@@ -7892,7 +8057,11 @@ mod tests {
         let p = plan(&code).expect("plan");
         let n = code.functions.len();
         let added = apply(&mut code, &p).expect("apply");
-        let craft = p.locks.iter().find(|l| l.act.is_some()).expect("Craft lock");
+        let craft = p
+            .locks
+            .iter()
+            .find(|l| l.act.is_some())
+            .expect("Craft lock");
         let (base, push, println) = (p.base_check, p.arr_push, p.println);
         let mut s = Sim::new(
             &code,
@@ -7912,7 +8081,8 @@ mod tests {
             },
             |_, pi, _| panic!("virtual call {pi}"),
         );
-        s.c.globals.insert(p.act_win_cls.0 .0, V::S("ActivityWindow".into()));
+        s.c.globals
+            .insert(p.act_win_cls.0 .0, V::S("ActivityWindow".into()));
         s.c.globals.insert(craft.g.0, V::S("Craft".into()));
         let c = &mut s.c;
         let (me, other) = (c.obj(&[]), c.obj(&[]));

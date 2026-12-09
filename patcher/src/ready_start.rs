@@ -358,6 +358,9 @@ fn plan(code: &Bytecode) -> Result<Plan> {
     let ready_ctor = RefEnumConstruct(2);
     let h = &code.functions[join_fi];
     let cwt_t = obj_type(code, "lib.ClientWT")?;
+    let base_t = obj_type(code, "hl.BaseType")?;
+    let base_check = method(code, base_t, "check")?.findex;
+    let base_downcast = method(code, base_t, "downcast").ok().map(|f| f.findex);
     let checks: Vec<(RefGlobal, RefFun)> = h
         .ops
         .windows(2)
@@ -374,12 +377,18 @@ fn plan(code: &Bytecode) -> Result<Plan> {
             _ => None,
         })
         .collect();
-    let [(cwt_cls, check)] = checks[..] else {
+    let [(cwt_cls, h_check)] = checks[..] else {
         bail!("the message handler: expected one ClientWT check of the client");
     };
-    if sig(code, check)?.1 != bool_t || sig(code, check)?.0.len() != 2 {
+    let h_ok = (h_check == base_check && sig(code, h_check)?.1 == bool_t)
+        || (Some(h_check) == base_downcast && sig(code, h_check)?.1 == dyn_t);
+    if !h_ok || sig(code, h_check)?.0.len() != 2 {
         bail!("the message handler: the client check is not a type check");
     }
+    if sig(code, base_check)?.1 != bool_t || sig(code, base_check)?.0.len() != 2 {
+        bail!("hl.BaseType.check is not a type check");
+    }
+    let check = base_check;
     let client_t = obj_type(code, "mpman.net.Client")?;
     if !is_sub(code, cwt_t, client_t) || !is_sub(code, cwt_t, nc_t) {
         bail!("lib.ClientWT is not an mpman.net.Client / hxbit.NetworkClient");
@@ -1883,7 +1892,13 @@ fn add_tick(
     });
     a.jmp(Opcode::JTrue { cond: b, offset: 0 }, "ab");
     fld(&mut a, opt, game, p.game_options.0);
-    a.jmp(Opcode::JNull { reg: opt, offset: 0 }, "conn");
+    a.jmp(
+        Opcode::JNull {
+            reg: opt,
+            offset: 0,
+        },
+        "conn",
+    );
     fld(&mut a, multi, opt, p.opt_multi.0);
     a.jmp(
         Opcode::JNull {
@@ -1893,7 +1908,13 @@ fn add_tick(
         "conn",
     );
     fld(&mut a, rem, multi, p.multi_removed.0);
-    a.jmp(Opcode::JNull { reg: rem, offset: 0 }, "conn");
+    a.jmp(
+        Opcode::JNull {
+            reg: rem,
+            offset: 0,
+        },
+        "conn",
+    );
     a.op(Opcode::Call2 {
         dst: b,
         fun: p.contains,
@@ -1948,7 +1969,13 @@ fn add_tick(
         fun: p.println,
         arg0: txt,
     });
-    a.jmp(Opcode::JNull { reg: sur, offset: 0 }, "alone");
+    a.jmp(
+        Opcode::JNull {
+            reg: sur,
+            offset: 0,
+        },
+        "alone",
+    );
     fld(&mut a, cnt0, game, p.game_ready);
     forced_ready(&mut a, sur, "caught3");
     fld(&mut a, b, game, p.game_started);
@@ -2002,7 +2029,13 @@ fn add_tick(
     });
     a.jmp(Opcode::JAlways { offset: 0 }, "ab");
     a.label("ab_end");
-    a.jmp(Opcode::JNotNull { reg: sur, offset: 0 }, "replay");
+    a.jmp(
+        Opcode::JNotNull {
+            reg: sur,
+            offset: 0,
+        },
+        "replay",
+    );
     fld(&mut a, cnt, game, p.game_ready);
     a.jmp(
         Opcode::JSGte {
@@ -2565,6 +2598,13 @@ mod tests {
             }
             let name = s(code, code.functions[fun_index(code, f).unwrap()].name);
             match name {
+                "downcast" => {
+                    if matches!(args[1], V::R(c) if self.users.contains_key(&c)) {
+                        args[1].clone()
+                    } else {
+                        V::Null
+                    }
+                }
                 "string" => V::S(format!("{:?}", args[0])),
                 "gameplayStart" => {
                     self.set(self.game, p.game_started, V::B(true));
@@ -2692,7 +2732,8 @@ mod tests {
                     Opcode::JSGte { a, b, offset }
                     | Opcode::JSLt { a, b, offset }
                     | Opcode::JULt { a, b, offset } => {
-                        if let (V::F(x), V::F(y), Opcode::JSLt { .. }) = (&r[rg(a)], &r[rg(b)], op) {
+                        if let (V::F(x), V::F(y), Opcode::JSLt { .. }) = (&r[rg(a)], &r[rg(b)], op)
+                        {
                             if x < y {
                                 jump(&mut pc, *offset);
                             }
@@ -2783,12 +2824,21 @@ mod tests {
             if fixed {
                 assert_eq!(s.ready_count(), V::I(4));
                 // only the counted clients get the start
-                let sent: Vec<&Ev> = s.events.iter().filter(|e| matches!(e, Ev::Send(_))).collect();
+                let sent: Vec<&Ev> = s
+                    .events
+                    .iter()
+                    .filter(|e| matches!(e, Ev::Send(_)))
+                    .collect();
                 assert_eq!(sent, [&Ev::Send(a), &Ev::Send(b)]);
             }
         }
         // A newly connected client that is still loading restarts the wait.
-        let mut s = Sim::new(&code, &p, &["host", "a", "b", "c"], Some(orig.functions.len()));
+        let mut s = Sim::new(
+            &code,
+            &p,
+            &["host", "a", "b", "c"],
+            Some(orig.functions.len()),
+        );
         s.now = 10.0;
         let a = s.connect("a");
         s.ready(a);

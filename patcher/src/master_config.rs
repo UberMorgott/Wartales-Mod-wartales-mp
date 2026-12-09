@@ -18,8 +18,15 @@ use super::*;
 
 const MASTER_HOSTS: [&str; 2] = ["master.shirogames.com", "master2.shirogames.com"];
 const LOOPBACK: [&str; 9] = [
-    "127.0.0.1", "127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5", "127.0.0.6", "127.0.0.7",
-    "127.0.0.8", "127.0.0.9",
+    "127.0.0.1",
+    "127.0.0.2",
+    "127.0.0.3",
+    "127.0.0.4",
+    "127.0.0.5",
+    "127.0.0.6",
+    "127.0.0.7",
+    "127.0.0.8",
+    "127.0.0.9",
 ];
 
 /// Where the master listens: 127.0.0.1, or 127.0.0.N for harness instance N.
@@ -62,12 +69,17 @@ fn plan(code: &Bytecode) -> Result<Plan> {
         let Opcode::GetGlobal { global, .. } = op else {
             continue;
         };
-        let Some(k) = string_constant(code, *global).and_then(|v| MASTER_HOSTS.iter().position(|h| *h == v))
+        let Some(k) =
+            string_constant(code, *global).and_then(|v| MASTER_HOSTS.iter().position(|h| *h == v))
         else {
             continue;
         };
         if hosts[k].replace(i).is_some() {
-            bail!("getMPManConfig fn@{}: {} loaded twice", f.findex.0, MASTER_HOSTS[k]);
+            bail!(
+                "getMPManConfig fn@{}: {} loaded twice",
+                f.findex.0,
+                MASTER_HOSTS[k]
+            );
         }
     }
     let [Some(h0), Some(h1)] = hosts else {
@@ -99,7 +111,11 @@ fn plan(code: &Bytecode) -> Result<Plan> {
             ssl.len()
         );
     };
-    Ok(Plan { fi, hosts: [h0, h1], ssl })
+    Ok(Plan {
+        fi,
+        hosts: [h0, h1],
+        ssl,
+    })
 }
 
 fn apply(code: &mut Bytecode, p: Plan) -> Result<()> {
@@ -168,9 +184,18 @@ mod tests {
             };
             assert_eq!(string_constant(&back, global), Some("127.0.0.1"));
         }
-        assert!(matches!(b.ops[p.ssl], Opcode::Bool { value: hlbc::types::ValBool(false), .. }));
+        assert!(matches!(
+            b.ops[p.ssl],
+            Opcode::Bool {
+                value: hlbc::types::ValBool(false),
+                ..
+            }
+        ));
         // The port stays 60442.
-        assert!(b.ops.iter().any(|op| matches!(op, Opcode::Int { ptr, .. } if back.ints[ptr.0] == 60442)));
+        assert!(b
+            .ops
+            .iter()
+            .any(|op| matches!(op, Opcode::Int { ptr, .. } if back.ints[ptr.0] == 60442)));
 
         let mut again = read(&patched);
         assert!(plan(&again).is_err(), "applies twice");

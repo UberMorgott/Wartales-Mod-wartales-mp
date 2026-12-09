@@ -104,23 +104,26 @@ fn plan(code: &Bytecode) -> Result<Plan> {
     if (0..at).any(|i| i != at - 2 && jump_targets(f, i).contains(&at)) || switch_in {
         bail!("initAlive: another jump enters the loop");
     }
-    // The loop: aliveStates.shift() and `check(cls, st)` before init.
+    // The loop: aliveStates.shift() and `check(cls, st)` or `downcast(cls, st)` before init.
+    let base_t = obj_type(code, "hl.BaseType")?;
+    let check = method(code, base_t, "check")?.findex;
+    let downcast = method(code, base_t, "downcast").ok().map(|f| f.findex);
     let shift = o[at..]
         .iter()
         .any(|op| matches!(op, Opcode::Call1 { fun, .. } if fname(code, *fun) == "shift"));
     let checks: Vec<RefFun> = o[at..]
         .iter()
         .filter_map(|op| match op {
-            Opcode::Call2 { fun, .. } if fname(code, *fun) == "check" => Some(*fun),
+            Opcode::Call2 { fun, .. } if *fun == check || Some(*fun) == downcast => Some(*fun),
             _ => None,
         })
         .collect();
-    let [check] = checks[..] else {
+    if checks.len() != 1 {
         bail!(
             "initAlive: expected one class check, found {}",
             checks.len()
         );
-    };
+    }
     let (ca, cr) = sig(code, check)?;
     if !shift || ca.len() != 2 || ca[1] != dyn_t || cr != bool_t {
         bail!("initAlive: unexpected loop");
@@ -369,6 +372,13 @@ mod tests {
                 if fun == pb.check {
                     return Some(V::B(core.key_get(&args[1], "xent") == V::B(true)));
                 }
+                if fname(code, fun) == "downcast" {
+                    return Some(if core.key_get(&args[1], "xent") == V::B(true) {
+                        args[1].clone()
+                    } else {
+                        V::Null
+                    });
+                }
                 if fname(code, fun) == "shift" {
                     let a = &args[0];
                     let V::I(n) = core.get(a, a_len) else {
@@ -448,7 +458,10 @@ mod tests {
 
         let (inits, after, other, pre) = run(&code);
         // ents = [ea, eb, ec]: the bind set the null ones, left ec's own battle.
-        assert_eq!(pre[2], other, "bind leaves an already-bound entity's battle");
+        assert_eq!(
+            pre[2], other,
+            "bind leaves an already-bound entity's battle"
+        );
         assert!(pre[0] != V::Null && pre[0] == pre[1], "{pre:?}");
         assert_eq!(inits.len(), 3, "{inits:?}");
         assert!(inits.iter().all(|i| i[1] == V::B(true)), "{inits:?}");

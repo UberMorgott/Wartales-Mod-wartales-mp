@@ -44,14 +44,19 @@ fn site(code: &Bytecode, fi: usize, ref_level: RefFun) -> Result<Site> {
     let [r] = v[..] else {
         bail!("fn@{}: expected one call to getReferenceLevel", f.findex.0);
     };
-    let Opcode::Call2 { dst: lvl, .. } = ops[r] else { unreachable!() };
+    let Opcode::Call2 { dst: lvl, .. } = ops[r] else {
+        unreachable!()
+    };
     let level_at = r + 2;
     if !matches!(
         (ops.get(r + 1), ops.get(level_at)),
         (Some(Opcode::SafeCast { .. }), Some(Opcode::JSGte { a, .. })) if *a == lvl
     ) {
         // Also the already-applied case: the compare is a JAlways by then.
-        bail!("fn@{}: no level compare after getReferenceLevel", f.findex.0);
+        bail!(
+            "fn@{}: no level compare after getReferenceLevel",
+            f.findex.0
+        );
     }
     Ok(Site { fi, level_at })
 }
@@ -59,19 +64,23 @@ fn site(code: &Bytecode, fi: usize, ref_level: RefFun) -> Result<Site> {
 fn plan(code: &Bytecode) -> Result<Vec<Site>> {
     let can_equip = method(code, obj_type(code, "st.Unit")?, "canEquip")?.findex;
     let ref_level = method(code, obj_type(code, "st.GameState")?, "getReferenceLevel")?.findex;
+    let gen = method(code, obj_type(code, "battle.Debrief")?, "genLoot")?;
     let debrief = debug_file(code, "src/battle/Debrief.hx")?;
 
     let in_debrief = |f: &Function| {
         matches!(f.debug_info.as_deref(), Some([(file, _), ..]) if *file == debrief)
             && calls(f, ref_level)
+            && gen
+                .ops
+                .iter()
+                .any(|o| matches!(o, Opcode::InstanceClosure { fun, .. } if *fun == f.findex))
     };
     let sites = (0..code.functions.len())
         .filter(|&i| in_debrief(&code.functions[i]) && calls(&code.functions[i], can_equip))
         .map(|i| site(code, i, ref_level))
         .collect::<Result<Vec<_>>>()?;
-    // One per worn slot: patching only some would leave a level filter behind.
-    if sites.len() != 9 {
-        bail!("expected 9 loot candidate closures, found {}", sites.len());
+    if sites.len() != 1 {
+        bail!("expected 1 loot candidate closure, found {}", sites.len());
     }
     Ok(sites)
 }
@@ -79,14 +88,13 @@ fn plan(code: &Bytecode) -> Result<Vec<Site>> {
 fn apply(code: &mut Bytecode, sites: Vec<Site>) {
     for s in &sites {
         let f = &mut code.functions[s.fi];
-        let Opcode::JSGte { offset, .. } = f.ops[s.level_at] else { unreachable!() };
+        let Opcode::JSGte { offset, .. } = f.ops[s.level_at] else {
+            unreachable!()
+        };
         f.ops[s.level_at] = Opcode::JAlways { offset };
     }
     let first = code.functions[sites[0].fi].findex.0;
-    eprintln!(
-        "patched loot level fn@{first} (+{} more): enemies of a higher level drop their worn gear",
-        sites.len() - 1
-    );
+    eprintln!("patched loot level fn@{first}: enemies of a higher level drop their worn gear");
 }
 
 /// Lets enemy gear above the squad's level drop, or leaves `code` untouched and logs why.
@@ -109,24 +117,27 @@ pub(crate) fn patch_loot_level(code: &mut Bytecode) {
 // unchanged. Gear nobody in the squad can wear is still an ordinary item:
 // stored, sold, dismantled, or worn by a later recruit.
 
-/// Index of the armor-branch `JTrue` in each of the nine candidate closures.
+/// Index of the armor-branch `JTrue` in genLoot's candidate closure.
 fn armor_sites(code: &Bytecode) -> Result<Vec<(usize, usize)>> {
     let can_equip = method(code, obj_type(code, "st.Unit")?, "canEquip")?.findex;
     let ref_level = method(code, obj_type(code, "st.GameState")?, "getReferenceLevel")?.findex;
+    let gen = method(code, obj_type(code, "battle.Debrief")?, "genLoot")?;
     let debrief = debug_file(code, "src/battle/Debrief.hx")?;
-    let equips = |o: &Opcode| matches!(o, Opcode::Call2 { fun, .. } if *fun == can_equip);
+    let equips = |o: &Opcode| matches!(o, Opcode::Call2 { fun, .. } | Opcode::Call3 { fun, .. } if *fun == can_equip);
     let mut sites = Vec::new();
     for (fi, f) in code.functions.iter().enumerate() {
         if !matches!(f.debug_info.as_deref(), Some([(file, _), ..]) if *file == debrief)
             || !calls(f, ref_level)
             || !f.ops.iter().any(equips)
+            || !gen
+                .ops
+                .iter()
+                .any(|o| matches!(o, Opcode::InstanceClosure { fun, .. } if *fun == f.findex))
         {
             continue;
         }
         let ops = &f.ops;
-        let is_type = |j: usize| {
-            matches!(ops[j - 1], Opcode::Call2 { fun, .. } if fname(code, fun) == "isType")
-        };
+        let is_type = |j: usize| matches!(ops[j - 1], Opcode::Call2 { fun, .. } if fname(code, fun) == "isType");
         let found: Vec<usize> = (1..ops.len())
             .filter(|&j| match ops[j] {
                 Opcode::JTrue { cond, offset } => {
@@ -143,11 +154,15 @@ fn armor_sites(code: &Bytecode) -> Result<Vec<(usize, usize)>> {
             [] if (1..ops.len()).any(|j| is_type(j) && matches!(ops[j], Opcode::Nop)) => {
                 bail!("already applied")
             }
-            _ => bail!("fn@{}: expected one armor branch, found {}", f.findex.0, found.len()),
+            _ => bail!(
+                "fn@{}: expected one armor branch, found {}",
+                f.findex.0,
+                found.len()
+            ),
         }
     }
-    if sites.len() != 9 {
-        bail!("expected 9 loot candidate closures, found {}", sites.len());
+    if sites.len() != 1 {
+        bail!("expected 1 loot candidate closure, found {}", sites.len());
     }
     Ok(sites)
 }
@@ -159,7 +174,10 @@ pub(crate) fn patch_armor_any(code: &mut Bytecode) {
             for &(fi, j) in &sites {
                 code.functions[fi].ops[j] = Opcode::Nop;
             }
-            eprintln!("patched armor drop x{}: armor drops whatever the squad can wear", sites.len());
+            eprintln!(
+                "patched armor drop x{}: armor drops whatever the squad can wear",
+                sites.len()
+            );
         }
         Err(e) => crate::skipped(format!("armor drop skipped: {e:#}")),
     }
@@ -197,63 +215,144 @@ pub(crate) fn patch_armor_any(code: &mut Bytecode) {
 // drop chance and the pity counter stay vanilla (see the loot order below for
 // the forced weapon and the guaranteed drop).
 
-const CHAMPION_MASK: i32 = (1 << 3) | (1 << 4) | (1 << 19);
+const IS_CHAMPION_BIT: i32 = 3;
+const NO_EQUIP_DROP_BIT: i32 = 4;
+const ARENA_CHAMPION_BIT: i32 = 19;
+const IS_BOSS_BIT: i32 = 23;
 
-/// Function index and index of the `Int a = 1` that starts the NoEquipDrop test in genLoot.
-fn champion_site(code: &Bytecode) -> Result<(usize, usize)> {
+struct ChampionSite {
+    fi: usize,
+    /// The `JTrue` after `u.data.hasFlag(NoEquipDrop)`.
+    j_at: usize,
+    bit: Reg,
+    cond: Reg,
+    unit: Reg,
+    has_flag: RefFun,
+    /// Original skip target of `JTrue`.
+    skip: usize,
+}
+
+/// Finds `Int bit = 4; Call2 cond = u.data.hasFlag(bit); JTrue cond -> skip` in genLoot.
+fn champion_site(code: &Bytecode) -> Result<ChampionSite> {
     let gen = method(code, obj_type(code, "battle.Debrief")?, "genLoot")?;
     let fi = fun_index(code, gen.findex)?;
+    let su_t = obj_type(code, "st.Unit")?;
+    let i32_t = prim_type(code, "i32", |t| matches!(t, Type::I32))?;
+    let bool_t = prim_type(code, "bool", |t| matches!(t, Type::Bool))?;
+    let has_flag = method(code, su_t, "hasFlag")?.findex;
+    if sig(code, has_flag)? != (vec![su_t, i32_t], bool_t) {
+        bail!("st.Unit.hasFlag is not (st.Unit, i32) -> bool");
+    }
     let int = |o: &Opcode| match o {
         Opcode::Int { dst, ptr } => Some((*dst, code.ints[ptr.0])),
         _ => None,
     };
     let ops = &gen.ops;
     let mut found = Vec::new();
-    for k in 0..ops.len().saturating_sub(5) {
-        let (Some((a, 1)), Some((b, 4))) = (int(&ops[k]), int(&ops[k + 1])) else {
+    for k in 0..ops.len().saturating_sub(2) {
+        let Some((bit, NO_EQUIP_DROP_BIT)) = int(&ops[k]) else {
             continue;
         };
-        let Opcode::Shl { dst, a: sa, b: sb } = ops[k + 2] else { continue };
-        let Opcode::And { dst: x, a: xa, b: xb } = ops[k + 3] else { continue };
-        if (dst, sa, sb) != (a, a, b) || xa != x || xb != a {
+        let Opcode::Call2 {
+            dst: cond,
+            fun,
+            arg0: unit,
+            arg1,
+        } = ops[k + 1]
+        else {
+            continue;
+        };
+        if fun != has_flag || arg1 != bit {
             continue;
         }
-        if int(&ops[k + 4]) == Some((a, 0))
-            && matches!(ops[k + 5], Opcode::JNotEq { a: ja, b: jb, .. } if ja == x && jb == a)
-        {
-            found.push(k);
+        let Opcode::JTrue { cond: jc, offset } = ops[k + 2] else {
+            continue;
+        };
+        if jc != cond {
+            continue;
         }
+        let skip = (k as i32 + 3 + offset) as usize;
+        if skip >= ops.len() {
+            continue;
+        }
+        found.push(ChampionSite {
+            fi,
+            j_at: k + 2,
+            bit,
+            cond,
+            unit,
+            has_flag,
+            skip,
+        });
     }
-    match found[..] {
-        [k] => Ok((fi, k)),
-        [] if ops.iter().any(|o| int(o).is_some_and(|(_, v)| v == CHAMPION_MASK)) => {
+    match found.len() {
+        1 => {
+            let s = found.pop().unwrap();
+            if (0..ops.len()).any(|i| jump_targets(gen, i).contains(&s.j_at)) {
+                bail!("genLoot: a jump lands on the NoEquipDrop branch");
+            }
+            Ok(s)
+        }
+        0 if (0..ops.len().saturating_sub(8)).any(|k| {
+            int(&ops[k]).is_some_and(|(_, v)| v == NO_EQUIP_DROP_BIT)
+                && matches!(ops[k + 1], Opcode::Call2 { fun, .. } if fun == has_flag)
+                && matches!(ops[k + 2], Opcode::JFalse { offset: 6, .. })
+                && int(&ops[k + 3]).is_some_and(|(_, v)| v == IS_CHAMPION_BIT)
+                && int(&ops[k + 6]).is_some_and(|(_, v)| v == ARENA_CHAMPION_BIT)
+        }) =>
+        {
             bail!("already applied")
         }
-        _ => bail!("genLoot: expected one NoEquipDrop test, found {}", found.len()),
+        n => bail!("genLoot: expected one NoEquipDrop test, found {n}"),
     }
 }
 
 /// Lets champions / bosses (not arena champions) drop worn gear, or leaves `code` untouched and logs why.
 pub(crate) fn patch_champion_gear(code: &mut Bytecode) {
-    let (fi, k) = match champion_site(code) {
+    let s = match champion_site(code) {
         Ok(s) => s,
         Err(e) => return crate::skipped(format!("champion gear skipped: {e:#}")),
     };
-    let mask = int_const(code, CHAMPION_MASK);
-    let eight = int_const(code, 8);
-    let sixteen = int_const(code, 16);
-    let f = &mut code.functions[fi];
-    let Opcode::Int { dst: a, .. } = f.ops[k] else { unreachable!() };
-    let Opcode::And { dst: x, .. } = f.ops[k + 3] else { unreachable!() };
-    let Opcode::JNotEq { offset, .. } = f.ops[k + 5] else { unreachable!() };
-    f.ops.splice(k..k + 6, [
-        Opcode::Int { dst: a, ptr: mask },
-        Opcode::And { dst: x, a: x, b: a },
-        Opcode::Int { dst: a, ptr: eight },
-        Opcode::Xor { dst: x, a: x, b: a },
-        Opcode::Int { dst: a, ptr: sixteen },
-        Opcode::JSGt { a: x, b: a, offset },
-    ]);
+    let c3 = int_const(code, IS_CHAMPION_BIT);
+    let c19 = int_const(code, ARENA_CHAMPION_BIT);
+    let skip_new = s.skip + 6;
+    let f = &mut code.functions[s.fi];
+    // Original JTrue at s.j_at shifts to s.j_at + 6 and keeps targeting skip_new:
+    // skip iff hasFlag(NoEquipDrop) && (!hasFlag(IsChampion) || hasFlag(ArenaChampion)).
+    insert_ops(
+        f,
+        s.j_at,
+        vec![
+            Opcode::JFalse {
+                cond: s.cond,
+                offset: 6,
+            },
+            Opcode::Int {
+                dst: s.bit,
+                ptr: c3,
+            },
+            Opcode::Call2 {
+                dst: s.cond,
+                fun: s.has_flag,
+                arg0: s.unit,
+                arg1: s.bit,
+            },
+            Opcode::JFalse {
+                cond: s.cond,
+                offset: skip_new as i32 - (s.j_at as i32 + 4),
+            },
+            Opcode::Int {
+                dst: s.bit,
+                ptr: c19,
+            },
+            Opcode::Call2 {
+                dst: s.cond,
+                fun: s.has_flag,
+                arg0: s.unit,
+                arg1: s.bit,
+            },
+        ],
+    );
     eprintln!(
         "patched champion gear fn@{}: champions and bosses can drop worn gear",
         f.findex.0
@@ -301,8 +400,6 @@ pub(crate) fn patch_champion_gear(code: &mut Bytecode) {
 // so their odds stay the same. state.allUnits itself is not reordered (the
 // loop walks a copy).
 
-const RANK_MASK: i32 = (1 << 3) | (1 << 23);
-
 struct OrderPlan {
     fi: usize,
     /// Op after `SafeCast units = cast allUnits.array`.
@@ -320,11 +417,8 @@ struct OrderPlan {
     bool_t: RefType,
     unit_t: RefType,
     data: (RefField, RefType),
-    level: RefField,
-    get_class: RefFun,
-    class_t: RefType,
-    props: (RefField, RefType),
-    flags: (RefField, RefType),
+    get_level: RefFun,
+    has_flag: RefFun,
     is_alive: RefFun,
     owner: (RefField, RefType),
     side: (RefField, RefType),
@@ -349,12 +443,23 @@ fn loop_site(code: &Bytecode, gen: &Function) -> Result<(usize, Reg)> {
     let ty = |r: Reg| gen.regs[r.0 as usize];
     let mut found = Vec::new();
     for i in 0..ops.len().saturating_sub(8) {
-        let Opcode::Field { dst: list, field: f, .. } = ops[i] else { continue };
+        let Opcode::Field {
+            dst: list,
+            field: f,
+            ..
+        } = ops[i]
+        else {
+            continue;
+        };
         if f != all_units {
             continue;
         }
-        let Opcode::Field { dst: raw, obj, .. } = ops[i + 5] else { continue };
-        let Opcode::SafeCast { dst: units, src } = ops[i + 6] else { continue };
+        let Opcode::Field { dst: raw, obj, .. } = ops[i + 5] else {
+            continue;
+        };
+        let Opcode::SafeCast { dst: units, src } = ops[i + 6] else {
+            continue;
+        };
         if obj != list || src != raw || ty(units) != arr_t {
             continue;
         }
@@ -367,7 +472,10 @@ fn loop_site(code: &Bytecode, gen: &Function) -> Result<(usize, Reg)> {
     }
     match found[..] {
         [s] => Ok(s),
-        _ => bail!("genLoot: expected one worn-gear unit loop, found {}", found.len()),
+        _ => bail!(
+            "genLoot: expected one worn-gear unit loop, found {}",
+            found.len()
+        ),
     }
 }
 
@@ -390,7 +498,7 @@ fn order_plan(code: &Bytecode) -> Result<OrderPlan> {
     }
     let (len, len_t) = field(code, arr_t, "length")?;
     let raw = field(code, arr_t, "array")?;
-    if len_t != i32_t || !matches!(code.types[raw.1.0], Type::Array) {
+    if len_t != i32_t || !matches!(code.types[raw.1 .0], Type::Array) {
         bail!("ArrayObj.length / array have unexpected types");
     }
     let su_t = obj_type(code, "st.Unit")?;
@@ -398,16 +506,13 @@ fn order_plan(code: &Bytecode) -> Result<OrderPlan> {
     if data.1 != su_t {
         bail!("battle.Unit.data is not st.Unit");
     }
-    let (level, level_t) = field(code, su_t, "level")?;
-    if level_t != i32_t {
-        bail!("st.Unit.level is not i32");
+    let get_level = method(code, su_t, "get_level")?.findex;
+    if sig(code, get_level)? != (vec![su_t], i32_t) {
+        bail!("st.Unit.get_level is not (st.Unit) -> i32");
     }
-    let get_class = method(code, su_t, "getClass")?.findex;
-    let class_t = sig(code, get_class)?.1;
-    let props = field_of_virtual(code, class_t, "props")?;
-    let flags = field_of_virtual(code, props.1, "flags")?;
-    if !matches!(code.types[flags.1.0], Type::Null(t) if t == i32_t) {
-        bail!("class props.flags is not null<i32>");
+    let has_flag = method(code, su_t, "hasFlag")?.findex;
+    if sig(code, has_flag)? != (vec![su_t, i32_t], bool_t) {
+        bail!("st.Unit.hasFlag is not (st.Unit, i32) -> bool");
     }
     let is_alive = method(code, unit_t, "isAlive")?.findex;
     if sig(code, is_alive)? != (vec![unit_t], bool_t) {
@@ -457,8 +562,13 @@ fn order_plan(code: &Bytecode) -> Result<OrderPlan> {
     // ForceDropWeapon: `loot.addItem(weapon); firstEquip = false;` in the loop.
     let forced: Vec<usize> = (at..(at + 400).min(ops.len() - 1))
         .filter(|&j| {
-            let (Opcode::Bool { dst: t, value: hlbc::types::ValBool(false) }, Opcode::Mov { dst: fe, src }) =
-                (&ops[j], &ops[j + 1])
+            let (
+                Opcode::Bool {
+                    dst: t,
+                    value: hlbc::types::ValBool(false),
+                },
+                Opcode::Mov { dst: fe, src },
+            ) = (&ops[j], &ops[j + 1])
             else {
                 return false;
             };
@@ -470,7 +580,10 @@ fn order_plan(code: &Bytecode) -> Result<OrderPlan> {
         })
         .collect();
     let [forced] = forced[..] else {
-        bail!("genLoot: expected one ForceDropWeapon firstEquip reset, found {}", forced.len());
+        bail!(
+            "genLoot: expected one ForceDropWeapon firstEquip reset, found {}",
+            forced.len()
+        );
     };
     let dbg = gen.debug_info.as_ref().map_or((0, 0), |d| d[at]);
     Ok(OrderPlan {
@@ -488,11 +601,8 @@ fn order_plan(code: &Bytecode) -> Result<OrderPlan> {
         bool_t,
         unit_t,
         data,
-        level,
-        get_class,
-        class_t,
-        props,
-        flags,
+        get_level,
+        has_flag,
         is_alive,
         owner,
         side,
@@ -509,13 +619,14 @@ fn order_plan(code: &Bytecode) -> Result<OrderPlan> {
 fn order_apply(code: &mut Bytecode, p: OrderPlan) -> Result<()> {
     let zero = int_const(code, 0);
     let one = int_const(code, 1);
-    let mask = int_const(code, RANK_MASK);
+    let champ_bit = int_const(code, IS_CHAMPION_BIT);
+    let boss_bit = int_const(code, IS_BOSS_BIT);
     let cap = int_const(code, 100);
 
     // lootWeight(bs: battle.State, u: battle.Unit) -> i32
     let mut r = asm::Regs(vec![p.bstate.1, p.unit_t]);
     let (bs, u) = (Reg(0), Reg(1));
-    let (d, o, s1, s2, b, k, m, c, pr, fl, t) = (
+    let (d, o, s1, s2, b, k, m) = (
         r.r(p.data.1),
         r.r(p.owner.1),
         r.r(p.side.1),
@@ -523,45 +634,98 @@ fn order_apply(code: &mut Bytecode, p: OrderPlan) -> Result<()> {
         r.r(p.bool_t),
         r.r(p.i32_t),
         r.r(p.i32_t),
-        r.r(p.class_t),
-        r.r(p.props.1),
-        r.r(p.flags.1),
-        r.r(p.i32_t),
     );
     let mut a = asm::Asm::new();
     a.jmp(Opcode::JNull { reg: u, offset: 0 }, "none");
-    a.op(Opcode::Field { dst: d, obj: u, field: p.data.0 });
+    a.op(Opcode::Field {
+        dst: d,
+        obj: u,
+        field: p.data.0,
+    });
     a.jmp(Opcode::JNull { reg: d, offset: 0 }, "none");
-    a.op(Opcode::Field { dst: o, obj: u, field: p.owner.0 });
+    a.op(Opcode::Field {
+        dst: o,
+        obj: u,
+        field: p.owner.0,
+    });
     a.jmp(Opcode::JNull { reg: o, offset: 0 }, "none");
-    a.op(Opcode::Field { dst: s1, obj: o, field: p.side.0 });
-    a.op(Opcode::Field { dst: s2, obj: bs, field: p.player_side });
-    a.jmp(Opcode::JEq { a: s1, b: s2, offset: 0 }, "none");
-    a.op(Opcode::Call1 { dst: b, fun: p.is_alive, arg0: u });
+    a.op(Opcode::Field {
+        dst: s1,
+        obj: o,
+        field: p.side.0,
+    });
+    a.op(Opcode::Field {
+        dst: s2,
+        obj: bs,
+        field: p.player_side,
+    });
+    a.jmp(
+        Opcode::JEq {
+            a: s1,
+            b: s2,
+            offset: 0,
+        },
+        "none",
+    );
+    a.op(Opcode::Call1 {
+        dst: b,
+        fun: p.is_alive,
+        arg0: u,
+    });
     a.jmp(Opcode::JTrue { cond: b, offset: 0 }, "none");
     // k = min(max(level, 1), 100)^2
-    a.op(Opcode::Field { dst: k, obj: d, field: p.level });
+    a.op(Opcode::Call1 {
+        dst: k,
+        fun: p.get_level,
+        arg0: d,
+    });
     a.op(Opcode::Int { dst: m, ptr: one });
-    a.jmp(Opcode::JSGte { a: k, b: m, offset: 0 }, "cap");
+    a.jmp(
+        Opcode::JSGte {
+            a: k,
+            b: m,
+            offset: 0,
+        },
+        "cap",
+    );
     a.op(Opcode::Mov { dst: k, src: m });
     a.label("cap");
     a.op(Opcode::Int { dst: m, ptr: cap });
-    a.jmp(Opcode::JSLte { a: k, b: m, offset: 0 }, "sq");
+    a.jmp(
+        Opcode::JSLte {
+            a: k,
+            b: m,
+            offset: 0,
+        },
+        "sq",
+    );
     a.op(Opcode::Mov { dst: k, src: m });
     a.label("sq");
     a.op(Opcode::Mul { dst: k, a: k, b: k });
     // x2 for a champion / boss class
-    a.op(Opcode::Call1 { dst: c, fun: p.get_class, arg0: d });
-    a.jmp(Opcode::JNull { reg: c, offset: 0 }, "ret");
-    a.op(Opcode::Field { dst: pr, obj: c, field: p.props.0 });
-    a.jmp(Opcode::JNull { reg: pr, offset: 0 }, "ret");
-    a.op(Opcode::Field { dst: fl, obj: pr, field: p.flags.0 });
-    a.jmp(Opcode::JNull { reg: fl, offset: 0 }, "ret");
-    a.op(Opcode::SafeCast { dst: t, src: fl });
-    a.op(Opcode::Int { dst: m, ptr: mask });
-    a.op(Opcode::And { dst: t, a: t, b: m });
-    a.op(Opcode::Int { dst: m, ptr: zero });
-    a.jmp(Opcode::JEq { a: t, b: m, offset: 0 }, "ret");
+    a.op(Opcode::Int {
+        dst: m,
+        ptr: champ_bit,
+    });
+    a.op(Opcode::Call2 {
+        dst: b,
+        fun: p.has_flag,
+        arg0: d,
+        arg1: m,
+    });
+    a.jmp(Opcode::JTrue { cond: b, offset: 0 }, "dbl");
+    a.op(Opcode::Int {
+        dst: m,
+        ptr: boss_bit,
+    });
+    a.op(Opcode::Call2 {
+        dst: b,
+        fun: p.has_flag,
+        arg0: d,
+        arg1: m,
+    });
+    a.jmp(Opcode::JFalse { cond: b, offset: 0 }, "ret");
+    a.label("dbl");
     a.op(Opcode::Int { dst: m, ptr: one });
     a.op(Opcode::Shl { dst: k, a: k, b: m });
     a.label("ret");
@@ -569,7 +733,14 @@ fn order_apply(code: &mut Bytecode, p: OrderPlan) -> Result<()> {
     a.label("none");
     a.op(Opcode::Int { dst: k, ptr: zero });
     a.op(Opcode::Ret { ret: k });
-    let weight_fn = asm::push_fn(code, vec![p.bstate.1, p.unit_t], p.i32_t, r.0, a.finish(), p.dbg.0)?;
+    let weight_fn = asm::push_fn(
+        code,
+        vec![p.bstate.1, p.unit_t],
+        p.i32_t,
+        r.0,
+        a.finish(),
+        p.dbg.0,
+    )?;
 
     // lootPick(this: battle.Debrief, units: ArrayObj) -> void
     let mut r = asm::Regs(vec![p.debrief_t, p.arr_t]);
@@ -592,51 +763,154 @@ fn order_apply(code: &mut Bytecode, p: OrderPlan) -> Result<()> {
         r.r(p.i32_t),
     );
     let mut a = asm::Asm::new();
-    a.jmp(Opcode::JNull { reg: units, offset: 0 }, "end");
-    a.op(Opcode::Field { dst: bs, obj: this, field: p.bstate.0 });
+    a.jmp(
+        Opcode::JNull {
+            reg: units,
+            offset: 0,
+        },
+        "end",
+    );
+    a.op(Opcode::Field {
+        dst: bs,
+        obj: this,
+        field: p.bstate.0,
+    });
     a.jmp(Opcode::JNull { reg: bs, offset: 0 }, "end");
-    a.op(Opcode::Field { dst: g, obj: this, field: p.game.0 });
+    a.op(Opcode::Field {
+        dst: g,
+        obj: this,
+        field: p.game.0,
+    });
     a.jmp(Opcode::JNull { reg: g, offset: 0 }, "end");
-    a.op(Opcode::Field { dst: gs, obj: g, field: p.gstate.0 });
+    a.op(Opcode::Field {
+        dst: gs,
+        obj: g,
+        field: p.gstate.0,
+    });
     a.jmp(Opcode::JNull { reg: gs, offset: 0 }, "end");
-    a.op(Opcode::Field { dst: n, obj: units, field: p.len });
-    a.op(Opcode::Field { dst: raw, obj: units, field: p.raw.0 });
+    a.op(Opcode::Field {
+        dst: n,
+        obj: units,
+        field: p.len,
+    });
+    a.op(Opcode::Field {
+        dst: raw,
+        obj: units,
+        field: p.raw.0,
+    });
     a.op(Opcode::Int { dst: z, ptr: zero });
     a.op(Opcode::Int { dst: st, ptr: zero });
     // slot st: a weighted draw from units[st..]
     a.loop_head("next");
-    a.op(Opcode::Int { dst: total, ptr: zero });
+    a.op(Opcode::Int {
+        dst: total,
+        ptr: zero,
+    });
     a.op(Opcode::Mov { dst: i, src: st });
     a.loop_head("sum");
-    a.jmp(Opcode::JSGte { a: i, b: n, offset: 0 }, "pick");
-    a.op(Opcode::GetArray { dst: dv, array: raw, index: i });
+    a.jmp(
+        Opcode::JSGte {
+            a: i,
+            b: n,
+            offset: 0,
+        },
+        "pick",
+    );
+    a.op(Opcode::GetArray {
+        dst: dv,
+        array: raw,
+        index: i,
+    });
     a.op(Opcode::UnsafeCast { dst: u, src: dv });
-    a.op(Opcode::Call2 { dst: w, fun: weight_fn, arg0: bs, arg1: u });
-    a.op(Opcode::Add { dst: total, a: total, b: w });
+    a.op(Opcode::Call2 {
+        dst: w,
+        fun: weight_fn,
+        arg0: bs,
+        arg1: u,
+    });
+    a.op(Opcode::Add {
+        dst: total,
+        a: total,
+        b: w,
+    });
     a.op(Opcode::Incr { dst: i });
     a.jmp(Opcode::JAlways { offset: 0 }, "sum");
     a.label("pick");
-    a.jmp(Opcode::JSLte { a: total, b: z, offset: 0 }, "end");
-    a.op(Opcode::Call2 { dst: x, fun: p.random, arg0: gs, arg1: total });
+    a.jmp(
+        Opcode::JSLte {
+            a: total,
+            b: z,
+            offset: 0,
+        },
+        "end",
+    );
+    a.op(Opcode::Call2 {
+        dst: x,
+        fun: p.random,
+        arg0: gs,
+        arg1: total,
+    });
     a.op(Opcode::Mov { dst: i, src: st });
     a.loop_head("find");
-    a.jmp(Opcode::JSGte { a: i, b: n, offset: 0 }, "end");
-    a.op(Opcode::GetArray { dst: dv, array: raw, index: i });
+    a.jmp(
+        Opcode::JSGte {
+            a: i,
+            b: n,
+            offset: 0,
+        },
+        "end",
+    );
+    a.op(Opcode::GetArray {
+        dst: dv,
+        array: raw,
+        index: i,
+    });
     a.op(Opcode::UnsafeCast { dst: u, src: dv });
-    a.op(Opcode::Call2 { dst: w, fun: weight_fn, arg0: bs, arg1: u });
+    a.op(Opcode::Call2 {
+        dst: w,
+        fun: weight_fn,
+        arg0: bs,
+        arg1: u,
+    });
     a.op(Opcode::Sub { dst: x, a: x, b: w });
-    a.jmp(Opcode::JSLt { a: x, b: z, offset: 0 }, "swap");
+    a.jmp(
+        Opcode::JSLt {
+            a: x,
+            b: z,
+            offset: 0,
+        },
+        "swap",
+    );
     a.op(Opcode::Incr { dst: i });
     a.jmp(Opcode::JAlways { offset: 0 }, "find");
     a.label("swap");
-    a.op(Opcode::GetArray { dst: first, array: raw, index: st });
-    a.op(Opcode::SetArray { array: raw, index: i, src: first });
-    a.op(Opcode::SetArray { array: raw, index: st, src: dv });
+    a.op(Opcode::GetArray {
+        dst: first,
+        array: raw,
+        index: st,
+    });
+    a.op(Opcode::SetArray {
+        array: raw,
+        index: i,
+        src: first,
+    });
+    a.op(Opcode::SetArray {
+        array: raw,
+        index: st,
+        src: dv,
+    });
     a.op(Opcode::Incr { dst: st });
     a.jmp(Opcode::JAlways { offset: 0 }, "next");
     a.label("end");
     a.op(Opcode::Ret { ret: v });
-    let pick_fn = asm::push_fn(code, vec![p.debrief_t, p.arr_t], p.void_t, r.0, a.finish(), p.dbg.0)?;
+    let pick_fn = asm::push_fn(
+        code,
+        vec![p.debrief_t, p.arr_t],
+        p.void_t,
+        r.0,
+        a.finish(),
+        p.dbg.0,
+    )?;
 
     let f = &mut code.functions[p.fi];
     f.ops[p.forced + 1] = Opcode::Nop;
@@ -645,8 +919,17 @@ fn order_apply(code: &mut Bytecode, p: OrderPlan) -> Result<()> {
         f,
         p.at,
         vec![
-            Opcode::Call1 { dst: p.units, fun: p.copy, arg0: p.units },
-            Opcode::Call2 { dst: rv, fun: pick_fn, arg0: Reg(0), arg1: p.units },
+            Opcode::Call1 {
+                dst: p.units,
+                fun: p.copy,
+                arg0: p.units,
+            },
+            Opcode::Call2 {
+                dst: rv,
+                fun: pick_fn,
+                arg0: Reg(0),
+                arg1: p.units,
+            },
         ],
     );
     eprintln!(
@@ -742,7 +1025,7 @@ fn pity_plan(code: &Bytecode) -> Result<PityPlan> {
     let proxy_array = field(code, all_units.1, "array")?;
     let (arr_len, len_t) = field(code, arr_t, "length")?;
     let arr_array = field(code, arr_t, "array")?;
-    if len_t != i32_t || !matches!(code.types[arr_array.1.0], Type::Array) {
+    if len_t != i32_t || !matches!(code.types[arr_array.1 .0], Type::Array) {
         bail!("ArrayObj layout");
     }
     let data = field(code, unit_t, "data")?;
@@ -772,15 +1055,22 @@ fn pity_plan(code: &Bytecode) -> Result<PityPlan> {
     let ty = |r: Reg| gen.regs[r.0 as usize];
     let rolls: Vec<usize> = (1..ops.len())
         .filter(|&j| {
-            let Opcode::JNotLt { b, .. } = ops[j] else { return false };
+            let Opcode::JNotLt { b, .. } = ops[j] else {
+                return false;
+            };
             matches!(ops[j - 1], Opcode::Add { dst, .. } if dst == b && ty(b) == f64_t)
                 || matches!(ops[j - 1], Opcode::Mul { dst, a, .. } if dst == b && a == b)
         })
         .collect();
     let [roll_at] = rolls[..] else {
-        bail!("genLoot: expected one worn-gear roll, found {}", rolls.len());
+        bail!(
+            "genLoot: expected one worn-gear roll, found {}",
+            rolls.len()
+        );
     };
-    let Opcode::JNotLt { b: p, .. } = ops[roll_at] else { unreachable!() };
+    let Opcode::JNotLt { b: p, .. } = ops[roll_at] else {
+        unreachable!()
+    };
     if matches!(ops[roll_at - 1], Opcode::Mul { .. }) {
         bail!("already applied");
     }
@@ -837,56 +1127,177 @@ fn pity_apply(code: &mut Bytecode, p: PityPlan) -> Result<()> {
     let one_c = int_const(code, 1);
     let nref_c = float_const(code, NREF);
     let mut a = asm::Asm::new();
-    a.op(Opcode::Int { dst: n, ptr: zero_c });
-    a.op(Opcode::Int { dst: i, ptr: zero_c });
-    a.op(Opcode::Field { dst: st, obj: Reg(0), field: p.state.0 });
+    a.op(Opcode::Int {
+        dst: n,
+        ptr: zero_c,
+    });
+    a.op(Opcode::Int {
+        dst: i,
+        ptr: zero_c,
+    });
+    a.op(Opcode::Field {
+        dst: st,
+        obj: Reg(0),
+        field: p.state.0,
+    });
     a.jmp(Opcode::JNull { reg: st, offset: 0 }, "done");
-    a.op(Opcode::Field { dst: list, obj: st, field: p.all_units.0 });
-    a.jmp(Opcode::JNull { reg: list, offset: 0 }, "done");
-    a.op(Opcode::Field { dst: raw, obj: list, field: p.proxy_array.0 });
+    a.op(Opcode::Field {
+        dst: list,
+        obj: st,
+        field: p.all_units.0,
+    });
+    a.jmp(
+        Opcode::JNull {
+            reg: list,
+            offset: 0,
+        },
+        "done",
+    );
+    a.op(Opcode::Field {
+        dst: raw,
+        obj: list,
+        field: p.proxy_array.0,
+    });
     a.op(Opcode::SafeCast { dst: arr, src: raw });
-    a.jmp(Opcode::JNull { reg: arr, offset: 0 }, "done");
+    a.jmp(
+        Opcode::JNull {
+            reg: arr,
+            offset: 0,
+        },
+        "done",
+    );
     a.loop_head("loop");
-    a.op(Opcode::Field { dst: len, obj: arr, field: p.arr_len });
-    a.jmp(Opcode::JSGte { a: i, b: len, offset: 0 }, "done");
-    a.op(Opcode::Field { dst: na, obj: arr, field: p.arr_array.0 });
-    a.op(Opcode::GetArray { dst: dv, array: na, index: i });
+    a.op(Opcode::Field {
+        dst: len,
+        obj: arr,
+        field: p.arr_len,
+    });
+    a.jmp(
+        Opcode::JSGte {
+            a: i,
+            b: len,
+            offset: 0,
+        },
+        "done",
+    );
+    a.op(Opcode::Field {
+        dst: na,
+        obj: arr,
+        field: p.arr_array.0,
+    });
+    a.op(Opcode::GetArray {
+        dst: dv,
+        array: na,
+        index: i,
+    });
     a.op(Opcode::UnsafeCast { dst: u, src: dv });
     a.op(Opcode::Incr { dst: i });
     a.jmp(Opcode::JNull { reg: u, offset: 0 }, "loop");
-    a.op(Opcode::Field { dst: su, obj: u, field: p.data.0 });
+    a.op(Opcode::Field {
+        dst: su,
+        obj: u,
+        field: p.data.0,
+    });
     a.jmp(Opcode::JNull { reg: su, offset: 0 }, "loop");
-    a.op(Opcode::Field { dst: pl, obj: u, field: p.owner.0 });
+    a.op(Opcode::Field {
+        dst: pl,
+        obj: u,
+        field: p.owner.0,
+    });
     a.jmp(Opcode::JNull { reg: pl, offset: 0 }, "loop");
-    a.op(Opcode::Field { dst: s1, obj: pl, field: p.side.0 });
-    a.op(Opcode::Field { dst: s2, obj: st, field: p.player_side });
-    a.jmp(Opcode::JEq { a: s1, b: s2, offset: 0 }, "loop");
-    a.op(Opcode::Call1 { dst: b, fun: p.is_alive, arg0: u });
+    a.op(Opcode::Field {
+        dst: s1,
+        obj: pl,
+        field: p.side.0,
+    });
+    a.op(Opcode::Field {
+        dst: s2,
+        obj: st,
+        field: p.player_side,
+    });
+    a.jmp(
+        Opcode::JEq {
+            a: s1,
+            b: s2,
+            offset: 0,
+        },
+        "loop",
+    );
+    a.op(Opcode::Call1 {
+        dst: b,
+        fun: p.is_alive,
+        arg0: u,
+    });
     a.jmp(Opcode::JTrue { cond: b, offset: 0 }, "loop");
-    a.op(Opcode::Call1 { dst: b, fun: p.is_animal, arg0: su });
+    a.op(Opcode::Call1 {
+        dst: b,
+        fun: p.is_animal,
+        arg0: su,
+    });
     a.jmp(Opcode::JFalse { cond: b, offset: 0 }, "count");
-    a.op(Opcode::Call1 { dst: b, fun: p.is_captured, arg0: u });
+    a.op(Opcode::Call1 {
+        dst: b,
+        fun: p.is_captured,
+        arg0: u,
+    });
     a.jmp(Opcode::JTrue { cond: b, offset: 0 }, "loop");
     a.label("count");
     a.op(Opcode::Incr { dst: n });
     a.jmp(Opcode::JAlways { offset: 0 }, "loop");
     a.label("done");
-    a.op(Opcode::Int { dst: one, ptr: one_c });
-    a.jmp(Opcode::JSGte { a: n, b: one, offset: 0 }, "calc");
+    a.op(Opcode::Int {
+        dst: one,
+        ptr: one_c,
+    });
+    a.jmp(
+        Opcode::JSGte {
+            a: n,
+            b: one,
+            offset: 0,
+        },
+        "calc",
+    );
     a.op(Opcode::Mov { dst: n, src: one });
     a.label("calc");
     a.op(Opcode::ToSFloat { dst: nf, src: n });
-    a.op(Opcode::Float { dst: k, ptr: nref_c });
-    a.op(Opcode::SDiv { dst: k, a: k, b: nf });
-    a.op(Opcode::Call1 { dst: k, fun: p.sqrt, arg0: k });
+    a.op(Opcode::Float {
+        dst: k,
+        ptr: nref_c,
+    });
+    a.op(Opcode::SDiv {
+        dst: k,
+        a: k,
+        b: nf,
+    });
+    a.op(Opcode::Call1 {
+        dst: k,
+        fun: p.sqrt,
+        arg0: k,
+    });
     a.op(Opcode::Ret { ret: k });
     let scale_fn = asm::push_fn(code, vec![p.debrief_t], p.f64_t, r.0, a.finish(), p.dbg.0)?;
 
     let f = &mut code.functions[p.fi];
     let rs = new_reg(f, p.f64_t);
     // Roll first (higher index), then the loop entry, so `roll_at` stays valid.
-    insert_ops(f, p.roll_at, vec![Opcode::Mul { dst: p.p, a: p.p, b: rs }]);
-    insert_ops(f, p.at, vec![Opcode::Call1 { dst: rs, fun: scale_fn, arg0: Reg(0) }]);
+    insert_ops(
+        f,
+        p.roll_at,
+        vec![Opcode::Mul {
+            dst: p.p,
+            a: p.p,
+            b: rs,
+        }],
+    );
+    insert_ops(
+        f,
+        p.at,
+        vec![Opcode::Call1 {
+            dst: rs,
+            fun: scale_fn,
+            arg0: Reg(0),
+        }],
+    );
     eprintln!(
         "patched loot pity fn@{}: worn-gear chance x sqrt({NREF} / dead enemies)",
         f.findex.0
@@ -935,9 +1346,26 @@ mod tests {
             assert_eq!(b.ops.len(), a.ops.len() + 2);
             assert_eq!(b.regs.len(), a.regs.len() + 1);
             let rs = Reg(a.regs.len() as u32);
-            let Opcode::Call1 { dst, fun, arg0: Reg(0) } = b.ops[at] else { panic!("scale call") };
+            let Opcode::Call1 {
+                dst,
+                fun,
+                arg0: Reg(0),
+            } = b.ops[at]
+            else {
+                panic!("scale call")
+            };
             assert_eq!((dst, fun), (rs, back.functions[n].findex));
-            assert_eq!(format!("{:?}", b.ops[roll_at + 1]), format!("{:?}", Opcode::Mul { dst: pr, a: pr, b: rs }));
+            assert_eq!(
+                format!("{:?}", b.ops[roll_at + 1]),
+                format!(
+                    "{:?}",
+                    Opcode::Mul {
+                        dst: pr,
+                        a: pr,
+                        b: rs
+                    }
+                )
+            );
             assert!(matches!(b.ops[roll_at + 2], Opcode::JNotLt { b, .. } if b == pr));
             check_flow(b);
             check_types(&back, b, at..at + 1);
@@ -1024,7 +1452,15 @@ mod tests {
         check_flow(b);
         check_types(&back, b, at..at + 2);
         assert!(matches!(b.ops[at], Opcode::Call1 { fun, .. } if fun == copy));
-        let Opcode::Call2 { fun: pick, arg0: Reg(0), arg1, .. } = b.ops[at + 1] else { panic!("pick call") };
+        let Opcode::Call2 {
+            fun: pick,
+            arg0: Reg(0),
+            arg1,
+            ..
+        } = b.ops[at + 1]
+        else {
+            panic!("pick call")
+        };
         assert_eq!(arg1, p.units);
         for f in &back.functions[n..] {
             check_flow(f);
@@ -1053,15 +1489,22 @@ mod tests {
         let n = code.functions.len();
         patch_loot_order(&mut code);
         let pick = code.functions[n + 1].findex;
-        let (is_alive, get_class, random) = (p.is_alive, p.get_class, p.random);
+        let (is_alive, get_level, has_flag, random) =
+            (p.is_alive, p.get_level, p.has_flag, p.random);
         let mut sim = Sim::new(
             &code,
             n,
             move |c, f, a| {
                 if f == is_alive {
                     Some(V::B(c.key_get(&a[0], "alive") == V::B(true)))
-                } else if f == get_class {
-                    Some(c.key_get(&a[0], "cls"))
+                } else if f == get_level {
+                    Some(c.key_get(&a[0], "level"))
+                } else if f == has_flag {
+                    let V::I(flags) = c.key_get(&a[0], "flags") else {
+                        panic!("flags")
+                    };
+                    let V::I(bit) = a[1] else { panic!("bit") };
+                    Some(V::B((flags & (1 << bit)) != 0))
                 } else if f == random {
                     c.log.push(("random", a.to_vec()));
                     let r = c.map("rng", "r");
@@ -1080,10 +1523,9 @@ mod tests {
         let gm = c.obj(&[(p.gstate.0, gstate.clone())]);
         let debrief = c.obj(&[(p.bstate.0, bstate), (p.game.0, gm)]);
         let unit = |c: &mut Core, side: &V, level: i32, flags: i32, alive: bool| {
-            let props = c.obj(&[(p.flags.0, V::I(flags))]);
-            let cls = c.obj(&[(p.props.0, props)]);
-            let data = c.obj(&[(p.level, V::I(level))]);
-            c.key_set(&data, "cls".into(), cls);
+            let data = c.obj(&[]);
+            c.key_set(&data, "level".into(), V::I(level));
+            c.key_set(&data, "flags".into(), V::I(flags));
             let owner = c.obj(&[(p.side.0, side.clone())]);
             let u = c.obj(&[(p.data.0, data), (p.owner.0, owner)]);
             c.key_set(&u, "alive".into(), V::B(alive));
@@ -1129,14 +1571,22 @@ mod tests {
             let arr = sim.c.arr(p.len, p.raw.0, units.clone());
             sim.call(pick, vec![debrief.clone(), arr.clone()]);
             let (order, totals) = model(r);
-            let calls: Vec<Vec<V>> = totals.iter().map(|&t| vec![gstate.clone(), V::I(t)]).collect();
+            let calls: Vec<Vec<V>> = totals
+                .iter()
+                .map(|&t| vec![gstate.clone(), V::I(t)])
+                .collect();
             assert_eq!(sim.c.take("random"), calls, "r = {r}");
             assert_eq!(totals.len(), 5, "one draw per dead enemy");
             let raw = sim.c.get(&arr, p.raw.0);
-            let got: Vec<V> = (0..units.len()).map(|k| sim.c.key_get(&raw, &format!("i{k}"))).collect();
+            let got: Vec<V> = (0..units.len())
+                .map(|k| sim.c.key_get(&raw, &format!("i{k}")))
+                .collect();
             let want: Vec<V> = order.iter().map(|&k| units[k].clone()).collect();
             assert_eq!(got, want, "r = {r}");
-            assert!(got[5..].iter().all(|u| *u == units[0] || *u == units[3]), "r = {r}");
+            assert!(
+                got[5..].iter().all(|u| *u == units[0] || *u == units[3]),
+                "r = {r}"
+            );
             hits[order[0]] += 1;
         }
         assert_eq!(hits, w.to_vec());
@@ -1145,16 +1595,22 @@ mod tests {
         sim.c.put("rng", "r", V::I(0));
         let arr = sim.c.arr(p.len, p.raw.0, vec![units[0].clone(), big]);
         sim.call(pick, vec![debrief.clone(), arr]);
-        assert_eq!(sim.c.take("random"), vec![vec![gstate.clone(), V::I(20_000)]]);
-        let arr = sim.c.arr(p.len, p.raw.0, vec![units[0].clone(), units[3].clone()]);
+        assert_eq!(
+            sim.c.take("random"),
+            vec![vec![gstate.clone(), V::I(20_000)]]
+        );
+        let arr = sim
+            .c
+            .arr(p.len, p.raw.0, vec![units[0].clone(), units[3].clone()]);
         sim.call(pick, vec![debrief.clone(), arr]);
         assert!(sim.c.take("random").is_empty());
     }
     #[test]
     fn champion_gear_installed_game() {
+        use crate::asm::testutil::{check_flow, check_types, shifted};
         let Some(image) = game() else { return };
         let orig = read(&image);
-        let (fi, k) = champion_site(&orig).expect("site");
+        let s = champion_site(&orig).expect("site");
         let mut code = read(&image);
         patch_champion_gear(&mut code);
         let mut patched = Vec::new();
@@ -1164,29 +1620,31 @@ mod tests {
         assert_eq!(back.types, orig.types);
         for (i, (a, b)) in orig.functions.iter().zip(&back.functions).enumerate() {
             let same = format!("{:?}", a.ops) == format!("{:?}", b.ops) && a.regs == b.regs;
-            assert_eq!(same, i != fi, "function #{i} (fn@{})", a.findex.0);
+            assert_eq!(same, i != s.fi, "function #{i} (fn@{})", a.findex.0);
         }
-        let (a, b) = (&orig.functions[fi], &back.functions[fi]);
-        assert_eq!(a.ops.len(), b.ops.len());
-        assert_eq!(a.regs, b.regs);
-        for (i, (x, y)) in a.ops.iter().zip(&b.ops).enumerate() {
-            let changed = format!("{x:?}") != format!("{y:?}");
-            assert_eq!(changed, (k..k + 6).contains(&i), "op {i}");
-        }
-        let v = |o: &Opcode| match o {
-            Opcode::Int { ptr, .. } => back.ints[ptr.0],
-            _ => panic!("not Int: {o:?}"),
-        };
-        assert_eq!((v(&b.ops[k]), v(&b.ops[k + 2]), v(&b.ops[k + 4])), (CHAMPION_MASK, 8, 16));
-        let (Opcode::JNotEq { offset: o1, .. }, Opcode::JSGt { offset: o2, .. }) =
-            (&a.ops[k + 5], &b.ops[k + 5])
-        else {
-            panic!("skip jump");
-        };
-        assert_eq!(o1, o2);
+        let (a, b) = (&orig.functions[s.fi], &back.functions[s.fi]);
+        assert_eq!(b.regs, a.regs);
+        shifted(a, b, s.j_at, 6);
+        check_flow(b);
+        check_types(&back, b, s.j_at..s.j_at + 7);
+        let skip_new = s.skip + 6;
+        assert_eq!(jump_targets(b, s.j_at), vec![s.j_at + 7]);
+        assert_eq!(jump_targets(b, s.j_at + 3), vec![skip_new]);
+        assert_eq!(jump_targets(b, s.j_at + 6), vec![skip_new]);
+        // Subsequent passes still match genLoot after champion_gear inserts 6 ops.
+        assert!(order_plan(&back).is_ok());
+        assert!(pity_plan(&back).is_ok());
+
         // The skip decision for every flag combination the cdb has.
-        let skip = |flags: i32| ((flags & CHAMPION_MASK) ^ 8) > 16;
-        let (champ, ned, arena) = (1 << 3, 1 << 4, 1 << 19);
+        let skip = |flags: i32| {
+            let has = |bit: i32| (flags & (1 << bit)) != 0;
+            has(NO_EQUIP_DROP_BIT) && (!has(IS_CHAMPION_BIT) || has(ARENA_CHAMPION_BIT))
+        };
+        let (champ, ned, arena) = (
+            1 << IS_CHAMPION_BIT,
+            1 << NO_EQUIP_DROP_BIT,
+            1 << ARENA_CHAMPION_BIT,
+        );
         assert!(!skip(0) && !skip(champ) && !skip(champ | ned) && !skip(1 << 7));
         assert!(skip(ned) && skip(ned | champ | arena) && skip(ned | 1 << 13));
 
@@ -1203,7 +1661,7 @@ mod tests {
         let Some(image) = game() else { return };
         let orig = read(&image);
         let sites = plan(&orig).expect("plan");
-        assert_eq!(sites.len(), 9, "one closure per worn slot");
+        assert_eq!(sites.len(), 1, "one iterEquip candidate closure");
         let mut code = read(&image);
         patch_loot_level(&mut code);
         let mut patched = Vec::new();

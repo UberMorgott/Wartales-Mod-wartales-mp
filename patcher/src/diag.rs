@@ -494,7 +494,10 @@ fn plan(code: &Bytecode) -> Result<Plan> {
         })
         .collect();
     let [(self_fi, self_at)] = self_hits[..] else {
-        bail!("host self count: expected one `start(); playersReady++`, found {}", self_hits.len());
+        bail!(
+            "host self count: expected one `start(); playersReady++`, found {}",
+            self_hits.len()
+        );
     };
     let nc_t = obj_type(code, "hxbit.NetworkClient")?;
     let (handler, _) = crate::ready_start::plan_handler(code, game_t, nc_t)?;
@@ -514,7 +517,10 @@ fn plan(code: &Bytecode) -> Result<Plan> {
         })
         .collect();
     let [(count_at, nb_players)] = counts[..] else {
-        bail!("ReadyToStart: expected one `playersReady == nbPlayers` before gameplayStart, found {}", counts.len());
+        bail!(
+            "ReadyToStart: expected one `playersReady == nbPlayers` before gameplayStart, found {}",
+            counts.len()
+        );
     };
     let ready_part = || Part {
         label: " ready=",
@@ -918,7 +924,12 @@ mod tests {
                 let want: Vec<usize> = jump_targets(a, i).into_iter().map(map).collect();
                 assert_eq!(jump_targets(b, map(i)), want, "fn@{} op {i}", a.findex.0);
                 if want.is_empty() {
-                    assert_eq!(format!("{x:?}"), format!("{y:?}"), "fn@{} op {i}", a.findex.0);
+                    assert_eq!(
+                        format!("{x:?}"),
+                        format!("{y:?}"),
+                        "fn@{} op {i}",
+                        a.findex.0
+                    );
                 } else {
                     // same op and operands, only the offset moved
                     let strip = |o: &Opcode| {

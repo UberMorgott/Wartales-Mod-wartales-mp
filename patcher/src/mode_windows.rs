@@ -82,7 +82,6 @@ struct SPlan {
     ui_t: RefType,
     ui_unit: (RefField, RefType),
     in_troop: RefFun,
-    in_troop_t: RefType,
     w_close: RefField,
     i32_t: RefType,
     void_t: RefType,
@@ -208,10 +207,9 @@ fn plan_leave(code: &Bytecode) -> Result<SPlan> {
         bail!("UnitInfo.unit is not an st.Unit");
     }
     let in_troop = method(code, unit_t, "isInTroop")?.findex;
-    let in_troop_t = match sig(code, in_troop)? {
-        (a, r) if a == [unit_t] && matches!(code.types[r.0], Type::Null(x) if x == bool_t) => r,
-        _ => bail!("unexpected Unit.isInTroop signature"),
-    };
+    if sig(code, in_troop)? != (vec![unit_t], bool_t) {
+        bail!("unexpected Unit.isInTroop signature");
+    }
     Ok(SPlan {
         fi,
         game_t,
@@ -231,7 +229,6 @@ fn plan_leave(code: &Bytecode) -> Result<SPlan> {
         ui_t,
         ui_unit,
         in_troop,
-        in_troop_t,
         w_close: crate::force_leave::slot(code, win_t, "close")?,
         i32_t,
         void_t,
@@ -254,12 +251,11 @@ fn strangers(code: &mut Bytecode, p: &SPlan, dbg_file: usize) -> Result<RefFun> 
         r.r(p.dyn_t),
         r.r(p.win_t),
     );
-    let (uc, b, ui, un, nb) = (
+    let (uc, b, ui, un) = (
         r.r(p.ui_cls.1),
         r.r(p.bool_t),
         r.r(p.ui_t),
         r.r(p.ui_unit.1),
-        r.r(p.in_troop_t),
     );
     let m = r.r(p.g_mode.1);
     let dcs: Vec<Reg> = p.stay_cls.iter().map(|c| r.r(c.1)).collect();
@@ -362,14 +358,11 @@ fn strangers(code: &mut Bytecode, p: &SPlan, dbg_file: usize) -> Result<RefFun> 
     });
     a.jmp(Opcode::JNull { reg: un, offset: 0 }, "win");
     a.op(Opcode::Call1 {
-        dst: nb,
+        dst: b,
         fun: p.in_troop,
         arg0: un,
     });
-    a.jmp(Opcode::JNull { reg: nb, offset: 0 }, "close");
-    a.op(Opcode::SafeCast { dst: b, src: nb });
     a.jmp(Opcode::JTrue { cond: b, offset: 0 }, "win");
-    a.label("close");
     a.op(Opcode::CallMethod {
         dst: v,
         field: p.w_close,
@@ -633,7 +626,7 @@ mod tests {
         };
         let other = c.obj(&[]);
         c.key_set(&other, "cls".into(), V::S("paths".into()));
-        let recruit = sheet(c, V::Null);
+        let recruit = sheet(c, V::B(false));
         let own = sheet(c, V::B(true));
         let prisoner = sheet(c, V::B(false));
         let wins = c.arr(

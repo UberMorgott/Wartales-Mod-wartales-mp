@@ -914,8 +914,11 @@ fn apply_over(code: &mut Bytecode, c: &Common, p: OverPlan) {
     f.ops = ops;
     f.debug_info = Some(dbg);
     if let Some(assigns) = &mut f.assigns {
-        for (_, pos) in assigns.iter_mut() {
+        for (_, pos, scope_end) in assigns.iter_mut() {
             *pos += 2;
+            if *scope_end > 0 {
+                *scope_end += 2;
+            }
         }
     }
     eprintln!(

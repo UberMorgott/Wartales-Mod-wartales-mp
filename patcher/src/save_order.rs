@@ -212,12 +212,17 @@ mod tests {
             .filter(|g| ["get_isAdmin", "get_isBeta"].contains(&s(&code, g.name)))
             .map(|g| g.findex)
             .collect();
-        let start = f
+        let sort_at = f
             .ops
             .iter()
             .position(|o| matches!(o, Opcode::Call2 { fun, .. } if *fun == sort))
+            .unwrap();
+        let start = f.ops[..sort_at]
+            .iter()
+            .rposition(|o| matches!(o, Opcode::CallClosure { .. }))
             .unwrap()
-            - 15;
+            + 1;
+        assert!(matches!(f.ops[start], Opcode::NullCheck { reg: Reg(1) }));
         let (concat, autos_r) = match f.ops[p.at - 1] {
             Opcode::Call2 { fun, arg0, .. } => (fun, arg0),
             _ => panic!("no concat before the sort"),

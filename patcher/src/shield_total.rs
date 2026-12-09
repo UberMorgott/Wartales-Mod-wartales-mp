@@ -67,8 +67,8 @@ struct Plan {
     unit_t: RefType,
     battle: RefField,
     stats: RefField,
-    taken: RefField,
-    reduce: RefField,
+    taken: RefFun,
+    reduce: RefFun,
 }
 
 fn plan(code: &Bytecode) -> Result<Plan> {
@@ -93,8 +93,13 @@ fn plan(code: &Bytecode) -> Result<Plan> {
         bail!("HealthBars.rebuild: no h2d.Object.set_visible call");
     }
     let stats = typed(code, unit_t, "stats", stats_t)?;
-    let taken = typed(code, stats_t, "damageTakenPercent", i32_t)?;
-    let reduce = typed(code, stats_t, "damageReducePercent", i32_t)?;
+    let taken = method(code, stats_t, "get_damageTakenPercent")?.findex;
+    let reduce = method(code, stats_t, "get_damageReducePercent")?.findex;
+    if sig(code, taken)? != (vec![stats_t], i32_t) || sig(code, reduce)? != (vec![stats_t], i32_t) {
+        bail!(
+            "st.UnitStats: get_damageTakenPercent / get_damageReducePercent unexpected signature"
+        );
+    }
     let get_guard = method(code, unit_t, "get_guard")?.findex;
     let f = method(code, bars_t, "sync")?;
     let fi = fun_index(code, f.findex)?;
@@ -134,9 +139,9 @@ fn plan(code: &Bytecode) -> Result<Plan> {
         })
         .collect();
     let [at] = sites[..] else {
-        // Vanilla sync never reads damageReducePercent.
+        // Vanilla sync never calls get_damageReducePercent.
         if o.iter()
-            .any(|op| matches!(op, Opcode::Field { field, .. } if *field == reduce))
+            .any(|op| matches!(op, Opcode::Call1 { fun, .. } if *fun == reduce))
         {
             bail!("HealthBars.sync: already applied");
         }
@@ -301,15 +306,15 @@ fn apply(code: &mut Bytecode, p: Plan) {
     });
     a.op(Opcode::NullCheck { reg: st });
     // r = max(0, 100 + taken - reduce): percent of the hit left before Guard
-    a.op(Opcode::Field {
+    a.op(Opcode::Call1 {
         dst: r,
-        obj: st,
-        field: p.taken,
+        fun: p.taken,
+        arg0: st,
     });
-    a.op(Opcode::Field {
+    a.op(Opcode::Call1 {
         dst: t,
-        obj: st,
-        field: p.reduce,
+        fun: p.reduce,
+        arg0: st,
     });
     a.op(Opcode::Sub { dst: r, a: r, b: t });
     a.op(Opcode::Int { dst: t, ptr: k100 });
@@ -487,6 +492,8 @@ mod tests {
             move |c, f, a| {
                 Some(match fname(code, f) {
                     "get_guard" => V::I(guard),
+                    "get_damageTakenPercent" => V::I(taken),
+                    "get_damageReducePercent" => V::I(reduce),
                     "getConst" => c.obj(&[(cval, V::F(MAX))]),
                     "set_visible" => {
                         c.log.push(("vis", vec![a[0].clone(), a[1].clone()]));
@@ -504,7 +511,7 @@ mod tests {
                 a[1].clone()
             },
         );
-        let stats = s.c.obj(&[(p.taken, V::I(taken)), (p.reduce, V::I(reduce))]);
+        let stats = s.c.obj(&[]);
         let unit = s.c.obj(&[(p.stats, stats)]);
         let dom = s.c.obj(&[]);
         let tf = s.c.obj(&[]);

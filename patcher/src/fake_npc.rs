@@ -204,14 +204,39 @@ fn apply(code: &mut Bytecode, p: &Plan) {
     // After `SetThis inf`: Element.initData's props default, then the
     // confession dialog when this was a miss.
     let tail = vec![
-        Opcode::JNull { reg: p.inf, offset: 5 },
-        Opcode::Field { dst: props, obj: p.inf, field: p.f_props },
-        Opcode::JNotNull { reg: props, offset: 3 },
+        Opcode::JNull {
+            reg: p.inf,
+            offset: 5,
+        },
+        Opcode::Field {
+            dst: props,
+            obj: p.inf,
+            field: p.f_props,
+        },
+        Opcode::JNotNull {
+            reg: props,
+            offset: 3,
+        },
         Opcode::New { dst: obj },
-        Opcode::ToVirtual { dst: props, src: obj },
-        Opcode::SetField { obj: p.inf, field: p.f_props, src: props },
-        Opcode::JNull { reg: conf, offset: 1 },
-        Opcode::Call2 { dst: v0, fun: p.make, arg0: Reg(0), arg1: conf },
+        Opcode::ToVirtual {
+            dst: props,
+            src: obj,
+        },
+        Opcode::SetField {
+            obj: p.inf,
+            field: p.f_props,
+            src: props,
+        },
+        Opcode::JNull {
+            reg: conf,
+            offset: 1,
+        },
+        Opcode::Call2 {
+            dst: v0,
+            fun: p.make,
+            arg0: Reg(0),
+            arg1: conf,
+        },
     ];
     assert_eq!(tail.len(), TAIL_LEN);
     insert_ops(f, p.ret, tail);
@@ -220,21 +245,74 @@ fn apply(code: &mut Bytecode, p: &Plan) {
     // Ops 2, 4, 7 jump to the `v` check at op 15.
     let ops = vec![
         Opcode::Null { dst: conf },
-        Opcode::GetThis { dst: dd, field: p.f_dialog },
-        Opcode::JNull { reg: dd, offset: 12 },
-        Opcode::Field { dst: last, obj: dd, field: p.f_last },
-        Opcode::JNull { reg: last, offset: 10 },
-        Opcode::Field { dst: cid, obj: last, field: p.f_conf_id },
-        Opcode::GetThis { dst: key, field: p.f_id },
-        Opcode::JNotEq { a: cid, b: key, offset: 7 },
-        Opcode::Mov { dst: conf, src: last },
-        Opcode::GetGlobal { dst: msg, global: log_a },
-        Opcode::Call2 { dst: msg, fun: p.str_add, arg0: msg, arg1: key },
-        Opcode::Call1 { dst: v0, fun: p.println, arg0: msg },
-        Opcode::GetGlobal { dst: key, global: setup },
-        Opcode::Call2 { dst: p.got, fun: p.get, arg0: p.map, arg1: key },
-        Opcode::ToVirtual { dst: p.v, src: p.got },
-        Opcode::JNotNull { reg: p.v, offset: 1 },
+        Opcode::GetThis {
+            dst: dd,
+            field: p.f_dialog,
+        },
+        Opcode::JNull {
+            reg: dd,
+            offset: 12,
+        },
+        Opcode::Field {
+            dst: last,
+            obj: dd,
+            field: p.f_last,
+        },
+        Opcode::JNull {
+            reg: last,
+            offset: 10,
+        },
+        Opcode::Field {
+            dst: cid,
+            obj: last,
+            field: p.f_conf_id,
+        },
+        Opcode::GetThis {
+            dst: key,
+            field: p.f_id,
+        },
+        Opcode::JNotEq {
+            a: cid,
+            b: key,
+            offset: 7,
+        },
+        Opcode::Mov {
+            dst: conf,
+            src: last,
+        },
+        Opcode::GetGlobal {
+            dst: msg,
+            global: log_a,
+        },
+        Opcode::Call2 {
+            dst: msg,
+            fun: p.str_add,
+            arg0: msg,
+            arg1: key,
+        },
+        Opcode::Call1 {
+            dst: v0,
+            fun: p.println,
+            arg0: msg,
+        },
+        Opcode::GetGlobal {
+            dst: key,
+            global: setup,
+        },
+        Opcode::Call2 {
+            dst: p.got,
+            fun: p.get,
+            arg0: p.map,
+            arg1: key,
+        },
+        Opcode::ToVirtual {
+            dst: p.v,
+            src: p.got,
+        },
+        Opcode::JNotNull {
+            reg: p.v,
+            offset: 1,
+        },
         Opcode::JAlways { offset: to_ret(16) },
     ];
     assert_eq!(ops.len(), MISS_LEN);
@@ -363,18 +441,81 @@ mod tests {
             made: bool,
         }
         let cases = [
-            Case { id: "Npc1", last: None, setup: true, props: true, want_inf: "copy:Npc1", made: false },
+            Case {
+                id: "Npc1",
+                last: None,
+                setup: true,
+                props: true,
+                want_inf: "copy:Npc1",
+                made: false,
+            },
             // issue #9: a prefab inf without props must not leave a props-less copy
-            Case { id: "Npc1", last: None, setup: true, props: false, want_inf: "copy:Npc1", made: false },
-            Case { id: "ConfX", last: Some("ConfX"), setup: true, props: true, want_inf: "copy:ConfessionSetup", made: true },
-            Case { id: "ConfX", last: Some("ConfX"), setup: true, props: false, want_inf: "copy:ConfessionSetup", made: true },
+            Case {
+                id: "Npc1",
+                last: None,
+                setup: true,
+                props: false,
+                want_inf: "copy:Npc1",
+                made: false,
+            },
+            Case {
+                id: "ConfX",
+                last: Some("ConfX"),
+                setup: true,
+                props: true,
+                want_inf: "copy:ConfessionSetup",
+                made: true,
+            },
+            Case {
+                id: "ConfX",
+                last: Some("ConfX"),
+                setup: true,
+                props: false,
+                want_inf: "copy:ConfessionSetup",
+                made: true,
+            },
             // ConfessionHate: the confession id is also an allNpcs key
-            Case { id: "Npc1", last: Some("Npc1"), setup: true, props: true, want_inf: "copy:ConfessionSetup", made: true },
+            Case {
+                id: "Npc1",
+                last: Some("Npc1"),
+                setup: true,
+                props: true,
+                want_inf: "copy:ConfessionSetup",
+                made: true,
+            },
             // not renamed yet (a lastConf of another id): the vanilla copy, no dialog
-            Case { id: "Npc1", last: Some("ConfX"), setup: true, props: true, want_inf: "copy:Npc1", made: false },
-            Case { id: SETUP, last: Some("ConfX"), setup: true, props: true, want_inf: "copy:ConfessionSetup", made: false },
-            Case { id: "ConfX", last: None, setup: true, props: true, want_inf: "placeholder", made: false },
-            Case { id: "ConfX", last: Some("ConfX"), setup: false, props: true, want_inf: "placeholder", made: false },
+            Case {
+                id: "Npc1",
+                last: Some("ConfX"),
+                setup: true,
+                props: true,
+                want_inf: "copy:Npc1",
+                made: false,
+            },
+            Case {
+                id: SETUP,
+                last: Some("ConfX"),
+                setup: true,
+                props: true,
+                want_inf: "copy:ConfessionSetup",
+                made: false,
+            },
+            Case {
+                id: "ConfX",
+                last: None,
+                setup: true,
+                props: true,
+                want_inf: "placeholder",
+                made: false,
+            },
+            Case {
+                id: "ConfX",
+                last: Some("ConfX"),
+                setup: false,
+                props: true,
+                want_inf: "placeholder",
+                made: false,
+            },
         ];
         for c in cases {
             let mut sim = Sim::new(
@@ -385,12 +526,16 @@ mod tests {
                         return Some(V::Null);
                     }
                     if f == get {
-                        let V::S(k) = &args[1] else { panic!("key {:?}", args[1]) };
+                        let V::S(k) = &args[1] else {
+                            panic!("key {:?}", args[1])
+                        };
                         return Some(core.map("all", k));
                     }
                     if f == print_fn {
                         // Json.stringify(inf): the inf's tag, "+p" when it has props
-                        let V::S(t) = core.key_get(&args[0], "tag") else { panic!() };
+                        let V::S(t) = core.key_get(&args[0], "tag") else {
+                            panic!()
+                        };
                         let p = core.get(&args[0], f_props) != V::Null;
                         return Some(V::S(if p { format!("{t}+p") } else { t }));
                     }
@@ -399,7 +544,9 @@ mod tests {
                         return Some(V::Null);
                     }
                     if f == parse {
-                        let V::S(t) = core.key_get(&args[0], "src") else { panic!() };
+                        let V::S(t) = core.key_get(&args[0], "src") else {
+                            panic!()
+                        };
                         let (t, p) = match t.strip_suffix("+p") {
                             Some(t) => (t.to_string(), true),
                             None => (t, false),
@@ -447,7 +594,8 @@ mod tests {
             // Element.initData's inf: always has props.
             let pp = sim.c.obj(&[]);
             let placeholder = sim.c.obj(&[(f_props, pp)]);
-            sim.c.key_set(&placeholder, "tag".into(), V::S("placeholder".into()));
+            sim.c
+                .key_set(&placeholder, "tag".into(), V::S("placeholder".into()));
             let this = sim.c.obj(&[
                 (f_game, game),
                 (p.f_id, V::S(c.id.into())),
@@ -456,7 +604,12 @@ mod tests {
             ]);
             sim.run(fun, vec![this.clone()]);
             let inf = sim.c.get(&this, f_inf);
-            assert_eq!(sim.c.key_get(&inf, "tag"), V::S(c.want_inf.into()), "{}", c.id);
+            assert_eq!(
+                sim.c.key_get(&inf, "tag"),
+                V::S(c.want_inf.into()),
+                "{}",
+                c.id
+            );
             assert_ne!(sim.c.get(&inf, f_props), V::Null, "{} props", c.id);
             let made = sim.c.take("make");
             if c.made {

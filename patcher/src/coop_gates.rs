@@ -1296,10 +1296,13 @@ mod tests {
         // The camp guard tests the same class global the game's own toggleCamp does.
         let g = reqs[1].guard.as_ref().expect("camp guard");
         let ui = method(&orig, obj_type(&orig, "ui.GameUI").unwrap(), "toggleCamp").unwrap();
+        let downcast = method(&orig, obj_type(&orig, "hl.BaseType").unwrap(), "downcast")
+            .ok()
+            .map(|f| f.findex);
         assert!(ui.ops.windows(2).any(|w| matches!(
             (&w[0], &w[1]),
             (Opcode::GetGlobal { dst, global }, Opcode::Call2 { fun, arg0, .. })
-                if *global == g.class_g && *fun == g.check && arg0 == dst
+                if *global == g.class_g && (*fun == g.check || Some(*fun) == downcast) && arg0 == dst
         )));
 
         // G4/G6: the field reads are constants now, same register, same op count.

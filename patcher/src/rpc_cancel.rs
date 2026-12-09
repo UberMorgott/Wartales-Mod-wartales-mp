@@ -398,7 +398,12 @@ fn add_settle(
         args: vec![ctx],
     });
     a.op(Opcode::EndTrap { exc: e });
-    a.loop_head("done");
+    a.jmp(Opcode::JAlways { offset: 0 }, "done");
+    // The callback threw: ctx is restored all the same (no rethrow: the
+    // cancel is consumed either way, as vanilla consumes it).
+    a.label("caught");
+    a.op(Opcode::Nop);
+    a.label("done");
     a.op(Opcode::SetField {
         obj: ctx,
         field: p.s_input,
@@ -438,11 +443,6 @@ fn add_settle(
         arg0: s,
     });
     a.label("end");
-    a.op(Opcode::Ret { ret: v });
-    // The callback threw: ctx is restored all the same (no rethrow: the
-    // cancel is consumed either way, as vanilla consumes it).
-    a.label("caught");
-    a.jmp(Opcode::JAlways { offset: 0 }, "done");
     a.op(Opcode::Ret { ret: v });
     push_fn(
         code,

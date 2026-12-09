@@ -35,18 +35,18 @@
 // length.
 //
 // Patches 3..6 -- the title screen's "join by code" field is built by
-// joinWithCode2@23875 (src/ui/win/TitleScreen.hx:638-661) around the length
+// joinWithCode2 (src/ui/win/TitleScreen.hx:638-661) around the length
 // of the game's own lobby codes, 5, in four places; ours are 13, 16 or 25
-// symbols (see code.rs). All four load the 5 from int constant #30:
+// symbols (see code.rs). All four load the 5 from int constant #23:
 //
-//   - the submit handler @34236 (TitleScreen.hx:646) and the validate
-//     closure @34233 (:641) refuse any other length: their JNotEq (0x39)
+//   - the submit handler (TitleScreen.hx:646) and the validate
+//     closure (:641) refuse any other length: their JNotEq (0x39)
 //     becomes JSLt (0x30) with the same operands, so only a code shorter than
 //     5 is refused, vanilla 5-symbol codes keep working and everything longer
-//     reaches joinCode@24714, where the mod's master takes over;
+//     reaches joinCode, where the mod's master takes over;
 //   - InputText.maxLen (:640) and the substr(0, 5) in the formatText closure
-//     @34234 (:642) cap what can be typed and what is kept: their Int operand
-//     is redirected from int constant #30 (5) to #19 (32), which leaves room
+//     (:642) cap what can be typed and what is kept: their Int operand
+//     is redirected from int constant #23 (5) to #26 (32), which leaves room
 //     for a 25-symbol code with a few separators and keeps the widget sane.
 //     Both indices fit one varint byte, so nothing shifts.
 //
@@ -77,17 +77,17 @@
 // The third locates the join handler's length check:
 //
 //    47 02                    NullCheck     r2
-//    19 02 00 02              Call1         r2 = fn@0(r2)
+//    19 02 48 02              Call1         r2 = toUpperCase@72(r2)
 //    47 02                    NullCheck     r2
 //    26 04 02 01              Field         r4 = r2.length
-//    01 06 1e                 Int           r6 = int@30 (= 5)
+//    01 06 17                 Int           r6 = int@23 (= 5)
 //    39 04 06 03              JNotEq        if r4 != r6 jump +3  <- becomes JSLt (0x30)
 //
-// The fourth is the whole validate closure @34233 (8 ops):
+// The fourth is the whole validate closure (8 ops):
 //
 //    47 00          NullCheck r0
 //    26 02 00 01    Field     r2 = r0.length
-//    01 03 1e       Int       r3 = int@30 (= 5)
+//    01 03 17       Int       r3 = int@23 (= 5)
 //    39 02 03 02    JNotEq    if r2 != r3 jump +2  <- becomes JSLt (0x30)
 //    03 01 01       Bool      r1 = true
 //    3a 01          JAlways   jump +1
@@ -99,17 +99,17 @@
 //    47 05                NullCheck     r5
 //    26 02 05 22          Field         r2 = r5.field@34
 //    52 06                New           r6 = new {formatText, maxLen, validate}
-//    01 07 1e             Int           r7 = int@30 (= 5)  <- int@19 (= 32)
+//    01 07 17             Int           r7 = int@23 (= 5)  <- int@26 (= 32)
 //    3b 08 07             ToDyn         r8 = r7
 //    27 06 01 08          SetField      r6.maxLen = r8
 //
 // The sixth locates the substr cap in the formatText closure:
 //
 //    47 01                NullCheck r1
-//    01 06 01             Int       r6 = int@1 (= 0)
-//    01 07 1e             Int       r7 = int@30 (= 5)  <- int@19 (= 32)
+//    01 06 05             Int       r6 = int@5 (= 0)
+//    01 07 17             Int       r7 = int@23 (= 5)  <- int@26 (= 32)
 //    3b 08 07             ToDyn     r8 = r7
-//    1b 01 08 01 06 08    Call3     r1 = substr@8(r1, r6, r8)
+//    1b 01 50 01 06 08    Call3     r1 = substr@80(r1, r6, r8)
 
 use anyhow::{anyhow, bail, Result};
 
@@ -149,8 +149,8 @@ pub const PATCHES: &[Patch] = &[
     Patch {
         name: "TitleScreen join code length check (TitleScreen.hx:646)",
         needle: &[
-            0x47, 0x02, 0x19, 0x02, 0x00, 0x02, 0x47, 0x02, 0x26, 0x04, 0x02, 0x01, 0x01, 0x06,
-            0x1e, 0x39, 0x04, 0x06, 0x03,
+            0x47, 0x02, 0x19, 0x02, 0x48, 0x02, 0x47, 0x02, 0x26, 0x04, 0x02, 0x01, 0x01, 0x06,
+            0x17, 0x39, 0x04, 0x06, 0x03,
         ],
         index: 15,
         from: 0x39, // JNotEq: error unless length == 5
@@ -159,7 +159,7 @@ pub const PATCHES: &[Patch] = &[
     Patch {
         name: "TitleScreen join code validate closure (TitleScreen.hx:641)",
         needle: &[
-            0x47, 0x00, 0x26, 0x02, 0x00, 0x01, 0x01, 0x03, 0x1e, 0x39, 0x02, 0x03, 0x02, 0x03,
+            0x47, 0x00, 0x26, 0x02, 0x00, 0x01, 0x01, 0x03, 0x17, 0x39, 0x02, 0x03, 0x02, 0x03,
             0x01, 0x01, 0x3a, 0x01, 0x03, 0x01, 0x00, 0x43, 0x01,
         ],
         index: 9,
@@ -169,22 +169,22 @@ pub const PATCHES: &[Patch] = &[
     Patch {
         name: "TitleScreen join code maxLen (TitleScreen.hx:640)",
         needle: &[
-            0x47, 0x05, 0x26, 0x02, 0x05, 0x22, 0x52, 0x06, 0x01, 0x07, 0x1e, 0x3b, 0x08, 0x07,
+            0x47, 0x05, 0x26, 0x02, 0x05, 0x22, 0x52, 0x06, 0x01, 0x07, 0x17, 0x3b, 0x08, 0x07,
             0x27, 0x06, 0x01, 0x08,
         ],
         index: 10,
-        from: 0x1e, // int@30 = 5
-        to: 0x13,   // int@19 = 32
+        from: 0x17, // int@23 = 5
+        to: 0x1a,   // int@26 = 32
     },
     Patch {
         name: "TitleScreen join code formatText substr (TitleScreen.hx:642)",
         needle: &[
-            0x47, 0x01, 0x01, 0x06, 0x01, 0x01, 0x07, 0x1e, 0x3b, 0x08, 0x07, 0x1b, 0x01, 0x08,
+            0x47, 0x01, 0x01, 0x06, 0x05, 0x01, 0x07, 0x17, 0x3b, 0x08, 0x07, 0x1b, 0x01, 0x50,
             0x01, 0x06, 0x08,
         ],
         index: 7,
-        from: 0x1e, // int@30 = 5
-        to: 0x13,   // int@19 = 32
+        from: 0x17, // int@23 = 5
+        to: 0x1a,   // int@26 = 32
     },
     Patch {
         name: "LobbyState.allPlayersAssigned allows unassigned players (Lobby.hx:392)",
@@ -201,8 +201,8 @@ pub const PATCHES: &[Patch] = &[
 /// Int constant pool entries (index, value) the patches rely on: a needle pins
 /// the index an Int op loads, never the value behind it.
 pub const INTS: &[(usize, i32)] = &[
-    (30, 5),  // the vanilla code length the needles load
-    (19, 32), // what maxLen and substr are redirected to
+    (23, 5),  // the vanilla code length the needles load
+    (26, 32), // what maxLen and substr are redirected to
 ];
 
 /// First bytes of a HashLink bytecode image.
@@ -262,10 +262,16 @@ fn int_pool(buf: &[u8]) -> Result<Vec<i32>> {
         bail!("patch: image does not start with {MAGIC}");
     }
     let version = buf[m];
-    if !(4..=5).contains(&version) {
-        bail!("patch: bytecode format {version}, want 4 or 5");
+    if !(4..=7).contains(&version) {
+        bail!("patch: bytecode format {version}, want 4..=7");
     }
     let mut pos = m + 1;
+    if version >= 7 {
+        if buf.len() < pos + 20 {
+            bail!("patch: bytecode header unreadable");
+        }
+        pos += 20; // file_size (i32) + build_id ([u8; 16])
+    }
     // flags, nints, nfloats, nstrings, [nbytes], ntypes, nglobals, nnatives,
     // nfunctions, nconstants, entrypoint
     let fields = if version >= 5 { 11 } else { 10 };
@@ -479,7 +485,7 @@ mod tests {
         }
         let mut buf = image(&good_ints()[..20]);
         buf.extend(&code);
-        assert!(apply(&mut buf).is_err(), "a pool too short for #30");
+        assert!(apply(&mut buf).is_err(), "a pool too short for #23");
     }
 
     #[test]
@@ -494,5 +500,53 @@ mod tests {
         for bad in [&[][..], &[0x81], &[0xa1, 0], &[0xc1, 0, 0]] {
             assert!(hl_index(bad).is_err(), "{bad:x?}");
         }
+    }
+
+    #[test]
+    fn int_pool_accepts_v6_v7_and_refuses_v8() {
+        let ints = good_ints();
+        // v6: 11 index fields, no file_size/build_id
+        let mut v6 = format!("{MAGIC}\x06").into_bytes();
+        v6.extend([
+            0,
+            u8::try_from(ints.len()).unwrap(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        for v in &ints {
+            v6.extend(v.to_le_bytes());
+        }
+        assert_eq!(int_pool(&v6).unwrap(), ints);
+        // v7: 4-byte file_size + 16-byte build_id before flags
+        let mut v7 = format!("{MAGIC}\x07").into_bytes();
+        v7.extend([0u8; 20]);
+        v7.extend([
+            0,
+            u8::try_from(ints.len()).unwrap(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        for v in &ints {
+            v7.extend(v.to_le_bytes());
+        }
+        assert_eq!(int_pool(&v7).unwrap(), ints);
+        // v8 refused
+        let mut v8 = v7.clone();
+        v8[3] = 8;
+        assert!(int_pool(&v8).is_err());
     }
 }

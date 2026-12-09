@@ -1767,14 +1767,26 @@ fn hud_floor(
         dst: gcls,
         global: c.rs.game_cls.0,
     });
-    a.jmp(Opcode::JNull { reg: gcls, offset: 0 }, done);
+    a.jmp(
+        Opcode::JNull {
+            reg: gcls,
+            offset: 0,
+        },
+        done,
+    );
     for (dst, obj, field) in [
         (gi, gcls, c.rs.game_inst.0),
         (gui, gi, c.rs.game_ui.0),
         (bar, gui, c.rs.ui_bar.0),
     ] {
         a.op(Opcode::Field { dst, obj, field });
-        a.jmp(Opcode::JNull { reg: dst, offset: 0 }, done);
+        a.jmp(
+            Opcode::JNull {
+                reg: dst,
+                offset: 0,
+            },
+            done,
+        );
     }
     a.op(Opcode::Field {
         dst: b,
@@ -1788,8 +1800,22 @@ fn hud_floor(
         field: c.abs_y,
     });
     a.op(Opcode::Float { dst: z, ptr: f0 });
-    a.jmp(Opcode::JSLte { a: t, b: z, offset: 0 }, done);
-    a.jmp(Opcode::JSGte { a: t, b: room, offset: 0 }, done);
+    a.jmp(
+        Opcode::JSLte {
+            a: t,
+            b: z,
+            offset: 0,
+        },
+        done,
+    );
+    a.jmp(
+        Opcode::JSGte {
+            a: t,
+            b: room,
+            offset: 0,
+        },
+        done,
+    );
     a.op(Opcode::Mov { dst: room, src: t });
     a.label(done);
 }
@@ -3232,7 +3258,13 @@ fn add_clamp(
     );
     a.label("go");
     // A panel at its styled spot is where vanilla puts it: left alone.
-    a.jmp(Opcode::JNull { reg: key, offset: 0 }, "pos");
+    a.jmp(
+        Opcode::JNull {
+            reg: key,
+            offset: 0,
+        },
+        "pos",
+    );
     full_key(&mut a, c, g.base, full, key);
     a.op(Opcode::Null { dst: bd });
     a.op(Opcode::Call2 {
@@ -3463,7 +3495,13 @@ fn add_clamp(
         arg1: b,
     });
     // Kept: a style refresh (the chest's hover) re-applies the CSS offsets.
-    a.jmp(Opcode::JNull { reg: key, offset: 0 }, "out");
+    a.jmp(
+        Opcode::JNull {
+            reg: key,
+            offset: 0,
+        },
+        "out",
+    );
     a.op(Opcode::Call2 {
         dst: v,
         fun: save,
@@ -3492,6 +3530,7 @@ fn add_panel_push(code: &mut Bytecode, c: &Ctx, begin: RefFun) -> Result<(RefFun
         constructs: vec![EnumConstruct {
             name: RefString(0),
             params: vec![c.flow_t, c.str_t],
+            pnames: vec![],
         }],
     });
     let cap_t = RefType(code.types.len() - 1);
@@ -3781,6 +3820,7 @@ fn add_head_push(code: &mut Bytecode, c: &Ctx, win_push: RefFun) -> Result<(RefF
         constructs: vec![EnumConstruct {
             name: RefString(0),
             params: vec![c.push_t, c.win_t],
+            pnames: vec![],
         }],
     });
     let cap_t = RefType(code.types.len() - 1);
@@ -4958,7 +4998,10 @@ mod tests {
             .collect();
         assert_eq!(calls, [pp.add_child, api.panel, api.panel]);
         assert!(matches!(b.ops[pp.ret], Opcode::GetThis { field, .. } if field == pp.chest.0));
-        assert!(matches!(b.ops[pp.ret + 1], Opcode::Call2 { arg0: Reg(0), .. }));
+        assert!(matches!(
+            b.ops[pp.ret + 1],
+            Opcode::Call2 { arg0: Reg(0), .. }
+        ));
         let keys: Vec<&str> = b.ops[pp.ret..pp.ret + PANEL_OPS]
             .iter()
             .filter_map(|o| match o {
@@ -5836,7 +5879,11 @@ mod tests {
         assert_eq!(s.c.map("ud", "mpWinPos:k"), packed(30, 150));
         restyle(&mut s, &c, &pr);
         assert_eq!(s.c.get(&pr, c.off_x), V::I(30));
-        assert_eq!(s.c.get(&pr, c.off_y), V::I(150), "pinned over the CSS offset");
+        assert_eq!(
+            s.c.get(&pr, c.off_y),
+            V::I(150),
+            "pinned over the CSS offset"
+        );
 
         // A window: clamped whatever its parent's needReflow, never saved.
         let clamp = find_named(&code, N_CLAMP).unwrap();
@@ -5867,7 +5914,8 @@ mod tests {
         let (code, n) = built(&image);
         let c = ctx(&code).unwrap();
         let mut s = sim(&code, n, &c);
-        let bar = s.c.obj(&[(c.visible, V::B(false)), (c.abs_y, V::F(1000.0))]);
+        let bar =
+            s.c.obj(&[(c.visible, V::B(false)), (c.abs_y, V::F(1000.0))]);
         let ui = s.c.obj(&[(c.rs.ui_bar.0, bar.clone())]);
         let gi = s.c.obj(&[(c.rs.game_ui.0, ui)]);
         let gcls = s.c.obj(&[(c.rs.game_inst.0, gi)]);
@@ -5976,7 +6024,10 @@ mod tests {
         assert_eq!(mh.len(), 1);
         assert_eq!(mh[0][0], cont);
         assert_eq!(mh[0][1], rs_height(8));
-        assert!(s.c.take("minHeight").is_empty(), "no minHeight (line height)");
+        assert!(
+            s.c.take("minHeight").is_empty(),
+            "no minHeight (line height)"
+        );
         assert_eq!(s.c.get(&pr, c.off_y), V::I(2 * ROW_PX));
         assert_eq!(s.c.get(&pr, c.off_x), V::I(0), "width / x unchanged");
         assert_eq!(s.c.get(&inv, c.rs.vis_h), V::I(8));
@@ -5987,7 +6038,10 @@ mod tests {
         // maxHeight (after the rows are built), scroll back at the top.
         let cc = s.c.take("contentChanged");
         assert_eq!(cc.len(), 1);
-        assert_eq!((cc[0][0].clone(), cc[0][1].clone()), (cont.clone(), inv.clone()));
+        assert_eq!(
+            (cc[0][0].clone(), cc[0][1].clone()),
+            (cont.clone(), inv.clone())
+        );
         assert_eq!(s.c.take("scrollReset"), vec![vec![cont.clone()]]);
         // Within the same row: nothing changes.
         mouse(&mut s, 25.0, 690.0);

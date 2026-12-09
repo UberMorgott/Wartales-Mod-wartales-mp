@@ -11,8 +11,29 @@ impl Bytecode {
     /// Serialize the bytecode to any sink.
     /// Bytecode is serialized to the same format.
     pub fn serialize(&self, w: &mut impl Write) -> Result<()> {
-        w.write_all(&[b'H', b'L', b'B'])?;
-        w.write_u8(self.version)?;
+        if self.version >= 7 {
+            let mut body = Vec::new();
+            self.serialize_body(&mut body)?;
+            let total = 24usize
+                .checked_add(body.len())
+                .and_then(|n| i32::try_from(n).ok())
+                .ok_or_else(|| {
+                    Error::MalformedBytecode("Serialized bytecode exceeds i32::MAX".into())
+                })?;
+            w.write_all(&[b'H', b'L', b'B'])?;
+            w.write_u8(self.version)?;
+            w.write_i32::<LittleEndian>(total)?;
+            w.write_all(&self.build_id.unwrap_or([0u8; 16]))?;
+            w.write_all(&body)?;
+        } else {
+            w.write_all(&[b'H', b'L', b'B'])?;
+            w.write_u8(self.version)?;
+            self.serialize_body(w)?;
+        }
+        Ok(())
+    }
+
+    fn serialize_body(&self, w: &mut impl Write) -> Result<()> {
         write_var(w, if self.debug_files.is_some() { 1 } else { 0 })?;
         write_var(w, self.ints.len() as i32)?;
         write_var(w, self.floats.len() as i32)?;
@@ -47,7 +68,7 @@ impl Bytecode {
             write_strings(w, debug_files)?;
         }
         for t in &self.types {
-            t.write(w)?;
+            t.write(w, self.version)?;
         }
         for g in &self.globals {
             g.write(w)?;
@@ -56,7 +77,7 @@ impl Bytecode {
             n.write(w)?;
         }
         for f in &self.functions {
-            f.write(w)?;
+            f.write(w, self.version)?;
         }
         if let Some(constants) = &self.constants {
             for c in constants {
@@ -151,7 +172,7 @@ impl TypeObj {
 }
 
 impl Type {
-    pub(crate) fn write(&self, w: &mut impl Write) -> Result<()> {
+    pub(crate) fn write(&self, w: &mut impl Write, version: u8) -> Result<()> {
         match self {
             Type::Void => w.write_u8(0)?,
             Type::UI8 => w.write_u8(1)?,
@@ -204,6 +225,15 @@ impl Type {
                     for p in &c.params {
                         p.write(w)?;
                     }
+                    if version >= 7 && !c.params.is_empty() {
+                        for i in 0..c.params.len() {
+                            let k = match c.pnames.get(i).copied().flatten() {
+                                None => 0,
+                                Some(r) => r.0 as i32 + 1,
+                            };
+                            write_var(w, k)?;
+                        }
+                    }
                 }
             }
             Type::Null(inner) => {
@@ -222,6 +252,7 @@ impl Type {
                 w.write_u8(22)?;
                 inner.write(w)?;
             }
+            Type::Guid => w.write_u8(23)?,
         }
         Ok(())
     }
@@ -237,7 +268,7 @@ impl Native {
 }
 
 impl Function {
-    pub(crate) fn write(&self, w: &mut impl Write) -> Result<()> {
+    pub(crate) fn write(&self, w: &mut impl Write, version: u8) -> Result<()> {
         self.t.write(w)?;
         self.findex.write(w)?;
         write_var(w, self.regs.len() as i32)?;
@@ -247,6 +278,13 @@ impl Function {
         }
         for o in &self.ops {
             o.write(w)?;
+        }
+        if version >= 7 {
+            let k = match self.lname {
+                None => 0,
+                Some(r) => r.0 as i32 + 1,
+            };
+            write_var(w, k)?;
         }
         // https://github.com/HaxeFoundation/haxe/blob/ea57ab1ef60d212228c8657b7bc5b1085c62714e/src/generators/genhl.ml#L3910
         if let Some(debug_info) = &self.debug_info {
@@ -282,9 +320,12 @@ impl Function {
         }
         if let Some(assigns) = &self.assigns {
             write_var(w, assigns.len() as i32)?;
-            for (s, p) in assigns {
+            for (s, p, scope_end) in assigns {
                 s.write(w)?;
                 write_var(w, *p as i32)?;
+                if version >= 6 {
+                    write_var(w, *scope_end)?;
+                }
             }
         }
         Ok(())
