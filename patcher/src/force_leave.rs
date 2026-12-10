@@ -207,9 +207,12 @@
 //      flHold (flActivity, or another connected player in its own non-coop
 //      minigame: locked with the element its running activity started on,
 //      recorded by flActRec at Controller.startActivity__impl and dropped by
-//      flActEnd at _callbackResult__impl, or with an ActivityGather; a chest /
-//      NPC sheet / camp tool lock is a window, kept across the switch by
-//      mode_windows, and never holds; never the initiator itself), so
+//      flActEnd at _callbackResult__impl, or with the active DialogOutView's
+//      DialogOut.elt when that elt is an ActivityGather — not during the
+//      pre-entry fade before DialogOutView is entered, which would
+//      self-deadlock syncEnterMode(DialogOut) on a client-initiated gather; a
+//      chest / NPC sheet / camp tool lock is a window, kept across the switch
+//      by mode_windows, and never holds; never the initiator itself), so
 //      the switch is queued;
 //      flPump (Controller.waitGameAlive, one per Controller: a global names the
 //      Controller whose queue holds it, so one replaced by a load gets its own)
@@ -529,6 +532,13 @@ struct Plan {
     cb_fi: usize,
     elem_t: RefType,
     gather_cls: (RefGlobal, RefType),
+    /// M: world.DialogOutView / ent.DialogOut (.elt): an ActivityGather lock
+    /// holds only once its DialogOutView is active (never during the pre-entry
+    /// fade that calls syncEnterMode(DialogOut)).
+    dov_cls: (RefGlobal, RefType),
+    do_t: RefType,
+    do_cls: (RefGlobal, RefType),
+    do_elt: RefField,
     /// st.item.Tool class global: a craft locks its player with the Tool.
     tool_cls: (RefGlobal, RefType),
     omap_t: RefType,
@@ -996,6 +1006,14 @@ fn plan(code: &Bytecode) -> Result<Plan> {
         bail!("ent.p.ActivityGather is not a BasePlayer.lockedWith type");
     }
     let gather_cls = class_global(code, "ent.p.ActivityGather")?;
+    let dov_t = obj_type(code, "world.DialogOutView")?;
+    let do_t = obj_type(code, "ent.DialogOut")?;
+    if !is_sub(code, dov_t, view_t) || !is_sub(code, do_t, place_t) {
+        bail!("unexpected DialogOutView / DialogOut hierarchy");
+    }
+    let dov_cls = class_global(code, "world.DialogOutView")?;
+    let do_cls = class_global(code, "ent.DialogOut")?;
+    let do_elt = typed(do_t, "elt", elem_t)?;
     let omap_t = obj_type(code, "haxe.ds.ObjectMap")?;
     let tool_cls = class_global(code, "st.item.Tool")?;
     let omap_get = proto(code, omap_t, "get")?;
@@ -1228,6 +1246,10 @@ fn plan(code: &Bytecode) -> Result<Plan> {
         cb_fi,
         elem_t,
         gather_cls,
+        dov_cls,
+        do_t,
+        do_cls,
+        do_elt,
         tool_cls,
         omap_t,
         omap_get,
@@ -4024,10 +4046,13 @@ fn add_act_end(
 /// switch would end: flActivity (a minigame window on the host: its own, or a
 /// coop one whoever plays it) or another connected player in a minigame of its
 /// own: locked with the element flActRec recorded for its last activity start
-/// (a guest's forge, song, ...), or with an ent.p.ActivityGather (a gather
-/// locks its player itself). Any other lock is a window (chest, NPC sheet, camp
-/// tool), which survives the switch (mode_windows), so it never holds. The
-/// initiator's own lock (`except`) never holds its own switch.
+/// (a guest's forge, song, ...), or with the active `DialogOutView`'s
+/// `DialogOut.elt` when that element is an `ent.p.ActivityGather` (not during
+/// the pre-entry fade before `DialogOutView` is active, which would
+/// self-deadlock `syncEnterMode(DialogOut)` on a client-initiated gather). Any
+/// other lock is a window (chest, NPC sheet, camp tool), which survives the
+/// switch (mode_windows), so it never holds. The initiator's own lock (`except`)
+/// never holds its own switch.
 fn add_hold(
     code: &mut Bytecode,
     p: &Plan,
@@ -4045,6 +4070,15 @@ fn add_hold(
         r.r(p.gather_cls.1),
     );
     let tcl = r.r(p.tool_cls.1);
+    let (gm, dov_c, pv, plc, do_c, do_p, dlg_elt) = (
+        r.r(p.g_mode.1),
+        r.r(p.dov_cls.1),
+        r.r(p.view_t),
+        r.r(p.v_place.1),
+        r.r(p.do_cls.1),
+        r.r(p.do_t),
+        r.r(p.elem_t),
+    );
     let (b, st, sp, spa, lst, n, zero, raw, d, pl, lw) = (
         r.r(t.bool_),
         r.r(p.g_state.1),
@@ -4104,6 +4138,86 @@ fn add_hold(
         },
         "no",
     );
+    // Active DialogOutView's ActivityGather element (null outside its DialogOutView).
+    a.op(Opcode::Null { dst: dlg_elt });
+    a.op(Opcode::Field {
+        dst: gm,
+        obj: Reg(0),
+        field: p.g_mode.0,
+    });
+    a.jmp(Opcode::JNull { reg: gm, offset: 0 }, "no_dlg");
+    a.op(Opcode::GetGlobal {
+        dst: dov_c,
+        global: p.dov_cls.0,
+    });
+    a.op(Opcode::Call2 {
+        dst: b,
+        fun: p.base_check,
+        arg0: dov_c,
+        arg1: gm,
+    });
+    a.jmp(Opcode::JFalse { cond: b, offset: 0 }, "no_dlg");
+    a.op(Opcode::SafeCast { dst: pv, src: gm });
+    a.jmp(Opcode::JNull { reg: pv, offset: 0 }, "no_dlg");
+    a.op(Opcode::Field {
+        dst: plc,
+        obj: pv,
+        field: p.v_place.0,
+    });
+    a.jmp(
+        Opcode::JNull {
+            reg: plc,
+            offset: 0,
+        },
+        "no_dlg",
+    );
+    a.op(Opcode::GetGlobal {
+        dst: do_c,
+        global: p.do_cls.0,
+    });
+    a.op(Opcode::Call2 {
+        dst: b,
+        fun: p.base_check,
+        arg0: do_c,
+        arg1: plc,
+    });
+    a.jmp(Opcode::JFalse { cond: b, offset: 0 }, "no_dlg");
+    a.op(Opcode::SafeCast {
+        dst: do_p,
+        src: plc,
+    });
+    a.jmp(
+        Opcode::JNull {
+            reg: do_p,
+            offset: 0,
+        },
+        "no_dlg",
+    );
+    a.op(Opcode::Field {
+        dst: dlg_elt,
+        obj: do_p,
+        field: p.do_elt,
+    });
+    a.jmp(
+        Opcode::JNull {
+            reg: dlg_elt,
+            offset: 0,
+        },
+        "no_dlg",
+    );
+    a.op(Opcode::GetGlobal {
+        dst: gcls,
+        global: p.gather_cls.0,
+    });
+    a.op(Opcode::Call2 {
+        dst: b,
+        fun: p.base_check,
+        arg0: gcls,
+        arg1: dlg_elt,
+    });
+    a.jmp(Opcode::JTrue { cond: b, offset: 0 }, "no_dlg");
+    a.op(Opcode::Null { dst: dlg_elt });
+    a.label("no_dlg");
     a.op(Opcode::Int { dst: zero, ptr: i0 });
     a.op(Opcode::Field {
         dst: n,
@@ -4152,17 +4266,22 @@ fn add_hold(
         field: p.bp_locked.0,
     });
     a.jmp(Opcode::JNull { reg: lw, offset: 0 }, "pl");
-    a.op(Opcode::GetGlobal {
-        dst: gcls,
-        global: p.gather_cls.0,
-    });
-    a.op(Opcode::Call2 {
-        dst: b,
-        fun: p.base_check,
-        arg0: gcls,
-        arg1: lw,
-    });
-    a.jmp(Opcode::JTrue { cond: b, offset: 0 }, "yes");
+    a.jmp(
+        Opcode::JNull {
+            reg: dlg_elt,
+            offset: 0,
+        },
+        "not_gather",
+    );
+    a.jmp(
+        Opcode::JEq {
+            a: lw,
+            b: dlg_elt,
+            offset: 0,
+        },
+        "yes",
+    );
+    a.label("not_gather");
     a.op(Opcode::GetGlobal {
         dst: m,
         global: map,
@@ -8154,5 +8273,235 @@ mod tests {
             assert_eq!(s.c.take("push").len(), if held { 3 } else { 0 });
             s.c.take("println");
         }
+    }
+
+    /// Regression: client-initiated ActivityGather (FishOutside / MineOutside /
+    /// WoodCuttingOutside) locks the client during the host-side fadeIn before
+    /// `syncEnterMode(DialogOut)` runs outside any RPC (`getActionPlayer() == host`).
+    /// Holding on ActivityGather outside its own DialogOutView self-deadlocked
+    /// `syncEnterMode(DialogOut)` forever.
+    #[test]
+    fn activity_gather_hold_only_inside_its_dialog_out() {
+        use crate::testsim::{Sim, V};
+        let Some(image) = game() else { return };
+        let mut code = read(&image);
+        let p = plan(&code).expect("plan");
+        let n = code.functions.len();
+        let added = apply(&mut code, &p).expect("apply");
+        let (
+            base,
+            is_multi,
+            action_player,
+            sys_time,
+            arr_push,
+            process_sync,
+            println,
+            omap_new,
+            omap_get,
+            omap_set,
+            omap_remove,
+            imap_new,
+            imap_get,
+            imap_set,
+            imap_remove,
+        ) = (
+            p.base_check,
+            p.is_multi,
+            p.action_player,
+            p.sys_time,
+            p.arr_push,
+            p.process_sync,
+            p.println,
+            p.omap_new,
+            p.omap_get,
+            p.omap_set,
+            p.omap_remove,
+            p.imap_new,
+            p.imap_get,
+            p.imap_set,
+            p.imap_remove,
+        );
+        let mut s = Sim::new(
+            &code,
+            n,
+            move |c, f, a| {
+                if f == println {
+                    c.log.push(("println", a.to_vec()));
+                    Some(V::Null)
+                } else if f == base {
+                    Some(V::B(c.key_get(&a[1], "cls") == a[0]))
+                } else if f == is_multi {
+                    Some(V::B(true))
+                } else if f == action_player {
+                    Some(c.map("env", "action_player"))
+                } else if f == sys_time {
+                    Some(c.map("env", "now"))
+                } else if f == arr_push {
+                    c.log.push(("push", a.to_vec()));
+                    Some(V::I(1))
+                } else if f == process_sync {
+                    c.log.push(("process_sync", a.to_vec()));
+                    Some(V::B(true))
+                } else if f == omap_new || f == imap_new {
+                    Some(V::Null)
+                } else if f == omap_get || f == imap_get {
+                    let k = format!("{:?}", a[1]);
+                    Some(c.key_get(&a[0], &k))
+                } else if f == omap_set || f == imap_set {
+                    let k = format!("{:?}", a[1]);
+                    c.key_set(&a[0], k, a[2].clone());
+                    Some(V::Null)
+                } else if f == omap_remove || f == imap_remove {
+                    let k = format!("{:?}", a[1]);
+                    c.key_set(&a[0], k, V::Null);
+                    Some(V::B(true))
+                } else {
+                    None
+                }
+            },
+            |_, pi, _| panic!("virtual call {pi}"),
+        );
+        s.c.globals
+            .insert(p.act_win_cls.0 .0, V::S("ActivityWindow".into()));
+        s.c.globals
+            .insert(p.gather_cls.0 .0, V::S("ActivityGather".into()));
+        s.c.globals.insert(p.tool_cls.0 .0, V::S("Tool".into()));
+        s.c.globals
+            .insert(p.dov_cls.0 .0, V::S("DialogOutView".into()));
+        s.c.globals.insert(p.do_cls.0 .0, V::S("DialogOut".into()));
+
+        let host = s.c.obj(&[(p.bp_connected, V::B(true))]);
+        let krew = s.c.obj(&[(p.bp_connected, V::B(true))]);
+        let donna = s.c.obj(&[(p.bp_connected, V::B(true))]);
+        let fish = s.c.obj(&[]);
+        s.c.key_set(&fish, "cls".into(), V::S("ActivityGather".into()));
+        let other_fish = s.c.obj(&[]);
+        s.c.key_set(&other_fish, "cls".into(), V::S("ActivityGather".into()));
+        let npc = s.c.obj(&[]);
+        s.c.key_set(&npc, "cls".into(), V::S("Npc".into()));
+        let tool = s.c.obj(&[]);
+        s.c.key_set(&tool, "cls".into(), V::S("Tool".into()));
+        let indoor_elem = s.c.obj(&[]);
+        s.c.key_set(&indoor_elem, "cls".into(), V::S("Element".into()));
+
+        let empty_wins = s.c.arr(p.a_len, p.a_raw.0, vec![]);
+        let world_mode = s.c.obj(&[(p.m_windows.0, empty_wins.clone())]);
+        s.c.key_set(&world_mode, "cls".into(), V::S("World".into()));
+        let gui = s.c.obj(&[(p.u_windows.0, empty_wins.clone())]);
+        let players = s.c.arr(
+            p.a_len,
+            p.a_raw.0,
+            vec![host.clone(), krew.clone(), donna.clone()],
+        );
+        let sp = s.c.obj(&[(p.sp_array.0, players)]);
+        let state = s.c.obj(&[(p.st_players.0, sp)]);
+        let wait_alive = s.c.arr(p.a_len, p.a_raw.0, vec![]);
+        let wait_locks = s.c.arr(p.a_len, p.a_raw.0, vec![]);
+        let ctrl = s.c.obj(&[
+            (p.c_lock_sync, V::B(false)),
+            (p.c_wait_alive.0, wait_alive),
+            (p.c_wait_locks.0, wait_locks),
+        ]);
+        let game = s.c.obj(&[
+            (p.g_auth, V::B(true)),
+            (p.g_me.0, host.clone()),
+            (p.g_state.0, state),
+            (p.g_mode.0, world_mode.clone()),
+            (p.g_gui.0, gui),
+            (p.g_ctrl.0, ctrl.clone()),
+        ]);
+        s.c.set(&ctrl, p.c_game, game.clone());
+        s.c.put("env", "action_player", host.clone());
+        s.c.put("env", "now", V::F(10.0));
+
+        // 1. Pre-entry fade on World: Krew clicked FishOutside (Krew.lockedWith == fish),
+        //    fadeIn fires syncEnterMode(dlg) outside any RPC (action_player == host).
+        //    Must NOT self-deadlock.
+        s.c.set(&krew, p.bp_locked.0, fish.clone());
+        assert_eq!(s.run(added.sync_held, vec![ctrl.clone()]), V::B(false));
+        assert!(s.c.take("push").is_empty());
+        assert!(s.c.take("println").is_empty());
+
+        // 2. Same pre-entry fade while Donna is busy in an unrelated Tool craft:
+        //    syncEnterMode(dlg) MUST wait, and once Donna finishes + SETTLE elapses,
+        //    flPump ignores Krew's pre-entry ActivityGather lock and releases cleanly.
+        s.c.set(&donna, p.bp_locked.0, tool.clone());
+        assert_eq!(s.run(added.sync_held, vec![ctrl.clone()]), V::B(true));
+        assert_eq!(s.c.take("push").len(), 1);
+        assert_eq!(s.c.take("println"), vec![vec![V::S(SWITCH_WAITS.into())]]);
+        // Still busy while Donna crafts: pump re-queues itself.
+        s.run(added.pump, vec![ctrl.clone()]);
+        assert_eq!(s.c.take("push").len(), 1);
+        assert!(s.c.take("process_sync").is_empty());
+        // Donna finishes: first free frame starts the SETTLE timer.
+        s.c.set(&donna, p.bp_locked.0, V::Null);
+        s.c.put("env", "now", V::F(11.0));
+        s.run(added.pump, vec![ctrl.clone()]);
+        assert_eq!(s.c.take("push").len(), 1);
+        assert!(s.c.take("process_sync").is_empty());
+        // After SETTLE s, pump releases the queued switch cleanly.
+        s.c.put("env", "now", V::F(11.0 + SETTLE));
+        s.run(added.pump, vec![ctrl.clone()]);
+        assert!(s.c.take("push").is_empty());
+        assert_eq!(s.c.take("println"), vec![vec![V::S(SWITCH_GO.into())]]);
+        assert_eq!(s.c.take("process_sync").len(), 1);
+
+        // 3. Inside DialogOutView for fish: Krew.lockedWith == dlg.elt (ActivityGather)
+        //    MUST hold any syncEnterMode / syncLeaveMode until Krew unlocks.
+        let dlg = s.c.obj(&[(p.do_elt, fish.clone())]);
+        s.c.key_set(&dlg, "cls".into(), V::S("DialogOut".into()));
+        let dov = s.c.obj(&[
+            (p.m_windows.0, empty_wins.clone()),
+            (p.v_place.0, dlg.clone()),
+        ]);
+        s.c.key_set(&dov, "cls".into(), V::S("DialogOutView".into()));
+        s.c.set(&game, p.g_mode.0, dov.clone());
+        assert_eq!(
+            s.run(added.hold, vec![game.clone(), host.clone()]),
+            V::B(true)
+        );
+        assert_eq!(s.run(added.sync_held, vec![ctrl.clone()]), V::B(true));
+        assert_eq!(s.c.take("push").len(), 1);
+        assert_eq!(s.c.take("println"), vec![vec![V::S(SWITCH_WAITS.into())]]);
+        // Krew finishes fishing (lockedWith -> null): pump releases after SETTLE.
+        s.c.set(&krew, p.bp_locked.0, V::Null);
+        s.c.put("env", "now", V::F(20.0));
+        s.run(added.pump, vec![ctrl.clone()]);
+        assert_eq!(s.c.take("push").len(), 1);
+        s.c.put("env", "now", V::F(20.0 + SETTLE));
+        s.run(added.pump, vec![ctrl.clone()]);
+        assert_eq!(s.c.take("println"), vec![vec![V::S(SWITCH_GO.into())]]);
+        assert_eq!(s.c.take("process_sync").len(), 1);
+
+        // 4. Inside DialogOutView where Krew holds a different/stale ActivityGather,
+        //    or where DialogOut.elt is a non-ActivityGather (Npc): must NOT hold.
+        s.c.set(&krew, p.bp_locked.0, other_fish);
+        assert_eq!(
+            s.run(added.hold, vec![game.clone(), host.clone()]),
+            V::B(false)
+        );
+        s.c.set(&dlg, p.do_elt, npc.clone());
+        s.c.set(&krew, p.bp_locked.0, npc);
+        assert_eq!(
+            s.run(added.hold, vec![game.clone(), host.clone()]),
+            V::B(false)
+        );
+
+        // 5. Indoor PlaceView (not DialogOutView): Controller.startActivity__impl
+        //    recorded by flActRec STILL holds until flActEnd clears it.
+        let pv = s.c.obj(&[(p.m_windows.0, empty_wins)]);
+        s.c.key_set(&pv, "cls".into(), V::S("PlaceView".into()));
+        s.c.set(&game, p.g_mode.0, pv);
+        s.c.set(&krew, p.bp_locked.0, indoor_elem.clone());
+        s.run(
+            added.act_rec,
+            vec![ctrl.clone(), krew.clone(), indoor_elem, V::I(42)],
+        );
+        assert_eq!(
+            s.run(added.hold, vec![game.clone(), host.clone()]),
+            V::B(true)
+        );
+        s.run(added.act_end, vec![ctrl, V::I(42), V::Null]);
+        assert_eq!(s.run(added.hold, vec![game, host]), V::B(false));
     }
 }
