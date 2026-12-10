@@ -46,6 +46,16 @@
 // That second block is skipped: its first op becomes a jump past it (same op
 // count). Validated and skipped on its own.
 //
+// Part J: `ChooseUnit.openJobSelector` installs `win.onClose = this.netRebuild`
+// on the child `UnitInfo` window. Because co-op keeps `UnitInfo` open across
+// mode switches / window closes, closing that `UnitInfo` after its parent
+// `ChooseUnit` has already closed or unregistered calls `Window.netRebuild()` ->
+// `ChooseUnit.init()` on a dead `ChooseUnit` (`Null access .isMulti`). Only
+// that `win.onClose` closure is replaced with `mwChooseRebuild(cu)` which
+// returns immediately when `!cu.allocated || cu.removed || (cu.__host == null
+// && cu.config == null)`, and otherwise calls `Window.netRebuild(cu)`.
+// Validated and skipped on its own.
+//
 // Validated before editing; a mismatch skips the pass (logged).
 
 use super::*;
@@ -483,6 +493,170 @@ fn plan_rest(code: &Bytecode) -> Result<(usize, usize, usize)> {
     Ok((fi, at, end))
 }
 
+    /// Part J: ChooseUnit.openJobSelector's `win.onClose = this.netRebuild`.
+struct JPlan {
+    fi: usize,
+    at: usize,
+    cu_t: RefType,
+    bool_t: RefType,
+    void_t: RefType,
+    net_rebuild: RefFun,
+    cu_allocated: RefField,
+    cu_removed: RefField,
+    cu_host: (RefField, RefType),
+    cu_config: (RefField, RefType),
+}
+
+fn plan_job_rebuild(code: &Bytecode) -> Result<JPlan> {
+    let cu_t = obj_type(code, "ui.win.ChooseUnit")?;
+    let win_t = obj_type(code, "ui.Window")?;
+    let ui_t = obj_type(code, "ui.win.UnitInfo")?;
+    let host_t = obj_type(code, "hxbit.NetworkHost")?;
+    let bool_t = prim_type(code, "Bool", |t| matches!(t, Type::Bool))?;
+    let void_t = prim_type(code, "Void", |t| matches!(t, Type::Void))?;
+    if !is_sub(code, cu_t, win_t) || !is_sub(code, ui_t, win_t) {
+        bail!("unexpected ChooseUnit / UnitInfo hierarchy");
+    }
+    let cu_allocated = field(code, cu_t, "allocated")?;
+    if cu_allocated.1 != bool_t {
+        bail!("ChooseUnit.allocated is not a Bool");
+    }
+    let cu_removed = field(code, cu_t, "removed")?;
+    if cu_removed.1 != bool_t {
+        bail!("ChooseUnit.removed is not a Bool");
+    }
+    let cu_host = field(code, cu_t, "__host")?;
+    if cu_host.1 != host_t {
+        bail!("ChooseUnit.__host is not a NetworkHost");
+    }
+    let cu_config = field(code, cu_t, "config")?;
+    let (ui_on_close, _) = field(code, ui_t, "onClose")?;
+    let net_rebuild = method(code, win_t, "netRebuild")?.findex;
+    if sig(code, net_rebuild)? != (vec![win_t], void_t) {
+        bail!("unexpected Window.netRebuild signature");
+    }
+    let f = method(code, cu_t, "openJobSelector")?;
+    let fi = fun_index(code, f.findex)?;
+    let o = &f.ops;
+    let mut hits = Vec::new();
+    for i in 0..o.len().saturating_sub(1) {
+        let Opcode::InstanceClosure {
+            dst,
+            fun,
+            obj: Reg(0),
+        } = o[i]
+        else {
+            continue;
+        };
+        if fun != net_rebuild {
+            continue;
+        }
+        if matches!(
+            o[i + 1],
+            Opcode::SetField { obj, field, src }
+                if field == ui_on_close && src == dst && f.regs[obj.0 as usize] == ui_t
+        ) {
+            hits.push(i);
+        }
+    }
+    let [at] = hits[..] else {
+        bail!(
+            "ChooseUnit.openJobSelector: {} `win.onClose = this.netRebuild` sites, want 1 (already applied?)",
+            hits.len()
+        );
+    };
+    Ok(JPlan {
+        fi,
+        at,
+        cu_t,
+        bool_t,
+        void_t,
+        net_rebuild,
+        cu_allocated: cu_allocated.0,
+        cu_removed: cu_removed.0,
+        cu_host,
+        cu_config,
+    })
+}
+
+/// `mwChooseRebuild(cu: ui.win.ChooseUnit)`: guards `Window.netRebuild(cu)`
+/// against a closed, removed, or unregistered/orphaned `ChooseUnit`.
+fn job_rebuild(code: &mut Bytecode, p: &JPlan, dbg_file: usize) -> Result<RefFun> {
+    let mut r = Regs(vec![p.cu_t]);
+    let cu = Reg(0);
+    let (v, b, h, cfg) = (
+        r.r(p.void_t),
+        r.r(p.bool_t),
+        r.r(p.cu_host.1),
+        r.r(p.cu_config.1),
+    );
+    let mut a = Asm::new();
+    a.jmp(
+        Opcode::JNull {
+            reg: cu,
+            offset: 0,
+        },
+        "end",
+    );
+    a.op(Opcode::Field {
+        dst: b,
+        obj: cu,
+        field: p.cu_allocated,
+    });
+    a.jmp(Opcode::JFalse { cond: b, offset: 0 }, "end");
+    a.op(Opcode::Field {
+        dst: b,
+        obj: cu,
+        field: p.cu_removed,
+    });
+    a.jmp(Opcode::JTrue { cond: b, offset: 0 }, "end");
+    a.op(Opcode::Field {
+        dst: h,
+        obj: cu,
+        field: p.cu_host.0,
+    });
+    a.jmp(Opcode::JNotNull { reg: h, offset: 0 }, "go");
+    a.op(Opcode::Field {
+        dst: cfg,
+        obj: cu,
+        field: p.cu_config.0,
+    });
+    a.jmp(
+        Opcode::JNull {
+            reg: cfg,
+            offset: 0,
+        },
+        "end",
+    );
+    a.label("go");
+    a.op(Opcode::Call1 {
+        dst: v,
+        fun: p.net_rebuild,
+        arg0: cu,
+    });
+    a.label("end");
+    a.op(Opcode::Ret { ret: v });
+    push_fn(code, vec![p.cu_t], p.void_t, r.0, a.finish(), dbg_file)
+}
+
+fn apply_job_rebuild(code: &mut Bytecode, p: &JPlan) -> Result<RefFun> {
+    let dbg = code.functions[p.fi]
+        .debug_info
+        .as_ref()
+        .map_or(0, |d| d[0].0);
+    let g = job_rebuild(code, p, dbg)?;
+    let f = &mut code.functions[p.fi];
+    let Opcode::InstanceClosure { dst, obj, .. } = f.ops[p.at] else {
+        unreachable!("checked by plan_job_rebuild")
+    };
+    f.ops[p.at] = Opcode::InstanceClosure { dst, fun: g, obj };
+    eprintln!(
+        "patched mode windows fn@{} op {}: ChooseUnit.openJobSelector onClose guards netRebuild (fn@{})",
+        f.findex.0, p.at, g.0
+    );
+    Ok(g)
+}
+
 /// Keeps a co-op player's sheet and paths window open across a non-battle mode
 /// switch and a camp rest, or leaves `code` untouched and logs why.
 pub(crate) fn patch_mode_windows(code: &mut Bytecode) {
@@ -509,6 +683,11 @@ pub(crate) fn patch_mode_windows(code: &mut Bytecode) {
         }
         Err(e) => crate::skipped(format!("mode windows rest skipped: {e:#}")),
     }
+    let snap = Snap::take(code);
+    if let Err(e) = plan_job_rebuild(code).and_then(|p| apply_job_rebuild(code, &p).map(|_| ())) {
+        snap.restore(code);
+        crate::skipped(format!("mode windows job rebuild skipped: {e:#}"));
+    }
 }
 
 #[cfg(test)]
@@ -526,20 +705,24 @@ mod tests {
         let fi = plan(&orig).expect("plan").fi;
         let rfi = plan_rest(&orig).expect("plan_rest").0;
         let sfi = plan_leave(&orig).expect("plan_leave").fi;
+        let jp = plan_job_rebuild(&orig).expect("plan_job_rebuild");
         let mut code = read(&image);
         patch_mode_windows(&mut code);
         let patched = write(&code);
         let back = read(&patched);
 
-        assert_eq!(back.functions.len(), orig.functions.len() + 1);
-        let new = back.functions.last().unwrap();
-        check_flow(new);
-        check_types(&back, new, 0..new.ops.len());
+        assert_eq!(back.functions.len(), orig.functions.len() + 2);
+        let new = &back.functions[orig.functions.len()];
+        let jfn = &back.functions[orig.functions.len() + 1];
+        for added in [new, jfn] {
+            check_flow(added);
+            check_types(&back, added, 0..added.ops.len());
+        }
         for (i, (a, b)) in orig.functions.iter().zip(&back.functions).enumerate() {
             let same = format!("{:?}", a.ops) == format!("{:?}", b.ops) && a.regs == b.regs;
             assert_eq!(
                 same,
-                i != fi && i != rfi && i != sfi,
+                i != fi && i != rfi && i != sfi && i != jp.fi,
                 "function #{i} (fn@{})",
                 a.findex.0
             );
@@ -571,6 +754,19 @@ mod tests {
             );
         }
         assert!(plan_rest(&back).is_err());
+        // part J: openJobSelector's single `this.netRebuild` closure points to jfn
+        let (ja, jb) = (&orig.functions[jp.fi], &back.functions[jp.fi]);
+        assert_eq!(ja.ops.len(), jb.ops.len());
+        assert!(matches!(
+            jb.ops[jp.at],
+            Opcode::InstanceClosure { fun, obj: Reg(0), .. } if fun == jfn.findex
+        ));
+        for i in (0..ja.ops.len()).filter(|&i| i != jp.at) {
+            assert_eq!(format!("{:?}", jb.ops[i]), format!("{:?}", ja.ops[i]));
+        }
+        check_types(&back, jb, 0..jb.ops.len());
+        check_flow(jb);
+        assert!(plan_job_rebuild(&back).is_err());
 
         let mut again = read(&patched);
         assert!(plan(&again).is_err());
@@ -588,7 +784,7 @@ mod tests {
         let p = plan_leave(&orig).expect("plan_leave");
         let mut code = read(&image);
         patch_mode_windows(&mut code);
-        let sf = code.functions.last().expect("new fn").findex;
+        let sf = code.functions[orig.functions.len()].findex;
         let (len, raw) = (p.a_len, p.a_raw.0);
         let pp = &p;
         let mut sim = Sim::new(
@@ -661,5 +857,117 @@ mod tests {
             .map(|a| a[0].clone())
             .collect();
         assert_eq!(closed, vec![prisoner, recruit]);
+    }
+
+    /// Runs patched `ChooseUnit.openJobSelector` to obtain the installed `win.onClose`
+    /// closure and exercises `mwChooseRebuild` across all 5 states: live local,
+    /// live replicated, closed (`allocated=false`), removed (`removed=true`), and
+    /// unregistered/orphaned (`__host=null && config=null`).
+    #[test]
+    fn sim_choose_unit_job_rebuild() {
+        use crate::testsim::{Core, Sim, V};
+        let Some(image) = game() else { return };
+        let orig = read(&image);
+        let jp = plan_job_rebuild(&orig).expect("plan_job_rebuild");
+        let mut code = read(&image);
+        let g = apply_job_rebuild(&mut code, &jp).expect("apply_job_rebuild");
+
+        let ui_t = obj_type(&code, "ui.win.UnitInfo").unwrap();
+        let ui_on_close = field(&code, ui_t, "onClose").unwrap().0;
+        let open_job_fun = code.functions[jp.fi].findex;
+        let Opcode::Call3 {
+            fun: show_unit_fn, ..
+        } = code.functions[jp.fi].ops[3]
+        else {
+            panic!("expected Call3 at openJobSelector op 3");
+        };
+        let net_rebuild = jp.net_rebuild;
+        let mut sim = Sim::new(
+            &code,
+            orig.functions.len(),
+            move |c: &mut Core, fun: RefFun, args: &[V]| {
+                if fun == show_unit_fn {
+                    let w = c.obj(&[]);
+                    c.log.push(("win", vec![w.clone()]));
+                    return Some(w);
+                }
+                if fun == net_rebuild {
+                    c.log.push(("netRebuild", vec![args[0].clone()]));
+                    return Some(V::Null);
+                }
+                None
+            },
+            |_c, _slot, _args| V::Null,
+        );
+
+        let host_obj = sim.c.obj(&[]);
+        let cfg_obj = sim.c.obj(&[]);
+        let unit_obj = sim.c.obj(&[]);
+        let uinf = sim.c.obj(&[(RefField(0), unit_obj)]);
+        let cu = sim.c.obj(&[
+            (jp.cu_allocated, V::B(true)),
+            (jp.cu_removed, V::B(false)),
+            (jp.cu_host.0, V::Null),
+            (jp.cu_config.0, cfg_obj.clone()),
+        ]);
+
+        // Run openJobSelector(cu, uinf, false) and verify win.onClose is bound to `g(cu)`.
+        sim.run(open_job_fun, vec![cu.clone(), uinf, V::B(false)]);
+        let win = sim.c.take("win").pop().unwrap().pop().unwrap();
+        let clo = sim.c.get(&win, ui_on_close);
+        assert_eq!(clo, V::Clo(g, Box::new(cu.clone())));
+
+        let fire = |sim: &mut Sim| {
+            let V::Clo(fun, obj) = clo.clone() else {
+                panic!("not a closure");
+            };
+            sim.call(fun, vec![*obj]);
+        };
+
+        // 1. Live local ChooseUnit (allocated=true, removed=false, __host=null, config!=null) -> calls netRebuild.
+        fire(&mut sim);
+        assert_eq!(sim.c.take("netRebuild"), vec![vec![cu.clone()]]);
+
+        // 2. Live replicated ChooseUnit (allocated=true, removed=false, __host!=null, config==null) -> calls netRebuild.
+        sim.c.set(&cu, jp.cu_host.0, host_obj.clone());
+        sim.c.set(&cu, jp.cu_config.0, V::Null);
+        fire(&mut sim);
+        assert_eq!(sim.c.take("netRebuild"), vec![vec![cu.clone()]]);
+
+        // 3. Closed (allocated=false) -> skipped even when __host & config are non-null.
+        sim.c.set(&cu, jp.cu_allocated, V::B(false));
+        sim.c.set(&cu, jp.cu_config.0, cfg_obj.clone());
+        fire(&mut sim);
+        assert!(sim.c.take("netRebuild").is_empty());
+
+        // 4. Removed (removed=true) -> skipped even when allocated=true, __host!=null, config!=null.
+        sim.c.set(&cu, jp.cu_allocated, V::B(true));
+        sim.c.set(&cu, jp.cu_removed, V::B(true));
+        fire(&mut sim);
+        assert!(sim.c.take("netRebuild").is_empty());
+
+        // 5. Unregistered / orphaned (__host==null && config==null) -> skipped.
+        sim.c.set(&cu, jp.cu_removed, V::B(false));
+        sim.c.set(&cu, jp.cu_host.0, V::Null);
+        sim.c.set(&cu, jp.cu_config.0, V::Null);
+        fire(&mut sim);
+        assert!(sim.c.take("netRebuild").is_empty());
+    }
+
+    #[test]
+    fn refuses_job_rebuild_unexpected_shapes() {
+        let Some(image) = game() else { return };
+        let orig = read(&image);
+        let jp = plan_job_rebuild(&orig).expect("plan_job_rebuild");
+
+        // Changing the InstanceClosure op must fail planning.
+        let mut bad1 = read(&image);
+        bad1.functions[jp.fi].ops[jp.at] = Opcode::Nop;
+        assert!(plan_job_rebuild(&bad1).is_err());
+
+        // Changing the SetField onClose op must fail planning.
+        let mut bad2 = read(&image);
+        bad2.functions[jp.fi].ops[jp.at + 1] = Opcode::Nop;
+        assert!(plan_job_rebuild(&bad2).is_err());
     }
 }

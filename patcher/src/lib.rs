@@ -62,6 +62,7 @@ mod master_config;
 mod mirror;
 mod mod_version;
 mod mode_windows;
+mod net_flush;
 mod net_guard;
 mod npc_inspect;
 mod own_top;
@@ -234,6 +235,7 @@ pub fn patch_image(image: &[u8]) -> Result<Vec<u8>> {
     tavern_resume::patch_tavern_resume(&mut code);
     mod_version::patch_mod_version(&mut code);
     alive_bind::patch_alive_bind(&mut code);
+    net_flush::patch_net_flush(&mut code);
     net_guard::patch_net_guard(&mut code);
     rpc_cancel::patch_rpc_cancel(&mut code);
     lock_diag::patch_lock_diag(&mut code);

@@ -208,7 +208,7 @@ fn retarget(op: &mut Opcode, i: usize, t: usize) {
 }
 
 /// Inserts `ops` before op `at` so that jumps to `at` land on the inserted block.
-fn insert_at_target(f: &mut Function, at: usize, ops: Vec<Opcode>) {
+pub(crate) fn insert_at_target(f: &mut Function, at: usize, ops: Vec<Opcode>) {
     let n = ops.len();
     insert_ops(f, at, ops);
     for i in (0..at).chain(at + n..f.ops.len()) {
@@ -219,7 +219,7 @@ fn insert_at_target(f: &mut Function, at: usize, ops: Vec<Opcode>) {
 }
 
 /// No Switch of `f` lands on `at` (insert_at_target only moves single jumps).
-fn no_switch_to(f: &Function, at: usize) -> bool {
+pub(crate) fn no_switch_to(f: &Function, at: usize) -> bool {
     !(0..f.ops.len())
         .any(|i| matches!(f.ops[i], Opcode::Switch { .. }) && jump_targets(f, i).contains(&at))
 }

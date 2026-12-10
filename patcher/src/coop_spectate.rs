@@ -2481,11 +2481,354 @@ fn apply(code: &mut Bytecode, p: &Plan) -> Result<[RefFun; 14]> {
     ])
 }
 
-/// Keeps shared mini-game windows off the other players' screens, or leaves
-/// `code` untouched and logs why.
+/// Part D: `world.DialogOutView.update` guard against premature `leave()` while
+/// any connected player is `lockedWith` this DialogOut's element (e.g. during
+/// `FishOutside`, where `coop_spectate` hides `FishingAction` on the host and
+/// `currentWindow` is null across ChooseUnit close -> `_start` -> minigame ->
+/// post-action callback).
+struct DialogLockPlan {
+    upd_fi: usize,
+    /// `Null cb` right before `this.leave(null)` in `DialogOutView.update`.
+    guard_at: usize,
+    dov_t: RefType,
+    place_t: RefType,
+    do_t: RefType,
+    do_cls: (RefGlobal, RefType),
+    game_t: RefType,
+    player_t: RefType,
+    arr_t: RefType,
+    bool_: RefType,
+    i32_: RefType,
+    dyn_t: RefType,
+    base_check: RefFun,
+    v_place: RefField,
+    v_game: RefField,
+    do_elt: RefField,
+    g_state: (RefField, RefType),
+    st_players: (RefField, RefType),
+    sp_array: (RefField, RefType),
+    a_len: RefField,
+    a_raw: (RefField, RefType),
+    bp_conn: RefField,
+    bp_locked: (RefField, RefType),
+    dbg_file: usize,
+}
+
+fn plan_dialog_lock(code: &Bytecode) -> Result<DialogLockPlan> {
+    let bool_ = prim_type(code, "bool", |t| matches!(t, Type::Bool))?;
+    let i32_ = prim_type(code, "i32", |t| matches!(t, Type::I32))?;
+    let dyn_t = prim_type(code, "dynamic", |t| matches!(t, Type::Dyn))?;
+    let dov_t = obj_type(code, "world.DialogOutView")?;
+    let pv_t = obj_type(code, "world.PlaceView")?;
+    let place_t = obj_type(code, "ent.Place")?;
+    let do_t = obj_type(code, "ent.DialogOut")?;
+    let elem_t = obj_type(code, "ent.p.Element")?;
+    let game_t = obj_type(code, "Game")?;
+    let player_t = obj_type(code, "ent.BasePlayer")?;
+    let arr_t = obj_type(code, "hl.types.ArrayObj")?;
+    if !is_sub(code, dov_t, pv_t) || !is_sub(code, do_t, place_t) {
+        bail!("unexpected DialogOutView / DialogOut hierarchy");
+    }
+    let do_cls = class_global(code, "ent.DialogOut")?;
+    let v_place = typed(code, dov_t, "place", place_t)?;
+    let v_game = typed(code, dov_t, "game", game_t)?;
+    let do_elt = typed(code, do_t, "elt", elem_t)?;
+    let g_state = field(code, game_t, "state")?;
+    let st_players = field(code, g_state.1, "players")?;
+    let sp_array = field(code, st_players.1, "array")?;
+    let a_len = typed(code, arr_t, "length", i32_)?;
+    let a_raw = field(code, arr_t, "array")?;
+    let bp_conn = typed(code, player_t, "connected", bool_)?;
+    let bp_locked = field(code, player_t, "lockedWith")?;
+    if !is_sub(code, elem_t, bp_locked.1) {
+        bail!("ent.p.Element is not a BasePlayer.lockedWith subtype");
+    }
+    let base_check = method(code, obj_type(code, "hl.BaseType")?, "check")?.findex;
+    let pv_leave = method(code, pv_t, "leave")?.findex;
+    let upd = method(code, dov_t, "update")?;
+    let upd_fi = fun_index(code, upd.findex)?;
+    let leave_at = only_call(upd, pv_leave, "PlaceView.leave")?;
+    if leave_at < 2 || leave_at + 1 >= upd.ops.len() {
+        bail!("DialogOutView.update: unexpected leave() position");
+    }
+    let Opcode::Call2 {
+        arg0: Reg(0),
+        arg1: cb,
+        ..
+    } = upd.ops[leave_at]
+    else {
+        bail!("DialogOutView.update: leave() does not take (this, cb)");
+    };
+    let guard_at = leave_at - 1;
+    if !matches!(upd.ops[guard_at], Opcode::Null { dst } if dst == cb) {
+        bail!("DialogOutView.update: leave() cb is not immediately nulled (already applied?)");
+    }
+    if !matches!(upd.ops[leave_at + 1], Opcode::Ret { .. }) {
+        bail!("DialogOutView.update: leave() is not followed by Ret");
+    }
+    if !matches!(upd.ops[guard_at - 1], Opcode::JNotNull { .. })
+        || jump_targets(upd, guard_at - 1) != [leave_at + 1]
+    {
+        bail!("DialogOutView.update: expected GroupFight JNotNull -> Ret before leave() (already applied?)");
+    }
+    if jump_targets_any(upd, guard_at) || jump_targets_any(upd, leave_at) {
+        bail!("DialogOutView.update: unexpected jump into leave() block");
+    }
+    let dbg_file = upd.debug_info.as_ref().map_or(0, |d| d[0].0);
+    Ok(DialogLockPlan {
+        upd_fi,
+        guard_at,
+        dov_t,
+        place_t,
+        do_t,
+        do_cls,
+        game_t,
+        player_t,
+        arr_t,
+        bool_,
+        i32_,
+        dyn_t,
+        base_check,
+        v_place,
+        v_game,
+        do_elt,
+        g_state,
+        st_players,
+        sp_array,
+        a_len,
+        a_raw,
+        bp_conn,
+        bp_locked,
+        dbg_file,
+    })
+}
+
+/// `spectDialogLocked(view: world.DialogOutView) -> Bool`: true while
+/// `view.place` is an `ent.DialogOut` with a non-null `elt` and any connected
+/// player in `view.game.state.players` has `player.lockedWith == elt`.
+fn add_dialog_locked(code: &mut Bytecode, p: &DialogLockPlan) -> Result<RefFun> {
+    let i0 = int_const(code, 0);
+    let mut r = Regs(vec![p.dov_t]);
+    let view = Reg(0);
+    let (pl_obj, cls, b, dlg, elt, gm, st, sp, spa, lst, zero, n, raw, d, pl, lw) = (
+        r.r(p.place_t),
+        r.r(p.do_cls.1),
+        r.r(p.bool_),
+        r.r(p.do_t),
+        r.r(p.bp_locked.1),
+        r.r(p.game_t),
+        r.r(p.g_state.1),
+        r.r(p.st_players.1),
+        r.r(p.sp_array.1),
+        r.r(p.arr_t),
+        r.r(p.i32_),
+        r.r(p.i32_),
+        r.r(p.a_raw.1),
+        r.r(p.dyn_t),
+        r.r(p.player_t),
+        r.r(p.bp_locked.1),
+    );
+    let mut a = Asm::new();
+    a.op(Opcode::Field {
+        dst: pl_obj,
+        obj: view,
+        field: p.v_place,
+    });
+    a.jmp(
+        Opcode::JNull {
+            reg: pl_obj,
+            offset: 0,
+        },
+        "no",
+    );
+    a.op(Opcode::GetGlobal {
+        dst: cls,
+        global: p.do_cls.0,
+    });
+    a.op(Opcode::Call2 {
+        dst: b,
+        fun: p.base_check,
+        arg0: cls,
+        arg1: pl_obj,
+    });
+    a.jmp(Opcode::JFalse { cond: b, offset: 0 }, "no");
+    a.op(Opcode::UnsafeCast {
+        dst: dlg,
+        src: pl_obj,
+    });
+    a.op(Opcode::Field {
+        dst: elt,
+        obj: dlg,
+        field: p.do_elt,
+    });
+    a.jmp(
+        Opcode::JNull {
+            reg: elt,
+            offset: 0,
+        },
+        "no",
+    );
+    a.op(Opcode::Field {
+        dst: gm,
+        obj: view,
+        field: p.v_game,
+    });
+    a.jmp(
+        Opcode::JNull {
+            reg: gm,
+            offset: 0,
+        },
+        "no",
+    );
+    a.op(Opcode::Field {
+        dst: st,
+        obj: gm,
+        field: p.g_state.0,
+    });
+    a.jmp(
+        Opcode::JNull {
+            reg: st,
+            offset: 0,
+        },
+        "no",
+    );
+    a.op(Opcode::Field {
+        dst: sp,
+        obj: st,
+        field: p.st_players.0,
+    });
+    a.jmp(
+        Opcode::JNull {
+            reg: sp,
+            offset: 0,
+        },
+        "no",
+    );
+    a.op(Opcode::Field {
+        dst: spa,
+        obj: sp,
+        field: p.sp_array.0,
+    });
+    a.op(Opcode::SafeCast { dst: lst, src: spa });
+    a.jmp(
+        Opcode::JNull {
+            reg: lst,
+            offset: 0,
+        },
+        "no",
+    );
+    a.op(Opcode::Int { dst: zero, ptr: i0 });
+    a.op(Opcode::Field {
+        dst: n,
+        obj: lst,
+        field: p.a_len,
+    });
+    a.loop_head("pl");
+    a.jmp(
+        Opcode::JSLte {
+            a: n,
+            b: zero,
+            offset: 0,
+        },
+        "no",
+    );
+    a.op(Opcode::Decr { dst: n });
+    a.op(Opcode::Field {
+        dst: raw,
+        obj: lst,
+        field: p.a_raw.0,
+    });
+    a.op(Opcode::GetArray {
+        dst: d,
+        array: raw,
+        index: n,
+    });
+    a.op(Opcode::SafeCast { dst: pl, src: d });
+    a.jmp(
+        Opcode::JNull {
+            reg: pl,
+            offset: 0,
+        },
+        "pl",
+    );
+    a.op(Opcode::Field {
+        dst: b,
+        obj: pl,
+        field: p.bp_conn,
+    });
+    a.jmp(Opcode::JFalse { cond: b, offset: 0 }, "pl");
+    a.op(Opcode::Field {
+        dst: lw,
+        obj: pl,
+        field: p.bp_locked.0,
+    });
+    a.jmp(
+        Opcode::JNull {
+            reg: lw,
+            offset: 0,
+        },
+        "pl",
+    );
+    a.jmp(
+        Opcode::JEq {
+            a: lw,
+            b: elt,
+            offset: 0,
+        },
+        "yes",
+    );
+    a.jmp(Opcode::JAlways { offset: 0 }, "pl");
+    a.label("yes");
+    a.op(Opcode::Bool {
+        dst: b,
+        value: ValBool(true),
+    });
+    a.op(Opcode::Ret { ret: b });
+    a.label("no");
+    a.op(Opcode::Bool {
+        dst: b,
+        value: ValBool(false),
+    });
+    a.op(Opcode::Ret { ret: b });
+    push_fn(code, vec![p.dov_t], p.bool_, r.0, a.finish(), p.dbg_file)
+}
+
+fn apply_dialog_lock(code: &mut Bytecode, p: &DialogLockPlan) -> Result<RefFun> {
+    let locked = add_dialog_locked(code, p)?;
+    let f = &mut code.functions[p.upd_fi];
+    let b = new_reg(f, p.bool_);
+    insert_ops(
+        f,
+        p.guard_at,
+        vec![
+            Opcode::Call1 {
+                dst: b,
+                fun: locked,
+                arg0: Reg(0),
+            },
+            // Skips `Null cb; Call2 leave(this, cb)` -> lands on `Ret`.
+            Opcode::JTrue { cond: b, offset: 2 },
+        ],
+    );
+    eprintln!(
+        "patched coop spectate: DialogOutView.update fn@{} op {} skips leave() while a connected player is locked on place.elt (fn@{})",
+        f.findex.0, p.guard_at, locked.0
+    );
+    Ok(locked)
+}
+
+/// Keeps shared mini-game windows off the other players' screens and guards
+/// `DialogOutView.update` against leaving while a connected player is locked on
+/// its element, or leaves `code` untouched and logs why.
 pub(crate) fn patch_coop_spectate(code: &mut Bytecode) {
     let snap = crate::asm::Snap::take(code);
-    let r = plan(code).and_then(|p| apply(code, &p).map(|_| ()));
+    let r = (|| -> Result<()> {
+        let p = plan(code)?;
+        let dp = plan_dialog_lock(code)?;
+        apply(code, &p)?;
+        apply_dialog_lock(code, &dp)?;
+        Ok(())
+    })();
     if let Err(e) = r {
         snap.restore(code);
         crate::skipped(format!("coop spectate skipped: {e:#}"));
@@ -2506,12 +2849,13 @@ mod tests {
         let Some(image) = game() else { return };
         let orig = read(&image);
         let p = plan(&orig).expect("plan");
+        let dp = plan_dialog_lock(&orig).expect("plan_dialog_lock");
         let mut code = read(&image);
         patch_coop_spectate(&mut code);
         let patched = write(&code);
         let back = read(&patched);
         let n = orig.functions.len();
-        assert_eq!(back.functions.len(), n + 15);
+        assert_eq!(back.functions.len(), n + 16);
         let mut sites = vec![
             p.start_fi,
             p.ready_fi,
@@ -2520,6 +2864,7 @@ mod tests {
             p.fade_fi,
             p.cancel_fi,
             p.esc_fi,
+            dp.upd_fi,
         ];
         sites.extend(p.cam_wins.iter().flat_map(|c| [c.stop_fi, c.init_fi]));
         for i in 0..n {
@@ -2693,6 +3038,13 @@ mod tests {
             format!("{:#}", plan(&again).err().unwrap()),
             "already applied"
         );
+        assert!(plan_dialog_lock(&again).is_err());
+        // DialogOutView.update guard lands on Ret (skips Null + Call2 leave)
+        let (da, db) = (&orig.functions[dp.upd_fi], &back.functions[dp.upd_fi]);
+        assert_eq!(db.ops.len(), da.ops.len() + 2);
+        assert!(matches!(db.ops[dp.guard_at], Opcode::Call1 { fun, arg0: Reg(0), .. } if fun == nf(15)));
+        assert_eq!(jump_targets(db, dp.guard_at + 1), vec![db.ops.len() - 1]);
+        assert_eq!(jump_targets(db, dp.guard_at - 1), vec![db.ops.len() - 1]);
         patch_coop_spectate(&mut again);
         assert!(write(&again) == patched);
     }
@@ -3104,5 +3456,158 @@ mod tests {
                 .collect();
         assert_eq!(fades, [V::B(true), V::B(false)]);
         assert!(s.c.log.is_empty());
+    }
+
+    /// Runs the patched `DialogOutView.update` + `spectDialogLocked` in the
+    /// interpreter across guest-initiated FishOutside (ChooseUnit close -> _start
+    /// gap -> hidden FishingAction -> post-action gap -> unlock), host-initiated
+    /// FishOutside, unrelated lock, disconnected player, and unlocked DialogOutView.
+    #[test]
+    fn sim_dialog_out_lock() {
+        let Some(image) = game() else { return };
+        let orig = read(&image);
+        let dp = plan_dialog_lock(&orig).expect("plan_dialog_lock");
+        let mut code = read(&image);
+        apply_dialog_lock(&mut code, &dp).expect("apply_dialog_lock");
+
+        let dov_t = dp.dov_t;
+        let pv_t = obj_type(&code, "world.PlaceView").unwrap();
+        let game_t = dp.game_t;
+        let v_auto = field(&code, dov_t, "autoLeave").unwrap().0;
+        let v_cur = field(&code, dov_t, "currentWindow").unwrap().0;
+        let v_leaving = field(&code, dov_t, "leaving").unwrap().0;
+        let g_auth = field(&code, game_t, "isAuth").unwrap().0;
+        let g_gui = field(&code, game_t, "globalUI").unwrap().0;
+
+        let upd_fun = code.functions[dp.upd_fi].findex;
+        let super_upd = method(&code, pv_t, "update").unwrap().findex;
+        let in_fade = method(&code, game_t, "inFade").unwrap().findex;
+        let get_win = method(&code, obj_type(&code, "ui.BaseUI").unwrap(), "getWindow")
+            .unwrap()
+            .findex;
+        let pv_leave = method(&code, pv_t, "leave").unwrap().findex;
+        let base_check = dp.base_check;
+        let do_cls_g = dp.do_cls.0;
+
+        let mut sim = Sim::new(
+            &code,
+            orig.functions.len(),
+            move |c: &mut Core, fun: RefFun, args: &[V]| {
+                if fun == super_upd {
+                    return Some(V::Null);
+                }
+                if fun == in_fade {
+                    return Some(V::B(false));
+                }
+                if fun == get_win {
+                    return Some(V::Null);
+                }
+                if fun == base_check {
+                    return Some(V::B(c.key_get(&args[1], "cls") == args[0]));
+                }
+                if fun == pv_leave {
+                    c.log.push(("leave", vec![args[0].clone()]));
+                    return Some(V::Null);
+                }
+                None
+            },
+            |_c, _slot, _args| V::Null,
+        );
+        sim.c.globals.insert(do_cls_g.0, V::S("DialogOut".into()));
+
+        let elt_fish = sim.c.obj(&[]);
+        let elt_other = sim.c.obj(&[]);
+        let host = sim
+            .c
+            .obj(&[(dp.bp_conn, V::B(true)), (dp.bp_locked.0, V::Null)]);
+        let guest = sim
+            .c
+            .obj(&[(dp.bp_conn, V::B(true)), (dp.bp_locked.0, elt_fish.clone())]);
+        let players_arr = sim
+            .c
+            .arr(dp.a_len, dp.a_raw.0, vec![host.clone(), guest.clone()]);
+        let players_proxy = sim.c.obj(&[(dp.sp_array.0, players_arr)]);
+        let gstate = sim.c.obj(&[(dp.st_players.0, players_proxy)]);
+        let gui = sim.c.obj(&[]);
+        let game = sim.c.obj(&[
+            (g_auth, V::B(true)),
+            (dp.g_state.0, gstate),
+            (g_gui, gui),
+        ]);
+        let place = sim.c.obj(&[(dp.do_elt, elt_fish.clone())]);
+        sim.c
+            .key_set(&place, "cls".into(), V::S("DialogOut".into()));
+        let view = sim.c.obj(&[
+            (dp.v_game, game),
+            (dp.v_place, place.clone()),
+            (v_auto, V::B(true)),
+            (v_cur, V::Null),
+            (v_leaving, V::B(false)),
+        ]);
+
+        // 1. Guest-initiated FishOutside: holds across ChooseUnit close -> _start gap
+        // -> hidden FishingAction -> post-action gap while guest.lockedWith == elt.
+        for _tick in 0..3 {
+            sim.run(upd_fun, vec![view.clone(), V::F(0.016)]);
+            assert!(sim.c.take("leave").is_empty());
+        }
+        // Once onClose/onResult clears guest.lockedWith, leave() fires!
+        sim.c.set(&guest, dp.bp_locked.0, V::Null);
+        sim.run(upd_fun, vec![view.clone(), V::F(0.016)]);
+        assert_eq!(sim.c.take("leave"), vec![vec![view.clone()]]);
+
+        // 2. Host-initiated FishOutside: host.lockedWith == elt holds, then releases.
+        sim.c.set(&host, dp.bp_locked.0, elt_fish.clone());
+        sim.run(upd_fun, vec![view.clone(), V::F(0.016)]);
+        assert!(sim.c.take("leave").is_empty());
+        sim.c.set(&host, dp.bp_locked.0, V::Null);
+        sim.run(upd_fun, vec![view.clone(), V::F(0.016)]);
+        assert_eq!(sim.c.take("leave"), vec![vec![view.clone()]]);
+
+        // 3. Unrelated player locked on a different element does NOT block leave().
+        sim.c.set(&guest, dp.bp_locked.0, elt_other);
+        sim.run(upd_fun, vec![view.clone(), V::F(0.016)]);
+        assert_eq!(sim.c.take("leave"), vec![vec![view.clone()]]);
+
+        // 4. Disconnected player still holding lockedWith == elt does NOT block leave().
+        sim.c.set(&guest, dp.bp_locked.0, elt_fish.clone());
+        sim.c.set(&guest, dp.bp_conn, V::B(false));
+        sim.run(upd_fun, vec![view.clone(), V::F(0.016)]);
+        assert_eq!(sim.c.take("leave"), vec![vec![view.clone()]]);
+
+        // 5. Normal DialogOutView without place.elt or non-DialogOut place: leave() fires.
+        sim.c.set(&guest, dp.bp_conn, V::B(true));
+        sim.c.set(&place, dp.do_elt, V::Null);
+        sim.run(upd_fun, vec![view.clone(), V::F(0.016)]);
+        assert_eq!(sim.c.take("leave"), vec![vec![view.clone()]]);
+        sim.c.set(&place, dp.do_elt, elt_fish);
+        sim.c.key_set(&place, "cls".into(), V::S("Place".into()));
+        sim.run(upd_fun, vec![view.clone(), V::F(0.016)]);
+        assert_eq!(sim.c.take("leave"), vec![vec![view]]);
+    }
+
+    #[test]
+    fn refuses_dialog_lock_unexpected_shapes() {
+        let Some(image) = game() else { return };
+        let orig = read(&image);
+        let dp = plan_dialog_lock(&orig).expect("plan_dialog_lock");
+
+        // Replacing the leave() call must fail planning and leave the image untouched.
+        let mut bad1 = read(&image);
+        bad1.functions[dp.upd_fi].ops[dp.guard_at + 1] = Opcode::Nop;
+        assert!(plan_dialog_lock(&bad1).is_err());
+        let before = write(&bad1);
+        patch_coop_spectate(&mut bad1);
+        assert!(write(&bad1) == before);
+
+        // Replacing the GroupFight JNotNull before Null cb must fail planning.
+        let mut bad2 = read(&image);
+        bad2.functions[dp.upd_fi].ops[dp.guard_at - 1] = Opcode::Nop;
+        assert!(plan_dialog_lock(&bad2).is_err());
+
+        // Adding a jump landing on Null cb must fail planning.
+        let mut bad3 = read(&image);
+        bad3.functions[dp.upd_fi].ops[dp.guard_at - 1] = Opcode::JAlways { offset: 0 };
+        assert!(plan_dialog_lock(&bad3).is_err());
     }
 }

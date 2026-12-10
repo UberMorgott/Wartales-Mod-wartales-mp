@@ -194,7 +194,7 @@ impl<'a> Sim<'a> {
             let rr = |x: &Reg| x.0 as usize;
             use hlbc::types::Reg;
             match op {
-                Opcode::Label | Opcode::Trap { .. } | Opcode::EndTrap { .. } => {}
+                Opcode::Nop | Opcode::Label | Opcode::Trap { .. } | Opcode::EndTrap { .. } => {}
                 Opcode::Bool { dst, value } => r[rr(dst)] = V::B(value.0),
                 Opcode::Int { dst, ptr } => r[rr(dst)] = V::I(code.ints[ptr.0]),
                 Opcode::Float { dst, ptr } => r[rr(dst)] = V::F(code.floats[ptr.0]),
