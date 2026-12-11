@@ -249,6 +249,9 @@ struct Ctx {
     title: (RefGlobal, RefType, RefField, RefType),
     title_ui: (RefField, RefType),
     title_join: RefFun,
+    /// `newgame`: TitleScreen.start({startChoice: GameState.randomOptions(), saveName: null}, &true).
+    title_start: (RefFun, RefType, RefType),
+    random_opts: (RefFun, RefType),
     main_g: RefGlobal,
     main_cls_t: RefType,
     prefs: (RefField, RefType),
@@ -792,7 +795,22 @@ fn plan(code: &Bytecode) -> Result<Ctx> {
     let title_inst = typed(code, title_cls_t, "inst", title_t)?;
     let title_ui = field(code, title_t, "ui")?;
 
-    // Windows: BaseUI.windows of the title screen's GlobalUI, the game's
+    let title_start = {
+        let ts_f = method(code, title_t, "start")?;
+        let (args, ret) = sig(code, ts_f.findex)?;
+        if args.len() != 3 || args[0] != title_t || ret != void_t {
+            bail!("TitleScreen.start: unexpected signature");
+        }
+        (ts_f.findex, args[1], args[2])
+    };
+    let random_opts = {
+        let ro_f = static_fn(code, "st.$GameState", "randomOptions")?;
+        let (args, ret) = sig(code, ro_f.findex)?;
+        if !args.is_empty() {
+            bail!("GameState.randomOptions: unexpected signature");
+        }
+        (ro_f.findex, ret)
+    };
     // globalUI and its mode (GameMode is a BaseUI too).
     let win_t = obj_type(code, "ui.Window")?;
     let base_ui_t = obj_type(code, "ui.BaseUI")?;
@@ -900,7 +918,7 @@ fn plan(code: &Bytecode) -> Result<Ctx> {
     let g = GameF {
         mode,
         bools,
-        players_ready: typed(code, game_t, "playersReady", i32_t)?,
+        players_ready: typed(code, game_t, "playersReady", arr_t)?,
         host: field(code, game_t, "host")?,
         me: (typed(code, game_t, "me", player_t)?, player_t),
         battle: typed(code, game_t, "battle", battle_t)?,
@@ -1008,6 +1026,8 @@ fn plan(code: &Bytecode) -> Result<Ctx> {
         title: (title_g, title_cls_t, title_inst, title_t),
         title_ui,
         title_join,
+        title_start,
+        random_opts,
         main_g,
         main_cls_t,
         prefs,
@@ -2098,6 +2118,8 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
         k(code, 9),
     );
     let s_k = super::asm::string_ref(code, "k");
+    let k_start_choice = super::asm::string_ref(code, "startChoice");
+    let k_save_name = super::asm::string_ref(code, "saveName");
     let mut gs = |v: &'static str| str_global(code, c.str_t, v);
     let s_inst = gs("WARTALES_MP_TEST_INSTANCE");
     let s_la = gs("LOCALAPPDATA");
@@ -2111,6 +2133,7 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
     let s_dump = gs("dump");
     let s_host = gs("host");
     let s_join = gs("join ");
+    let s_newgame = gs("newgame");
     let s_start = gs("start");
     let s_slot = gs("slot");
     let s_backup = gs("backup ");
@@ -2292,6 +2315,9 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
     let conds = r.r(c.conds_t);
     let cb = r.r(c.cb_t);
     let dobj = r.r(c.dynobj_t);
+    let ng_sc = r.r(c.random_opts.1);
+    let ng_opts = r.r(c.title_start.1);
+    let ng_rb = r.r(c.title_start.2);
     let cu = r.r(c.cu.t);
     let uinf = r.r(c.cu.uinf_t);
     let uinfo = r.r(c.tree.0);
@@ -2717,6 +2743,42 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
     a.gg(res, s_ok);
     a.go("ack");
     a.label("not_join");
+
+    // verb: newgame  (title screen: start a fresh solo game with randomOptions)
+    verb(&mut a, s_newgame, "not_newgame", None);
+    a.gg(res, s_nowindow);
+    a.gg(tcls, c.title.0);
+    a.fld(ts, tcls, c.title.2);
+    a.if_null(ts, "ack");
+    a.op(Opcode::Call0 {
+        dst: ng_sc,
+        fun: c.random_opts.0,
+    });
+    a.op(Opcode::New { dst: dobj });
+    a.op(Opcode::DynSet {
+        obj: dobj,
+        field: k_start_choice,
+        src: ng_sc,
+    });
+    a.op(Opcode::Null { dst: s });
+    a.op(Opcode::DynSet {
+        obj: dobj,
+        field: k_save_name,
+        src: s,
+    });
+    a.op(Opcode::ToVirtual {
+        dst: ng_opts,
+        src: dobj,
+    });
+    a.op(Opcode::Bool {
+        dst: b,
+        value: ValBool(true),
+    });
+    a.op(Opcode::Ref { dst: ng_rb, src: b });
+    a.call(void, c.title_start.0, &[ts, ng_opts, ng_rb]);
+    a.gg(res, s_ok);
+    a.go("ack");
+    a.label("not_newgame");
 
     // verb: start  (host, lobby window)
     verb(&mut a, s_start, "not_start", None);
@@ -4462,7 +4524,13 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
     for (name, f) in &c.g.bools {
         w.kv(code, name, g, *f, b);
     }
-    w.kv(code, "playersReady", g, c.g.players_ready, i);
+    w.lit(code, ",\"playersReady\":");
+    w.a.int(i, k0);
+    w.a.fld(list, g, c.g.players_ready);
+    w.a.if_null(list, "pr_null");
+    w.a.fld(i, list, c.arr_len);
+    w.a.label("pr_null");
+    w.val(i);
     w.lit(code, ",\"host\":");
     w.a.fld(host, g, c.g.host.0);
     w.obj_q(host);

@@ -1413,6 +1413,7 @@ fn add_cell(code: &mut Bytecode, p: &CellPlan, blink: RefFun, sound: RefFun) -> 
         fun: p.get_color,
         arg0: player,
     });
+    a.op(Opcode::Null { dst: ob });
     a.jmp(Opcode::Trap { exc, offset: 0 }, "catch");
     // A unit on the cell (visible, alive): its whole footprint instead.
     a.op(Opcode::Null { dst: nul_arr });
@@ -1806,6 +1807,13 @@ fn add_cell(code: &mut Bytecode, p: &CellPlan, blink: RefFun, sound: RefFun) -> 
     a.label("end");
     a.op(Opcode::Ret { ret: res });
     a.label("catch");
+    a.jmp(Opcode::JNull { reg: ob, offset: 0 }, "catch_ret");
+    a.op(Opcode::Call1 {
+        dst: v,
+        fun: p.remove,
+        arg0: ob,
+    });
+    a.label("catch_ret");
     a.op(Opcode::Ret { ret: res });
     push_fn(
         code,

@@ -34,9 +34,9 @@
 //     fade"); fade_chain queues it instead (a second fadeTo line follows when
 //     the running fade ends);
 //   - a co-op load's start count, host: "ready: host loaded" (its own
-//     Game.start returned, before its own count), "ready: count" (a counted
-//     ReadyToStart: playersReady against the players waited for, right before
-//     the `==` that starts gameplay), "gameplayStart" (entry);
+//     Game.start returned in the startServer callback), "ready: count"
+//     (ReadyToStart: playersReady.length right before checkPlayersReady),
+//     "gameplayStart" (entry);
 //   - st.Inventory._networkOperation (entry, the slot operation run on this
 //     machine): op (SlotOperation constructor index), idx, owned (owner set:
 //     a player inventory; false for chests / loot);
@@ -471,14 +471,16 @@ fn plan(code: &Bytecode) -> Result<Plan> {
         leaf: Leaf::FieldSet(inv_owner, inv_owner_t),
     };
 
-    // A co-op load's start count (host): the host's own count right after its
-    // Game.start returns, every counted ReadyToStart against the players the
-    // count waits for, and gameplayStart itself. A load that never starts
-    // shows which one is missing or short.
-    let players_ready = typed(game_t, "playersReady", i32_t)?;
+    // A co-op load's start count (host): after its Game.start returns in the
+    // startServer callback, right before checkPlayersReady in ReadyToStart, and
+    // gameplayStart itself. A load that never starts shows which one is missing.
+    let f64_t = prim_type(code, "f64", |t| matches!(t, Type::F64))?;
+    let players_ready = typed(game_t, "playersReady", clients_t)?;
+    let server_start = typed(game_t, "serverStartTime", f64_t)?;
     let game_start = method(code, game_t, "start")?.findex;
+    let check_ready = method(code, game_t, "checkPlayersReady")?.findex;
     let gameplay_start = method(code, game_t, "gameplayStart")?.findex;
-    let reads_ready = |op: &Opcode| matches!(op, Opcode::Field { obj: Reg(0), field, .. } if *field == players_ready);
+    let sets_start_time = |op: &Opcode| matches!(op, Opcode::SetField { obj: Reg(0), field, .. } if *field == server_start);
     let self_hits: Vec<(usize, usize)> = code
         .functions
         .iter()
@@ -488,44 +490,42 @@ fn plan(code: &Bytecode) -> Result<Plan> {
             (0..g.ops.len().saturating_sub(1))
                 .filter(move |&k| {
                     matches!(g.ops[k], Opcode::Call1 { fun, arg0: Reg(0), .. } if fun == game_start)
-                        && g.ops[k + 1..g.ops.len().min(k + 4)].iter().any(reads_ready)
+                        && g.ops[k.saturating_sub(3)..k].iter().any(sets_start_time)
                 })
                 .map(move |k| (fi, k + 1))
         })
         .collect();
     let [(self_fi, self_at)] = self_hits[..] else {
         bail!(
-            "host self count: expected one `start(); playersReady++`, found {}",
+            "host self count: expected one `serverStartTime = ...; start()`, found {}",
             self_hits.len()
         );
     };
     let nc_t = obj_type(code, "hxbit.NetworkClient")?;
     let (handler, _) = crate::ready_start::plan_handler(code, game_t, nc_t)?;
     let h = &code.functions[handler];
-    let counts: Vec<(usize, Reg)> = (1..h.ops.len())
-        .filter_map(|i| match h.ops[i] {
-            Opcode::JNotEq { a, b, .. }
-                if matches!(h.ops[i - 1], Opcode::Field { dst, obj: Reg(0), field } if dst == a && field == players_ready)
-                    && h.regs[b.0 as usize] == i32_t
-                    && h.ops[i + 1..h.ops.len().min(i + 5)]
-                        .iter()
-                        .any(|o| matches!(o, Opcode::Call1 { fun, .. } if *fun == gameplay_start)) =>
-            {
-                Some((i, b))
-            }
-            _ => None,
+    let counts: Vec<usize> = (0..h.ops.len())
+        .filter(|&i| {
+            matches!(
+                h.ops[i],
+                Opcode::Call1 {
+                    fun,
+                    arg0: Reg(0),
+                    ..
+                } if fun == check_ready
+            )
         })
         .collect();
-    let [(count_at, nb_players)] = counts[..] else {
+    let [count_at] = counts[..] else {
         bail!(
-            "ReadyToStart: expected one `playersReady == nbPlayers` before gameplayStart, found {}",
+            "ReadyToStart: expected one checkPlayersReady() call in handler, found {}",
             counts.len()
         );
     };
     let ready_part = || Part {
         label: " ready=",
-        path: vec![],
-        leaf: Leaf::Field(players_ready, i32_t),
+        path: vec![(players_ready, clients_t)],
+        leaf: Leaf::Field(clients_len, i32_t),
     };
 
     let tag_only = |fi: usize, tag: &'static str| Probe {
@@ -545,14 +545,7 @@ fn plan(code: &Bytecode) -> Result<Plan> {
             fi: handler,
             at: count_at,
             tag: "mp: ready: count",
-            parts: vec![
-                ready_part(),
-                Part {
-                    label: " of=",
-                    path: vec![],
-                    leaf: Leaf::Arg(nb_players),
-                },
-            ],
+            parts: vec![ready_part()],
         },
         Probe {
             fi: fun_index(code, gameplay_start)?,

@@ -1,117 +1,76 @@
 // Copyright (c) 2026 Morgott. Licensed under CC BY-NC 4.0.
 //
-// A co-op load never waits forever for a player who left.
+// A co-op load starts promptly when a player leaves or never connects, and
+// never starts a client that has not finished joining and loading.
 //
-// After a save is loaded the host starts gameplay only once every player is
-// ready. Game.startServer sets `playersReady = 0`, the host counts itself
-// once its server is up, and the host's message handler (the closure that
-// startServer binds as `host.onMessage`) counts one more per ReadyToStart:
-//
-//   case ReadyToStart:
-//     if (hasGameplayStarted) client.sendMessage(ReadyToStart);   // late joiner
+// Vanilla (Wartales v1.0.49946+):
+//   Game.startServer sets `playersReady = []` (Array<String> of user IDs), its
+//   callback sets `serverStartTime = appTime()`, calls `start()`, and starts
+//   gameplay directly if `options.multi.playerCount == 1`.
+//   host.onMessage (ReadyToStart):
+//     if (hasGameplayStarted) client.sendMessage(ReadyToStart); // late joiner
 //     else {
-//       nbPlayers = count of state.players not in options.multi.playersRemoved;
-//       if (++playersReady == nbPlayers) { gameplayStart(); send ReadyToStart to every client; }
+//       var uid = client.get_user().id;
+//       if (!playersReady.contains(uid)) playersReady.push(uid);
+//       checkPlayersReady();
 //     }
+//   Game.checkPlayersReady() (also called every frame in Game.update when
+//   `isAuth && isMulti && !hasGameplayStarted`):
+//     for (p in state.players) {
+//       if (p == me) continue;
+//       if (playersRemoved != null && playersRemoved.contains(p.user)) continue;
+//       if (playersReady.contains(p.user)) continue;
+//       if (host.isConnected(p) || appTime() < serverStartTime + 120) return;
+//     }
+//     gameplayStart();
+//     for (c in host.clients) c.sendMessage(ReadyToStart);
 //
-// The check runs only when a ReadyToStart arrives, and nbPlayers counts every
-// player of the save, connected or not. A player whose client drops before it
-// sends ReadyToStart (crash while loading, a Join the barrier parked until
-// JOIN_CAP and then disconnected) is waited for forever: every screen stays on
-// the loading screen and the whole party has to restart. Vanilla bug; co-op
-// with three or more players and the mod's barrier make it common.
+// Remaining vanilla bugs fixed by this pass (host only):
 //
-// This pass adds, on the host only:
+// 1. Dropped / absent players wait 120 s: a player who connected and dropped
+//    before ReadyToStart (crash, barrier JOIN_CAP) should stop holding the
+//    start immediately; a save player who never connects gets WAIT_ABSENT (15 s)
+//    once every connected client has joined and sent ReadyToStart.
+// 2. Stale ready UID on reconnect: vanilla never removes a user's UID from
+//    `playersReady` when that user reconnects on a new connection before
+//    gameplay starts, so the broadcast starts the still-loading connection.
+// 3. Unsynced Join in host.clients: a client whose Join has not finished yet
+//    (still connecting, or parked by barrier::joinGate) has no player in
+//    state.players (or no ownerObject yet, so host.isConnected(p) is false);
+//    vanilla can start gameplay and broadcast ReadyToStart to it before its
+//    SyncDone. The `playerCount == 1` fast path in startServer's callback also
+//    bypasses checkPlayersReady.
+// 4. Host reloads rebuild `options.multi` without `playersRemoved`, losing the
+//    lobby's absent-player list (affecting both checkPlayersReady and
+//    gameplayStart's removingPlayers).
+// 5. Game.update gates checkPlayersReady on `isMulti` (which can skip a
+//    1-player host session) and can run before `start()` finishes.
 //
-//   Game.startServer, at entry:  readyReset()
-//   Game.update, at entry:       readyTick(this)
-//   the ReadyToStart branch (gameplay not started), at its head:
-//                                if (!readyMark(this, client)) return
-//
-//   readyReset(): new empty seen-clients / seen-users / ready-users /
-//     ready-clients lists.
-//   readyFix(game): a user counted as ready whose connected client is not the
-//     one whose ReadyToStart was counted (forced after it left, or a reconnect
-//     during the wait) is uncounted (ready-users and playersReady). Vanilla
-//     sends the start to every host.clients and a client runs gameplayStart on
-//     it unconditionally, so a still-loading connection must be waited for.
-//   readyMark(game, c): readyFix first; a second ReadyToStart from a client
-//     already counted is ignored; otherwise the user and the client are
-//     recorded as ready and the vanilla count goes on. A forced call (below) is
-//     let through without a second record.
-//   readyTick(game), every frame while the host waits (isAuth, server up,
-//     gameplay not started, not reloading): readyFix;
-//     every client in host.clients is remembered with its user id (also
-//     before the host counted itself); once playersReady > 0:
-//     a remembered user that is no longer connected (no client of that user in
-//     host.clients), never counted as ready, and owns a player the count
-//     includes (in state.players, not in playersRemoved) is marked ready and
-//     the vanilla handler is run for it with ReadyToStart: it is counted, and
-//     if it was the last one gameplay starts for everyone still here, exactly
-//     as vanilla does. When it reconnects it joins as a late joiner (vanilla
-//     `hasGameplayStarted` path), or, if the others are still loading,
-//     readyFix uncounts it until its new connection sends ReadyToStart.
-//
-// The count only knows state.players. A client whose Join the host has not
-// handled yet (still connecting, or parked by the barrier's joinGate) has no
-// player in it, so the known players alone reach `==` and vanilla sends the
-// start to every host.clients: the unsynced client runs gameplayStart before
-// its SyncDone and never leaves the loading screen. So, in the same handler:
-//
-//   the Join case, at its head:   readyJoined(client)
-//   the start, before gameplayStart: if (readyHold(this, client)) return
-//   the start broadcast, per client: if (!readySendTo(c)) continue
-//
-//   readyJoined(c): c is synced (seen-clients of the Join handler; a parked
-//     Join returns before it and its replay comes back through it).
-//   readyWaiting(game): a client in host.clients (with a user) not synced.
-//   readyHold(game, c): while readyWaiting, the start is held: the count of
-//     this ReadyToStart is undone (playersReady--) and c is kept as `held`.
-//   readyTick, last: a held start with nothing waiting any more (the client
-//     synced, or dropped: hxbit took it out of host.clients) is replayed: the
-//     handler is run for `held` as a forced ReadyToStart, which counts it
-//     again; a joined new player is in the count by then and is waited for.
-//   readySendTo(c): c sent a ReadyToStart that was counted. A client that has
-//     not (a synced player the count leaves out) is not started; its own
-//     ReadyToStart takes the vanilla late-joiner path.
-// A host reload (in-game load, battle restart, backup load: LoadGame.loadGame,
-// Game.loadGame, Pause's load closures) rebuilds options.multi as {hostID,
-// isServer, serverID}: playersRemoved is gone and the count includes the save's
-// absent players, so the reload never starts. readyRemoved(game, uid), from
-// readyTick and from readyMark before the vanilla count, remembers a list the
-// game has, gives it back to a game without one, forgets it with no
-// options.multi (solo), and takes a listed player who sent ReadyToStart off it.
-//
-// A parked Join is bounded by the barrier's JOIN_CAP (the client is
-// disconnected, and so no longer waited for).
-//
-// A save player whose client never connects to the host at all (a guest whose
-// reload never reconnected: the 4-player world-map reload of 2026-11-02 waited
-// at "ready=3 of=4" for good) cannot be told from one still on its way, so it
-// gets a grace period: readyTick, once the host counted itself and every
-// connected client's ReadyToStart is counted (ready-clients), notes Sys.time
-// (`since`, cleared by readyReset and whenever that stops being true: a new
-// client connects and loads); WAIT_ABSENT s later every player of the count
-// (state.players, not game.me, not in playersRemoved, not ready) with no
-// connected client is marked ready and the vanilla handler is run forced for a
-// counted client (its log line names that client, the "never connected" line
-// the player): the count goes up by one each, the last starts gameplay. It
-// joins later as a late joiner. A forced run the count did not take (the
-// handler threw) uncounts it again and retries after WAIT_ABSENT.
+// Hooks:
+//   Game.startServer (op 0):       readyReset()
+//   startServer callback:          readyHostLoaded(this) after Game.start();
+//                                  `playerCount == 1` gameplayStart -> checkPlayersReady
+//   Game.update (op 0):            readyTick(this)
+//   host.onMessage (Join):         readyJoined(client) right after SyncDone send
+//   host.onMessage (ReadyToStart): if (!readyMark(this, client)) return
+//   Game.checkPlayersReady:
+//     op 0:                        if (!readyPrep(this)) return
+//     timeout branch (not conn):   if (readySkip(this, p.user)) continue else return
+//     before gameplayStart:        if (readyHold(this)) return
+//     broadcast loop (per client): if (!readySendTo(c)) continue
 //
 // Validated before editing; a mismatch skips the pass (logged).
 
 use super::*;
 use crate::asm::{push_fn, Asm, Regs, Snap};
 use crate::job_xp::{const_str, str_global};
-use hlbc::types::{RefEnumConstruct, RefGlobal, RefInt, ValBool};
+use hlbc::types::{RefGlobal, RefInt, ValBool};
 
 const LOG_FORCED: &str = "mp: ready: a player who left is no longer waited for: ";
 const LOG_HOLD: &str = "mp: ready: start held: a connected player has not joined yet";
 const LOG_REPLAY: &str = "mp: ready: every connected player joined, the held start goes ahead";
 const LOG_ABSENT: &str = "mp: ready: a player who never connected is no longer waited for: ";
-const LOG_ABSENT_FAIL: &str = "mp: ready: counting an absent player failed, retrying later: ";
-/// Seconds every connected player has been counted before a save player who
+/// Seconds every connected player has been ready before a save player who
 /// never connected stops holding the start.
 const WAIT_ABSENT: f64 = 15.0;
 
@@ -132,34 +91,27 @@ struct Plan {
     void_t: RefType,
     bool_t: RefType,
     i32_t: RefType,
+    f64_t: RefType,
     dyn_t: RefType,
     str_t: RefType,
     game_t: RefType,
     nc_t: RefType,
     arr_t: RefType,
-    msg_t: RefType,
     cwt_t: RefType,
     cwt_cls: RefGlobal,
     check: RefFun,
     get_user: RefFun,
     user_t: RefType,
     user_id: RefField,
-    player_t: RefType,
     player_user: RefField,
-    /// Game.me: the host's own player (never waited for).
-    game_me: F,
-    f64_t: RefType,
     sys_time: RefFun,
     game_auth: RefField,
     game_started: RefField,
     game_reloading: RefField,
     game_ready: RefField,
-    gp_start: RefFun,
     game_host: F,
     host_clients: RefField,
     game_state: F,
-    state_players: F,
-    proxy_array: F,
     game_options: F,
     opt_multi: F,
     multi_removed: F,
@@ -171,22 +123,46 @@ struct Plan {
     println: RefFun,
     str_add: RefFun,
     new_arr: NewArr,
-    ready_ctor: RefEnumConstruct,
-    join_fi: usize,
-    /// The JFalse on hasGameplayStarted that enters the counting branch.
-    branch_jump: usize,
-    /// First op of the counting branch.
-    branch_at: usize,
-    /// The Switch on the message, and the first op of its Join case.
-    switch_at: usize,
-    join_at: usize,
-    /// The gameplayStart call that opens the start block.
-    start_at: usize,
-    /// The broadcast's `GetGlobal msg; c.sendMessage(msg)` and its client.
-    send_at: usize,
-    send_c: Reg,
-    update_fi: usize,
+    check_ready: RefFun,
+    /// Game.dispose
+    dispose_fi: usize,
+    /// Game.gameOver's backup-restart closure, op right after `new_opt.multi = new_multi`
+    gameover_fi: usize,
+    gameover_at: usize,
+    gameover_game: Reg,
+    gameover_multi: Reg,
+    /// Game.startServer
     start_fi: usize,
+    /// startServer callback (sets serverStartTime, calls Game.start)
+    cb_fi: usize,
+    /// Op after `Game.start(this)` in cb_fi
+    cb_after_start: usize,
+    /// The `playerCount == 1` `gameplayStart(this)` call in cb_fi
+    cb_gp_at: usize,
+    /// Game.update
+    update_fi: usize,
+    /// host.onMessage closure
+    join_fi: usize,
+    /// Op right after `sendMessage(SyncDone)` in Join case
+    join_done_at: usize,
+    /// The JFalse on hasGameplayStarted that enters the ReadyToStart branch
+    branch_jump: usize,
+    /// First op of the ReadyToStart branch
+    branch_at: usize,
+    /// Game.checkPlayersReady
+    check_fi: usize,
+    /// The `ent.BasePlayer` loop register in checkPlayersReady
+    check_player_reg: Reg,
+    /// Start of the 5-op `appTime() < serverStartTime + 120` check in checkPlayersReady
+    check_timeout_at: usize,
+    /// The loop-exit jump targeting `check_start_at`
+    check_loop_exit: usize,
+    /// The `gameplayStart(this)` call in checkPlayersReady
+    check_start_at: usize,
+    /// The `NullCheck` of `c` in checkPlayersReady's broadcast loop
+    check_send_at: usize,
+    /// The client register in checkPlayersReady's broadcast loop
+    check_send_c: Reg,
     dbg_file: usize,
 }
 
@@ -277,6 +253,7 @@ fn plan(code: &Bytecode) -> Result<Plan> {
     let void_t = prim("void", |t| matches!(t, Type::Void))?;
     let bool_t = prim("bool", |t| matches!(t, Type::Bool))?;
     let i32_t = prim("i32", |t| matches!(t, Type::I32))?;
+    let f64_t = prim("f64", |t| matches!(t, Type::F64))?;
     let dyn_t = prim("dynamic", |t| matches!(t, Type::Dyn))?;
     let str_t = obj_type(code, "String")?;
     if code.functions.iter().any(|f| {
@@ -301,7 +278,8 @@ fn plan(code: &Bytecode) -> Result<Plan> {
     let game_auth = typed(game_t, "isAuth", bool_t)?;
     let game_started = typed(game_t, "hasGameplayStarted", bool_t)?;
     let game_reloading = typed(game_t, "reloading", bool_t)?;
-    let game_ready = typed(game_t, "playersReady", i32_t)?;
+    let game_ready = typed(game_t, "playersReady", arr_t)?;
+    let server_start = typed(game_t, "serverStartTime", f64_t)?;
     let game_host = field(code, game_t, "host")?;
     if !is_sub(code, game_host.1, nh_t) {
         bail!("Game.host is not an hxbit.NetworkHost");
@@ -316,13 +294,69 @@ fn plan(code: &Bytecode) -> Result<Plan> {
     if multi_removed.1 != arr_t {
         bail!("options.multi.playersRemoved is not an array");
     }
+    let dispose_fi = game_dispose_fi(code)?;
+    let dispose_fn = code.functions[dispose_fi].findex;
+    // Game.gameOver's backup-restart closure rebuilds options.multi without
+    // playersRemoved and calls Game.dispose without setting reloading = true.
+    let gameover_f = method(code, game_t, "gameOver")?;
+    let mut go_stack = vec![fun_index(code, gameover_f.findex)?];
+    let mut go_seen = vec![];
+    let mut go_hits = vec![];
+    while let Some(fi) = go_stack.pop() {
+        if go_seen.contains(&fi) {
+            continue;
+        }
+        go_seen.push(fi);
+        let gf = &code.functions[fi];
+        for op in &gf.ops {
+            if let Opcode::InstanceClosure { fun, .. } | Opcode::StaticClosure { fun, .. } = op {
+                if let Ok(cfi) = fun_index(code, *fun) {
+                    go_stack.push(cfi);
+                }
+            }
+        }
+        for i in 0..gf.ops.len().saturating_sub(3) {
+            let (
+                Opcode::SetField {
+                    field: f_multi,
+                    src: new_multi,
+                    ..
+                },
+                Opcode::EnumField { dst: g_reg, .. },
+                Opcode::NullCheck { reg: nc_reg },
+                Opcode::Call1 {
+                    fun, arg0: d_reg, ..
+                },
+            ) = (&gf.ops[i], &gf.ops[i + 1], &gf.ops[i + 2], &gf.ops[i + 3])
+            else {
+                continue;
+            };
+            if *f_multi == opt_multi.0
+                && gf.regs[new_multi.0 as usize] == opt_multi.1
+                && *fun == dispose_fn
+                && g_reg == nc_reg
+                && g_reg == d_reg
+                && gf.regs[g_reg.0 as usize] == game_t
+                && gf.ops[..i]
+                    .iter()
+                    .any(|o| matches!(o, Opcode::EnumField { dst, .. } if dst == g_reg))
+            {
+                go_hits.push((fi, i + 1, *g_reg, *new_multi));
+            }
+        }
+    }
+    let [(gameover_fi, gameover_at, gameover_game, gameover_multi)] = go_hits[..] else {
+        bail!(
+            "Game.gameOver: expected one backup-restart multi rebuild before dispose, found {}",
+            go_hits.len()
+        );
+    };
     let player_t = obj_type(code, "ent.BasePlayer")?;
     let player_user = typed(player_t, "user", str_t)?;
     let game_me = field(code, game_t, "me")?;
     if !is_sub(code, game_me.1, player_t) {
         bail!("Game.me is not an ent.BasePlayer");
     }
-    let f64_t = prim("f64", |t| matches!(t, Type::F64))?;
     let sys_time = native(code, "sys_time", &[], f64_t)?;
     let arr_len = typed(arr_t, "length", i32_t)?;
     let arr_raw = field(code, arr_t, "array")?;
@@ -346,7 +380,82 @@ fn plan(code: &Bytecode) -> Result<Plan> {
     }
     let new_arr = plan_new_arr(code, arr_t)?;
 
-    // The handler: `client = ClientWT.check(msg) ? msg : null; client.get_user()`.
+    let game_start = method(code, game_t, "start")?.findex;
+    let gp_start = method(code, game_t, "gameplayStart")?.findex;
+    let check_fn = method(code, game_t, "checkPlayersReady")?;
+    if fun_args(code, check_fn) != [game_t] || sig(code, check_fn.findex)?.1 != void_t {
+        bail!("unexpected Game.checkPlayersReady signature");
+    }
+    let check_ready = check_fn.findex;
+    let check_fi = fun_index(code, check_ready)?;
+    let is_connected = method(code, nh_t, "isConnected")?.findex;
+
+    // 1. Game.startServer and its server-started callback.
+    let start = method(code, game_t, "startServer")?;
+    let update = method(code, game_t, "update")?;
+    if fun_args(code, update).first() != Some(&game_t) || fun_args(code, start) != [game_t] {
+        bail!("unexpected Game.update / startServer signature");
+    }
+    if !start
+        .ops
+        .iter()
+        .any(|o| matches!(o, Opcode::SetThis { field, .. } if *field == game_ready))
+    {
+        bail!("Game.startServer does not reset playersReady");
+    }
+    for g in [update, start, check_fn] {
+        if (0..g.ops.len()).any(|i| jump_targets(g, i).contains(&0)) {
+            bail!("fn@{}: a jump targets op 0", g.findex.0);
+        }
+    }
+    let cb_hits: Vec<usize> = start
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            Opcode::InstanceClosure { fun, .. } => {
+                let fi = fun_index(code, *fun).ok()?;
+                let g = &code.functions[fi];
+                if g.regs.first() == Some(&game_t)
+                    && g.ops.iter().any(
+                        |o| matches!(o, Opcode::SetField { obj: Reg(0), field, .. } if *field == server_start),
+                    )
+                    && g.ops.iter().any(
+                        |o| matches!(o, Opcode::Call1 { fun, arg0: Reg(0), .. } if *fun == game_start),
+                    )
+                {
+                    Some(fi)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        })
+        .collect();
+    let [cb_fi] = cb_hits[..] else {
+        bail!(
+            "Game.startServer: expected one server-started callback, found {}",
+            cb_hits.len()
+        );
+    };
+    let cb = &code.functions[cb_fi];
+    let cb_starts: Vec<usize> = (0..cb.ops.len().saturating_sub(1))
+        .filter(|&i| matches!(cb.ops[i], Opcode::Call1 { fun, arg0: Reg(0), .. } if fun == game_start))
+        .collect();
+    let [cb_start_at] = cb_starts[..] else {
+        bail!("startServer callback: expected one Game.start() call");
+    };
+    let cb_after_start = cb_start_at + 1;
+    if (0..cb.ops.len()).any(|i| jump_targets(cb, i).contains(&cb_after_start)) {
+        bail!("startServer callback: a jump targets the op after Game.start()");
+    }
+    let cb_gps: Vec<usize> = (cb_after_start..cb.ops.len())
+        .filter(|&i| matches!(cb.ops[i], Opcode::Call1 { fun, arg0: Reg(0), .. } if fun == gp_start))
+        .collect();
+    let [cb_gp_at] = cb_gps[..] else {
+        bail!("startServer callback: expected one gameplayStart() call");
+    };
+
+    // 2. host.onMessage handler.
     let (join_fi, msg_t) = plan_handler(code, game_t, nc_t)?;
     let Type::Enum { constructs, .. } = &code.types[msg_t.0] else {
         unreachable!()
@@ -355,7 +464,6 @@ fn plan(code: &Bytecode) -> Result<Plan> {
     if names != ["Join", "SyncDone", "ReadyToStart"] || !constructs[2].params.is_empty() {
         bail!("NetworkMessage is not Join / SyncDone / ReadyToStart");
     }
-    let ready_ctor = RefEnumConstruct(2);
     let h = &code.functions[join_fi];
     let cwt_t = obj_type(code, "lib.ClientWT")?;
     let base_t = obj_type(code, "hl.BaseType")?;
@@ -407,14 +515,25 @@ fn plan(code: &Bytecode) -> Result<Plan> {
     {
         bail!("the message handler does not read the client's user");
     }
-    // The handler never writes its client argument.
     if h.ops.iter().any(|o| {
         let d = format!("{o:?}");
         d.contains("dst: Reg(1),") || d.contains("dst: Reg(1) }")
     }) {
         bail!("the message handler writes its client register");
     }
-    // `if (hasGameplayStarted) ... else { count }`: the one JFalse on the flag.
+    let no_entry = |f: &Function, at: usize| (0..f.ops.len()).all(|i| !jump_targets(f, i).contains(&at));
+    let switches: Vec<usize> = (0..h.ops.len())
+        .filter(|&i| matches!(&h.ops[i], Opcode::Switch { offsets, .. } if offsets.len() == 3))
+        .collect();
+    let [switch_at] = switches[..] else {
+        bail!("the message handler: expected one switch on the message");
+    };
+    let switch_targets = jump_targets(h, switch_at);
+    let (join_at, sync_at) = (switch_targets[0], switch_targets[1]);
+    if join_at >= sync_at {
+        bail!("the message handler: unexpected switch case order");
+    }
+    // `if (hasGameplayStarted) ... else { playersReady.push(uid); checkPlayersReady(); }`.
     let jumps: Vec<usize> = (1..h.ops.len())
         .filter(|&i| {
             matches!((&h.ops[i - 1], &h.ops[i]),
@@ -432,60 +551,9 @@ fn plan(code: &Bytecode) -> Result<Plan> {
         .filter(|&i| jump_targets(h, i).contains(&branch_at))
         .collect();
     if into != [branch_jump] {
-        bail!("the message handler: the counting branch has other entries");
+        bail!("the message handler: the ReadyToStart branch has other entries");
     }
-    let tail = &h.ops[branch_at..];
-    let incr = tail.windows(3).any(|w| {
-        matches!((&w[0], &w[1], &w[2]),
-            (Opcode::Field { dst: a, obj: Reg(0), field: f1 }, Opcode::Incr { dst: b }, Opcode::SetField { obj: Reg(0), field: f2, src: c })
-                if *f1 == game_ready && *f2 == game_ready && a == b && b == c)
-    });
-    let starts = tail.iter().any(|o| {
-        matches!(o, Opcode::Call1 { fun, arg0: Reg(0), .. }
-            if method(code, game_t, "gameplayStart").is_ok_and(|g| g.findex == *fun))
-    });
-    let reads = |f: RefField| {
-        tail.iter()
-            .any(|o| matches!(o, Opcode::Field { field, .. } if *field == f))
-    };
-    if !incr
-        || !starts
-        || !reads(state_players.0)
-        || !reads(proxy_array.0)
-        || !reads(multi_removed.0)
-    {
-        bail!("the message handler: the counting branch has an unexpected shape");
-    }
-    let only_entry = |at: usize, from: usize| {
-        (0..h.ops.len())
-            .filter(|&i| jump_targets(h, i).contains(&at))
-            .eq([from])
-    };
-    let no_entry = |at: usize| (0..h.ops.len()).all(|i| !jump_targets(h, i).contains(&at));
-    // `switch (msg)`: case 0 (Join) entered only from the switch.
-    let switches: Vec<usize> = (0..h.ops.len())
-        .filter(|&i| matches!(&h.ops[i], Opcode::Switch { offsets, .. } if offsets.len() == 3))
-        .collect();
-    let [switch_at] = switches[..] else {
-        bail!("the message handler: expected one switch on the message");
-    };
-    let join_at = jump_targets(h, switch_at)[0];
-    if join_at >= branch_jump || !only_entry(join_at, switch_at) {
-        bail!("the message handler: the Join case has other entries");
-    }
-    // `if (playersReady == nbPlayers) { gameplayStart(); ...`: entered by fall-through.
-    let gp_start = method(code, game_t, "gameplayStart")?.findex;
-    let starts: Vec<usize> = (branch_at..h.ops.len())
-        .filter(|&i| matches!(h.ops[i], Opcode::Call1 { fun, arg0: Reg(0), .. } if fun == gp_start))
-        .collect();
-    let [start_at] = starts[..] else {
-        bail!("the message handler: expected one gameplayStart");
-    };
-    if !matches!(h.ops[start_at - 1], Opcode::JNotEq { .. }) || !no_entry(start_at) {
-        bail!("the message handler: the start block has an unexpected shape");
-    }
-    // The late joiner's `client.sendMessage(ReadyToStart)` (gameplay started):
-    // the message global and the send the broadcast must use too.
+    // Late joiner's `client.sendMessage(ReadyToStart)`.
     let late: Vec<(RefGlobal, RefFun)> = h.ops[branch_jump + 1..branch_at]
         .windows(2)
         .filter_map(|w| match (&w[0], &w[1]) {
@@ -500,10 +568,153 @@ fn plan(code: &Bytecode) -> Result<Plan> {
     let [(ready_msg, send_fn)] = late[..] else {
         bail!("the message handler: expected one late-joiner ReadyToStart");
     };
-    // `for (c in host.clients) c.sendMessage(ReadyToStart)`: the loop's last two ops.
-    let sends: Vec<(usize, Reg)> = (start_at + 1..h.ops.len().saturating_sub(2))
-        .filter_map(|i| match (&h.ops[i], &h.ops[i + 1], &h.ops[i + 2]) {
+    // Join case's `client.sendMessage(SyncDone)` at the end of Join.
+    let join_sends: Vec<usize> = (join_at..sync_at.saturating_sub(1))
+        .filter(|&i| match (&h.ops[i], &h.ops[i + 1]) {
             (
+                Opcode::GetGlobal { dst, global },
+                Opcode::Call2 {
+                    fun, arg0, arg1, ..
+                },
+            ) => {
+                *global != ready_msg
+                    && *fun == send_fn
+                    && arg1 == dst
+                    && h.regs[dst.0 as usize] == msg_t
+                    && is_sub(code, h.regs[arg0.0 as usize], nc_t)
+            }
+            _ => false,
+        })
+        .collect();
+    let [sync_send_at] = join_sends[..] else {
+        bail!(
+            "the message handler: expected one SyncDone send in Join, found {}",
+            join_sends.len()
+        );
+    };
+    let join_done_at = sync_send_at + 2;
+    if join_done_at >= sync_at || !no_entry(h, join_done_at) {
+        bail!("the message handler: unexpected SyncDone send tail");
+    }
+    // ReadyToStart counting branch: reads playersReady, pushes, calls checkPlayersReady.
+    let tail = &h.ops[branch_at..];
+    let reads_ready = tail
+        .iter()
+        .any(|o| matches!(o, Opcode::Field { obj: Reg(0), field, .. } if *field == game_ready));
+    let pushes = tail
+        .iter()
+        .any(|o| matches!(o, Opcode::Call2 { fun, .. } if *fun == push));
+    let calls_check = tail
+        .iter()
+        .any(|o| matches!(o, Opcode::Call1 { fun, arg0: Reg(0), .. } if *fun == check_ready));
+    if !reads_ready || !pushes || !calls_check {
+        bail!("the message handler: the ReadyToStart branch has an unexpected shape");
+    }
+
+    // 3. Game.checkPlayersReady.
+    let c = check_fn;
+    let c_reads = |f: RefField| {
+        c.ops.iter().any(|o| {
+            matches!(
+                o,
+                Opcode::Field { field, .. } | Opcode::GetThis { field, .. } if *field == f
+            )
+        })
+    };
+    if !c_reads(state_players.0)
+        || !c_reads(proxy_array.0)
+        || !c_reads(multi_removed.0)
+        || !c_reads(game_ready)
+        || !c_reads(game_me.0)
+    {
+        bail!("Game.checkPlayersReady: missing expected roster / ready fields");
+    }
+    let player_regs: Vec<Reg> = c
+        .ops
+        .iter()
+        .filter_map(|o| match o {
+            Opcode::Field { obj, field, .. }
+                if *field == player_user && c.regs[obj.0 as usize] == player_t =>
+            {
+                Some(*obj)
+            }
+            _ => None,
+        })
+        .collect();
+    let Some(&check_player_reg) = player_regs.first() else {
+        bail!("Game.checkPlayersReady: no BasePlayer.user read");
+    };
+    if player_regs.iter().any(|&r| r != check_player_reg) {
+        bail!("Game.checkPlayersReady: multiple BasePlayer registers");
+    }
+    // `if (host.isConnected(p) || appTime() < serverStartTime + 120) return;`:
+    // Call2 isConnected; JTrue -> Ret; Call0 appTime; GetThis serverStartTime; Float; Add; JNotLt -> continue; Ret; JAlways < 0.
+    let timeout_hits: Vec<usize> = (2..c.ops.len().saturating_sub(6))
+        .filter(|&i| {
+            let is_conn = matches!(
+                (&c.ops[i - 2], &c.ops[i - 1]),
+                (
+                    Opcode::Call2 { dst, fun, .. },
+                    Opcode::JTrue { cond, .. }
+                ) if *fun == is_connected
+                    && dst == cond
+                    && jump_targets(c, i - 1) == [i + 5]
+            );
+            let is_time = matches!(
+                (&c.ops[i], &c.ops[i + 1], &c.ops[i + 2], &c.ops[i + 3], &c.ops[i + 4], &c.ops[i + 5], &c.ops[i + 6]),
+                (
+                    Opcode::Call0 { dst: t_now, .. },
+                    Opcode::GetThis { dst: t_start, field },
+                    Opcode::Float { dst: t_lim, ptr },
+                    Opcode::Add { dst: t_sum, a, b },
+                    Opcode::JNotLt { a: ca, b: cb, .. },
+                    Opcode::Ret { .. },
+                    Opcode::JAlways { offset },
+                ) if *field == server_start
+                    && code.floats[ptr.0] > 0.0
+                    && ((*a == *t_start && *b == *t_lim) || (*a == *t_lim && *b == *t_start))
+                    && *ca == *t_now
+                    && *cb == *t_sum
+                    && jump_targets(c, i + 4) == [i + 6]
+                    && *offset < 0
+            );
+            is_conn && is_time
+        })
+        .collect();
+    let [check_timeout_at] = timeout_hits[..] else {
+        bail!(
+            "Game.checkPlayersReady: expected one isConnected / 120s timeout block, found {}",
+            timeout_hits.len()
+        );
+    };
+    if (check_timeout_at..check_timeout_at + 5).any(|at| !no_entry(c, at)) {
+        bail!("Game.checkPlayersReady: a jump targets inside the timeout block");
+    }
+    // `gameplayStart()`: reached only from the roster loop's exit jump.
+    let starts: Vec<usize> = (0..c.ops.len())
+        .filter(|&i| matches!(c.ops[i], Opcode::Call1 { fun, arg0: Reg(0), .. } if fun == gp_start))
+        .collect();
+    let [check_start_at] = starts[..] else {
+        bail!("Game.checkPlayersReady: expected one gameplayStart");
+    };
+    let exit_jumps: Vec<usize> = (0..c.ops.len())
+        .filter(|&i| jump_targets(c, i).contains(&check_start_at))
+        .collect();
+    let [check_loop_exit] = exit_jumps[..] else {
+        bail!(
+            "Game.checkPlayersReady: expected one loop exit to gameplayStart, found {}",
+            exit_jumps.len()
+        );
+    };
+    if !matches!(c.ops[check_loop_exit], Opcode::JSGte { .. }) {
+        bail!("Game.checkPlayersReady: loop exit to gameplayStart is not JSGte");
+    }
+    // `for (c in host.clients) c.sendMessage(ReadyToStart)`:
+    // `NullCheck c; GetGlobal ready_msg; Call2 send_fn(c, msg); JAlways < 0`.
+    let sends: Vec<(usize, Reg)> = (check_start_at + 1..c.ops.len().saturating_sub(3))
+        .filter_map(|i| match (&c.ops[i], &c.ops[i + 1], &c.ops[i + 2], &c.ops[i + 3]) {
+            (
+                Opcode::NullCheck { reg },
                 Opcode::GetGlobal { dst, global },
                 Opcode::Call2 {
                     fun, arg0, arg1, ..
@@ -511,72 +722,48 @@ fn plan(code: &Bytecode) -> Result<Plan> {
                 Opcode::JAlways { offset },
             ) if *global == ready_msg
                 && *fun == send_fn
+                && arg0 == reg
                 && arg1 == dst
                 && *offset < 0
-                && h.regs[arg0.0 as usize] == nc_t =>
+                && c.regs[arg0.0 as usize] == nc_t =>
             {
                 Some((i, *arg0))
             }
             _ => None,
         })
         .collect();
-    let [(send_at, send_c)] = sends[..] else {
-        bail!("the message handler: expected one start broadcast loop");
+    let [(check_send_at, check_send_c)] = sends[..] else {
+        bail!("Game.checkPlayersReady: expected one start broadcast loop");
     };
-    if !no_entry(send_at) {
-        bail!("the message handler: the start broadcast has an unexpected shape");
-    }
-
-    // Game.update(dt) and Game.startServer(): a call at op 0, which no jump targets.
-    let update = method(code, game_t, "update")?;
-    let start = method(code, game_t, "startServer")?;
-    if fun_args(code, update).first() != Some(&game_t) || fun_args(code, start) != [game_t] {
-        bail!("unexpected Game.update / startServer signature");
-    }
-    if !start
-        .ops
-        .iter()
-        .any(|o| matches!(o, Opcode::SetThis { field, .. } if *field == game_ready))
-    {
-        bail!("Game.startServer does not reset playersReady");
-    }
-    for g in [update, start] {
-        if (0..g.ops.len()).any(|i| jump_targets(g, i).contains(&0)) {
-            bail!("fn@{}: a jump targets op 0", g.findex.0);
-        }
+    if !no_entry(c, check_send_at) {
+        bail!("Game.checkPlayersReady: the start broadcast has an unexpected shape");
     }
 
     Ok(Plan {
         void_t,
         bool_t,
         i32_t,
+        f64_t,
         dyn_t,
         str_t,
         game_t,
         nc_t,
         arr_t,
-        msg_t,
         cwt_t,
         cwt_cls,
         check,
         get_user,
         user_t,
         user_id,
-        player_t,
         player_user,
-        game_me,
-        f64_t,
         sys_time,
         game_auth,
         game_started,
         game_reloading,
         game_ready,
-        gp_start,
         game_host,
         host_clients,
         game_state,
-        state_players,
-        proxy_array,
         game_options,
         opt_multi,
         multi_removed,
@@ -588,51 +775,72 @@ fn plan(code: &Bytecode) -> Result<Plan> {
         println,
         str_add,
         new_arr,
-        ready_ctor,
+        check_ready,
+        dispose_fi,
+        gameover_fi,
+        gameover_at,
+        gameover_game,
+        gameover_multi,
+        start_fi: fun_index(code, start.findex)?,
+        cb_fi,
+        cb_after_start,
+        cb_gp_at,
+        update_fi: fun_index(code, update.findex)?,
         join_fi,
+        join_done_at,
         branch_jump,
         branch_at,
-        switch_at,
-        join_at,
-        start_at,
-        send_at,
-        send_c,
-        update_fi: fun_index(code, update.findex)?,
-        start_fi: fun_index(code, start.findex)?,
+        check_fi,
+        check_player_reg,
+        check_timeout_at,
+        check_loop_exit,
+        check_start_at,
+        check_send_at,
+        check_send_c,
         dbg_file: debug_file(code, "src/Game.hx")?,
     })
 }
 
 struct Globals {
-    seen_c: RefGlobal,
     seen_u: RefGlobal,
-    ready: RefGlobal,
     ready_c: RefGlobal,
     synced: RefGlobal,
-    forced: RefGlobal,
-    held: RefGlobal,
-    /// The last lobby's options.multi.playersRemoved (never reset).
+    logged_left: RefGlobal,
+    logged_absent: RefGlobal,
+    host_ready: RefGlobal,
+    held_logged: RefGlobal,
+    /// The last lobby's options.multi.playersRemoved (never reset on startServer).
     removed: RefGlobal,
-    /// Sys.time() since every connected client is counted (0: not so).
+    /// True only while transferring `removed` across a confirmed host reload
+    /// (Game.dispose with `isAuth && reloading`).
+    removed_reload: RefGlobal,
+    /// Sys.time() since every connected client is synced and ready (0.0: not so).
     since: RefGlobal,
 }
 
-/// readyReset(): fresh lists, nothing forced or held.
+/// readyReset(): fresh lists and flags for a new server load.
 fn add_reset(code: &mut Bytecode, p: &Plan, g: &Globals) -> Result<RefFun> {
     let na = &p.new_arr;
+    let f0 = float_const(code, 0.0);
     let mut r = Regs(vec![]);
-    let (n, t, z, y, a, b, c, v) = (
+    let (n, t, z, y, a, b, t0, v) = (
         r.r(p.i32_t),
         r.r(na.type_t),
         r.r(na.raw_t),
         r.r(na.cast_t),
         r.r(p.arr_t),
         r.r(p.bool_t),
-        r.r(p.nc_t),
+        r.r(p.f64_t),
         r.r(p.void_t),
     );
     let mut ops = vec![];
-    for gl in [g.seen_c, g.seen_u, g.ready, g.ready_c, g.synced] {
+    for gl in [
+        g.seen_u,
+        g.ready_c,
+        g.synced,
+        g.logged_left,
+        g.logged_absent,
+    ] {
         ops.extend([
             Opcode::Int {
                 dst: n,
@@ -659,16 +867,13 @@ fn add_reset(code: &mut Bytecode, p: &Plan, g: &Globals) -> Result<RefFun> {
         value: ValBool(false),
     });
     ops.push(Opcode::SetGlobal {
-        global: g.forced,
+        global: g.host_ready,
         src: b,
     });
-    ops.push(Opcode::Null { dst: c });
     ops.push(Opcode::SetGlobal {
-        global: g.held,
-        src: c,
+        global: g.held_logged,
+        src: b,
     });
-    let f0 = float_const(code, 0.0);
-    let t0 = r.r(p.f64_t);
     ops.push(Opcode::Float { dst: t0, ptr: f0 });
     ops.push(Opcode::SetGlobal {
         global: g.since,
@@ -678,84 +883,43 @@ fn add_reset(code: &mut Bytecode, p: &Plan, g: &Globals) -> Result<RefFun> {
     push_fn(code, vec![], p.void_t, r.0, ops, p.dbg_file)
 }
 
-/// readyWaiting(game): a client in host.clients, with a user, whose Join the
-/// host has not handled.
-fn add_waiting(code: &mut Bytecode, p: &Plan, g: &Globals) -> Result<RefFun> {
+/// readyIsLatest(clients, start_idx, uid) -> Bool: true when no client in
+/// `clients[start_idx..]` has the same `uid` (so the client at `start_idx - 1`
+/// is the newest connection for `uid` in `host.clients`).
+fn add_is_latest(code: &mut Bytecode, p: &Plan) -> Result<RefFun> {
     let cls_t = code.globals[p.cwt_cls.0];
-    let i0 = int_const(code, 0);
-    let mut r = Regs(vec![p.game_t]);
-    let game = Reg(0);
-    let (b, host, clients, synced, i, len, raw, e) = (
-        r.r(p.bool_t),
-        r.r(p.game_host.1),
-        r.r(p.arr_t),
-        r.r(p.arr_t),
-        r.r(p.i32_t),
+    let mut r = Regs(vec![p.arr_t, p.i32_t, p.str_t]);
+    let (clients, j, uid) = (Reg(0), Reg(1), Reg(2));
+    let (len, raw, e, c, cls, cw, u, cuid, b) = (
         r.r(p.i32_t),
         r.r(p.arr_raw.1),
         r.r(p.dyn_t),
-    );
-    let (c, cls, cw, u, uid) = (
         r.r(p.nc_t),
         r.r(cls_t),
         r.r(p.cwt_t),
         r.r(p.user_t),
         r.r(p.str_t),
+        r.r(p.bool_t),
     );
     let mut a = Asm::new();
-    a.op(Opcode::Field {
-        dst: host,
-        obj: game,
-        field: p.game_host.0,
-    });
-    a.jmp(
-        Opcode::JNull {
-            reg: host,
-            offset: 0,
-        },
-        "no",
-    );
-    a.op(Opcode::Field {
-        dst: clients,
-        obj: host,
-        field: p.host_clients,
-    });
-    a.jmp(
-        Opcode::JNull {
-            reg: clients,
-            offset: 0,
-        },
-        "no",
-    );
-    a.op(Opcode::GetGlobal {
-        dst: synced,
-        global: g.synced,
-    });
-    a.jmp(
-        Opcode::JNull {
-            reg: synced,
-            offset: 0,
-        },
-        "no",
-    );
     a.op(Opcode::GetGlobal {
         dst: cls,
         global: p.cwt_cls,
     });
-    a.op(Opcode::Int { dst: i, ptr: i0 });
-    a.loop_head("each");
     a.op(Opcode::Field {
         dst: len,
         obj: clients,
         field: p.arr_len,
     });
+    a.label("loop");
+    a.op(Opcode::Label);
     a.jmp(
         Opcode::JSGte {
-            a: i,
+            a: j,
             b: len,
             offset: 0,
         },
-        "no",
+        "yes",
     );
     a.op(Opcode::Field {
         dst: raw,
@@ -765,44 +929,53 @@ fn add_waiting(code: &mut Bytecode, p: &Plan, g: &Globals) -> Result<RefFun> {
     a.op(Opcode::GetArray {
         dst: e,
         array: raw,
-        index: i,
+        index: j,
     });
-    a.op(Opcode::Incr { dst: i });
+    a.op(Opcode::Incr { dst: j });
     a.op(Opcode::UnsafeCast { dst: c, src: e });
-    a.jmp(Opcode::JNull { reg: c, offset: 0 }, "each");
-    a.op(Opcode::Call2 {
-        dst: b,
-        fun: p.contains,
-        arg0: synced,
-        arg1: c,
-    });
-    a.jmp(Opcode::JTrue { cond: b, offset: 0 }, "each");
+    a.jmp(Opcode::JNull { reg: c, offset: 0 }, "loop");
     a.op(Opcode::Call2 {
         dst: b,
         fun: p.check,
         arg0: cls,
         arg1: c,
     });
-    a.jmp(Opcode::JFalse { cond: b, offset: 0 }, "each");
+    a.jmp(
+        Opcode::JFalse {
+            cond: b,
+            offset: 0,
+        },
+        "loop",
+    );
     a.op(Opcode::UnsafeCast { dst: cw, src: c });
     a.op(Opcode::Call1 {
         dst: u,
         fun: p.get_user,
         arg0: cw,
     });
-    a.jmp(Opcode::JNull { reg: u, offset: 0 }, "each");
+    a.jmp(Opcode::JNull { reg: u, offset: 0 }, "loop");
     a.op(Opcode::Field {
-        dst: uid,
+        dst: cuid,
         obj: u,
         field: p.user_id,
     });
     a.jmp(
         Opcode::JNull {
-            reg: uid,
+            reg: cuid,
             offset: 0,
         },
-        "each",
+        "loop",
     );
+    a.jmp(
+        Opcode::JEq {
+            a: cuid,
+            b: uid,
+            offset: 0,
+        },
+        "no",
+    );
+    a.jmp(Opcode::JAlways { offset: 0 }, "loop");
+    a.label("yes");
     a.op(Opcode::Bool {
         dst: b,
         value: ValBool(true),
@@ -814,52 +987,9 @@ fn add_waiting(code: &mut Bytecode, p: &Plan, g: &Globals) -> Result<RefFun> {
         value: ValBool(false),
     });
     a.op(Opcode::Ret { ret: b });
-    push_fn(code, vec![p.game_t], p.bool_t, r.0, a.finish(), p.dbg_file)
-}
-
-/// readyHold(game, c): true (the start is held) while readyWaiting; the count
-/// of c's ReadyToStart is undone and c kept for the replay.
-fn add_hold(code: &mut Bytecode, p: &Plan, g: &Globals, waiting: RefFun) -> Result<RefFun> {
-    let log = str_global(code, p.str_t, LOG_HOLD);
-    let mut r = Regs(vec![p.game_t, p.nc_t]);
-    let (game, c) = (Reg(0), Reg(1));
-    let (b, cnt, txt, v) = (r.r(p.bool_t), r.r(p.i32_t), r.r(p.str_t), r.r(p.void_t));
-    let mut a = Asm::new();
-    a.op(Opcode::Call1 {
-        dst: b,
-        fun: waiting,
-        arg0: game,
-    });
-    a.jmp(Opcode::JFalse { cond: b, offset: 0 }, "go");
-    a.op(Opcode::SetGlobal {
-        global: g.held,
-        src: c,
-    });
-    a.op(Opcode::Field {
-        dst: cnt,
-        obj: game,
-        field: p.game_ready,
-    });
-    a.op(Opcode::Decr { dst: cnt });
-    a.op(Opcode::SetField {
-        obj: game,
-        field: p.game_ready,
-        src: cnt,
-    });
-    a.op(Opcode::GetGlobal {
-        dst: txt,
-        global: log,
-    });
-    a.op(Opcode::Call1 {
-        dst: v,
-        fun: p.println,
-        arg0: txt,
-    });
-    a.label("go");
-    a.op(Opcode::Ret { ret: b });
     push_fn(
         code,
-        vec![p.game_t, p.nc_t],
+        vec![p.arr_t, p.i32_t, p.str_t],
         p.bool_t,
         r.0,
         a.finish(),
@@ -867,227 +997,167 @@ fn add_hold(code: &mut Bytecode, p: &Plan, g: &Globals, waiting: RefFun) -> Resu
     )
 }
 
-/// readyJoined(c): the host handled c's Join.
-fn add_joined(code: &mut Bytecode, p: &Plan, g: &Globals) -> Result<RefFun> {
-    let mut r = Regs(vec![p.nc_t]);
-    let (synced, n, v) = (r.r(p.arr_t), r.r(p.i32_t), r.r(p.void_t));
+/// readyCopyRemoved(old_game, new_multi): copies `playersRemoved` from
+/// `old_game.options.multi` (or cached `removed`) onto `new_multi` during a
+/// Game.gameOver backup restart, which rebuilds `options.multi` and disposes
+/// without setting `reloading = true`.
+fn add_copy_removed(code: &mut Bytecode, p: &Plan, g: &Globals) -> Result<RefFun> {
+    let mut r = Regs(vec![p.game_t, p.opt_multi.1]);
+    let (old_game, new_multi) = (Reg(0), Reg(1));
+    let (opt, old_multi, rem, v) = (
+        r.r(p.game_options.1),
+        r.r(p.opt_multi.1),
+        r.r(p.arr_t),
+        r.r(p.void_t),
+    );
     let mut a = Asm::new();
-    a.op(Opcode::GetGlobal {
-        dst: synced,
-        global: g.synced,
-    });
     a.jmp(
         Opcode::JNull {
-            reg: synced,
+            reg: new_multi,
             offset: 0,
         },
         "end",
     );
-    a.op(Opcode::Call2 {
-        dst: n,
-        fun: p.push,
-        arg0: synced,
-        arg1: Reg(0),
-    });
-    a.label("end");
-    a.op(Opcode::Ret { ret: v });
-    push_fn(code, vec![p.nc_t], p.void_t, r.0, a.finish(), p.dbg_file)
-}
-
-/// readySendTo(c): c's ReadyToStart was counted (always, before readyReset).
-fn add_send_to(code: &mut Bytecode, p: &Plan, g: &Globals) -> Result<RefFun> {
-    let mut r = Regs(vec![p.nc_t]);
-    let (ready_c, b) = (r.r(p.arr_t), r.r(p.bool_t));
-    let mut a = Asm::new();
-    a.op(Opcode::GetGlobal {
-        dst: ready_c,
-        global: g.ready_c,
+    a.op(Opcode::Null { dst: rem });
+    a.jmp(
+        Opcode::JNull {
+            reg: old_game,
+            offset: 0,
+        },
+        "fallback",
+    );
+    a.op(Opcode::Field {
+        dst: opt,
+        obj: old_game,
+        field: p.game_options.0,
     });
     a.jmp(
         Opcode::JNull {
-            reg: ready_c,
+            reg: opt,
             offset: 0,
         },
-        "yes",
+        "fallback",
     );
-    a.op(Opcode::Call2 {
-        dst: b,
-        fun: p.contains,
-        arg0: ready_c,
-        arg1: Reg(0),
+    a.op(Opcode::Field {
+        dst: old_multi,
+        obj: opt,
+        field: p.opt_multi.0,
     });
-    a.op(Opcode::Ret { ret: b });
-    a.label("yes");
+    a.jmp(
+        Opcode::JNull {
+            reg: old_multi,
+            offset: 0,
+        },
+        "fallback",
+    );
+    a.op(Opcode::Field {
+        dst: rem,
+        obj: old_multi,
+        field: p.multi_removed.0,
+    });
+    a.jmp(
+        Opcode::JNotNull {
+            reg: rem,
+            offset: 0,
+        },
+        "store",
+    );
+    a.label("fallback");
+    a.op(Opcode::GetGlobal {
+        dst: rem,
+        global: g.removed,
+    });
+    a.jmp(
+        Opcode::JNull {
+            reg: rem,
+            offset: 0,
+        },
+        "end",
+    );
+    a.label("store");
+    a.op(Opcode::SetField {
+        obj: new_multi,
+        field: p.multi_removed.0,
+        src: rem,
+    });
+    a.label("end");
+    a.op(Opcode::Ret { ret: v });
+    push_fn(
+        code,
+        vec![p.game_t, p.opt_multi.1],
+        p.void_t,
+        r.0,
+        a.finish(),
+        p.dbg_file,
+    )
+}
+
+/// readyOnDispose(game): runs at Game.dispose op 0.
+/// A confirmed host reload (`isAuth && reloading`) arms the one-shot transfer
+/// of `removed` to the reloaded Game; any other dispose (exit to title, new
+/// lobby, guest disconnect) clears the cached `removed` list.
+fn add_on_dispose(code: &mut Bytecode, p: &Plan, g: &Globals) -> Result<RefFun> {
+    let mut r = Regs(vec![p.game_t]);
+    let game = Reg(0);
+    let (b, rem, v) = (r.r(p.bool_t), r.r(p.arr_t), r.r(p.void_t));
+    let mut a = Asm::new();
+    a.op(Opcode::Field {
+        dst: b,
+        obj: game,
+        field: p.game_auth,
+    });
+    a.jmp(
+        Opcode::JFalse {
+            cond: b,
+            offset: 0,
+        },
+        "clear",
+    );
+    a.op(Opcode::Field {
+        dst: b,
+        obj: game,
+        field: p.game_reloading,
+    });
+    a.jmp(
+        Opcode::JFalse {
+            cond: b,
+            offset: 0,
+        },
+        "clear",
+    );
     a.op(Opcode::Bool {
         dst: b,
         value: ValBool(true),
     });
-    a.op(Opcode::Ret { ret: b });
-    push_fn(code, vec![p.nc_t], p.bool_t, r.0, a.finish(), p.dbg_file)
-}
-
-/// readyFix(game): a user counted as ready whose connected client is not the
-/// one that sent its counted ReadyToStart (forced after it left, or a new
-/// connection after a reconnect) is counted no more: `ready.remove(uid);
-/// playersReady--`. That client is still loading; the start broadcast
-/// (vanilla: to every host.clients) must wait for its own ReadyToStart.
-fn add_fix(code: &mut Bytecode, p: &Plan, g: &Globals) -> Result<RefFun> {
-    let cls_t = code.globals[p.cwt_cls.0];
-    let mut r = Regs(vec![p.game_t]);
-    let game = Reg(0);
-    let (b, host, clients, ready, ready_c, i, len, cnt) = (
-        r.r(p.bool_t),
-        r.r(p.game_host.1),
-        r.r(p.arr_t),
-        r.r(p.arr_t),
-        r.r(p.arr_t),
-        r.r(p.i32_t),
-        r.r(p.i32_t),
-        r.r(p.i32_t),
-    );
-    let (raw, e, c, cls, cw, u, uid, v) = (
-        r.r(p.arr_raw.1),
-        r.r(p.dyn_t),
-        r.r(p.nc_t),
-        r.r(cls_t),
-        r.r(p.cwt_t),
-        r.r(p.user_t),
-        r.r(p.str_t),
-        r.r(p.void_t),
-    );
-    let i0 = int_const(code, 0);
-    let mut a = Asm::new();
-    a.op(Opcode::Field {
-        dst: host,
-        obj: game,
-        field: p.game_host.0,
+    a.op(Opcode::SetGlobal {
+        global: g.removed_reload,
+        src: b,
     });
-    a.jmp(
-        Opcode::JNull {
-            reg: host,
-            offset: 0,
-        },
-        "end",
-    );
-    a.op(Opcode::Field {
-        dst: clients,
-        obj: host,
-        field: p.host_clients,
+    a.jmp(Opcode::JAlways { offset: 0 }, "end");
+    a.label("clear");
+    a.op(Opcode::Null { dst: rem });
+    a.op(Opcode::SetGlobal {
+        global: g.removed,
+        src: rem,
     });
-    a.jmp(
-        Opcode::JNull {
-            reg: clients,
-            offset: 0,
-        },
-        "end",
-    );
-    for (dst, gl) in [(ready, g.ready), (ready_c, g.ready_c)] {
-        a.op(Opcode::GetGlobal { dst, global: gl });
-        a.jmp(
-            Opcode::JNull {
-                reg: dst,
-                offset: 0,
-            },
-            "end",
-        );
-    }
-    a.op(Opcode::GetGlobal {
-        dst: cls,
-        global: p.cwt_cls,
-    });
-    a.op(Opcode::Int { dst: i, ptr: i0 });
-    a.loop_head("each");
-    a.op(Opcode::Field {
-        dst: len,
-        obj: clients,
-        field: p.arr_len,
-    });
-    a.jmp(
-        Opcode::JSGte {
-            a: i,
-            b: len,
-            offset: 0,
-        },
-        "end",
-    );
-    a.op(Opcode::Field {
-        dst: raw,
-        obj: clients,
-        field: p.arr_raw.0,
-    });
-    a.op(Opcode::GetArray {
-        dst: e,
-        array: raw,
-        index: i,
-    });
-    a.op(Opcode::Incr { dst: i });
-    a.op(Opcode::UnsafeCast { dst: c, src: e });
-    a.jmp(Opcode::JNull { reg: c, offset: 0 }, "each");
-    a.op(Opcode::Call2 {
+    a.op(Opcode::Bool {
         dst: b,
-        fun: p.contains,
-        arg0: ready_c,
-        arg1: c,
+        value: ValBool(false),
     });
-    a.jmp(Opcode::JTrue { cond: b, offset: 0 }, "each");
-    a.op(Opcode::Call2 {
-        dst: b,
-        fun: p.check,
-        arg0: cls,
-        arg1: c,
+    a.op(Opcode::SetGlobal {
+        global: g.removed_reload,
+        src: b,
     });
-    a.jmp(Opcode::JFalse { cond: b, offset: 0 }, "each");
-    a.op(Opcode::UnsafeCast { dst: cw, src: c });
-    a.op(Opcode::Call1 {
-        dst: u,
-        fun: p.get_user,
-        arg0: cw,
-    });
-    a.jmp(Opcode::JNull { reg: u, offset: 0 }, "each");
-    a.op(Opcode::Field {
-        dst: uid,
-        obj: u,
-        field: p.user_id,
-    });
-    a.jmp(
-        Opcode::JNull {
-            reg: uid,
-            offset: 0,
-        },
-        "each",
-    );
-    a.op(Opcode::Call2 {
-        dst: b,
-        fun: p.remove,
-        arg0: ready,
-        arg1: uid,
-    });
-    a.jmp(Opcode::JFalse { cond: b, offset: 0 }, "each");
-    a.op(Opcode::Field {
-        dst: cnt,
-        obj: game,
-        field: p.game_ready,
-    });
-    a.op(Opcode::Decr { dst: cnt });
-    a.op(Opcode::SetField {
-        obj: game,
-        field: p.game_ready,
-        src: cnt,
-    });
-    a.jmp(Opcode::JAlways { offset: 0 }, "each");
     a.label("end");
     a.op(Opcode::Ret { ret: v });
     push_fn(code, vec![p.game_t], p.void_t, r.0, a.finish(), p.dbg_file)
 }
 
-/// readyMark(game, c): false when c's user was already counted as ready
-/// from this client; readyFix runs first.
-/// readyRemoved(game, uid): vanilla's host reloads (in-game load, battle
-/// restart, backup load) rebuild options.multi as {hostID, isServer, serverID}
-/// without playersRemoved, so the ReadyToStart count waits for the save's
-/// absent players forever. A list the game has is remembered; a game without
-/// one gets the remembered one back; no options.multi (solo) forgets it. A
-/// listed `uid` (not null) is taken off: that player is here and is counted.
+/// readyRemoved(game, uid): remembers options.multi.playersRemoved on the host,
+/// restores it ONLY on a confirmed host reload (`removed_reload`, armed by
+/// Game.dispose when `isAuth && reloading`), forgets it in solo or when a new
+/// lobby starts with `playersRemoved == null`, never mutates a guest, and
+/// removes `uid` if a listed player came back.
 fn add_removed(code: &mut Bytecode, p: &Plan, g: &Globals) -> Result<RefFun> {
     let mut r = Regs(vec![p.game_t, p.str_t]);
     let (game, uid) = (Reg(0), Reg(1));
@@ -1123,6 +1193,19 @@ fn add_removed(code: &mut Bytecode, p: &Plan, g: &Globals) -> Result<RefFun> {
         },
         "forget",
     );
+    // Guests never remember or mutate playersRemoved.
+    a.op(Opcode::Field {
+        dst: b,
+        obj: game,
+        field: p.game_auth,
+    });
+    a.jmp(
+        Opcode::JFalse {
+            cond: b,
+            offset: 0,
+        },
+        "end",
+    );
     a.op(Opcode::Field {
         dst: rem,
         obj: multi,
@@ -1135,6 +1218,18 @@ fn add_removed(code: &mut Bytecode, p: &Plan, g: &Globals) -> Result<RefFun> {
         },
         "keep",
     );
+    // Restore only if Game.dispose armed a host reload; consume the flag.
+    a.op(Opcode::GetGlobal {
+        dst: b,
+        global: g.removed_reload,
+    });
+    a.jmp(
+        Opcode::JFalse {
+            cond: b,
+            offset: 0,
+        },
+        "forget",
+    );
     a.op(Opcode::GetGlobal {
         dst: rem,
         global: g.removed,
@@ -1144,7 +1239,7 @@ fn add_removed(code: &mut Bytecode, p: &Plan, g: &Globals) -> Result<RefFun> {
             reg: rem,
             offset: 0,
         },
-        "end",
+        "forget",
     );
     a.op(Opcode::SetField {
         obj: multi,
@@ -1152,6 +1247,14 @@ fn add_removed(code: &mut Bytecode, p: &Plan, g: &Globals) -> Result<RefFun> {
         src: rem,
     });
     a.label("keep");
+    a.op(Opcode::Bool {
+        dst: b,
+        value: ValBool(false),
+    });
+    a.op(Opcode::SetGlobal {
+        global: g.removed_reload,
+        src: b,
+    });
     a.op(Opcode::SetGlobal {
         global: g.removed,
         src: rem,
@@ -1176,6 +1279,14 @@ fn add_removed(code: &mut Bytecode, p: &Plan, g: &Globals) -> Result<RefFun> {
         global: g.removed,
         src: rem,
     });
+    a.op(Opcode::Bool {
+        dst: b,
+        value: ValBool(false),
+    });
+    a.op(Opcode::SetGlobal {
+        global: g.removed_reload,
+        src: b,
+    });
     a.label("end");
     a.op(Opcode::Ret { ret: v });
     push_fn(
@@ -1188,60 +1299,317 @@ fn add_removed(code: &mut Bytecode, p: &Plan, g: &Globals) -> Result<RefFun> {
     )
 }
 
-fn add_mark(
+/// readyHostLoaded(game): called right after Game.start() returns in the
+/// startServer callback.
+fn add_host_loaded(
     code: &mut Bytecode,
     p: &Plan,
     g: &Globals,
-    fix: RefFun,
     removed: RefFun,
 ) -> Result<RefFun> {
-    let mut r = Regs(vec![p.game_t, p.nc_t]);
-    let c = Reg(1);
+    let mut r = Regs(vec![p.game_t]);
+    let game = Reg(0);
+    let (b, nul, v) = (r.r(p.bool_t), r.r(p.str_t), r.r(p.void_t));
+    let mut a = Asm::new();
+    a.op(Opcode::Bool {
+        dst: b,
+        value: ValBool(true),
+    });
+    a.op(Opcode::SetGlobal {
+        global: g.host_ready,
+        src: b,
+    });
+    a.op(Opcode::Null { dst: nul });
+    a.op(Opcode::Call2 {
+        dst: v,
+        fun: removed,
+        arg0: game,
+        arg1: nul,
+    });
+    a.op(Opcode::Ret { ret: v });
+    push_fn(code, vec![p.game_t], p.void_t, r.0, a.finish(), p.dbg_file)
+}
+
+/// readyFix(game): records every connected ClientWT's UID into `seen_u`, and
+/// reconciles `game.playersReady` against the newest connected client for each
+/// UID (`is_latest`): if that newest client is in `ready_c`, ensures its UID
+/// is present in `playersReady`; otherwise removes any stale entry for its UID.
+fn add_fix(code: &mut Bytecode, p: &Plan, g: &Globals, is_latest: RefFun) -> Result<RefFun> {
     let cls_t = code.globals[p.cwt_cls.0];
-    let (ready, b, cls, cw, u, uid, n, v, ready_c) = (
+    let i0 = int_const(code, 0);
+    let mut r = Regs(vec![p.game_t]);
+    let game = Reg(0);
+    let (host, clients, seen_u, ready_c, pr, i, len, raw, e) = (
+        r.r(p.game_host.1),
         r.r(p.arr_t),
-        r.r(p.bool_t),
+        r.r(p.arr_t),
+        r.r(p.arr_t),
+        r.r(p.arr_t),
+        r.r(p.i32_t),
+        r.r(p.i32_t),
+        r.r(p.arr_raw.1),
+        r.r(p.dyn_t),
+    );
+    let (c, cls, cw, u, uid, b, n, v) = (
+        r.r(p.nc_t),
         r.r(cls_t),
         r.r(p.cwt_t),
         r.r(p.user_t),
         r.r(p.str_t),
+        r.r(p.bool_t),
         r.r(p.i32_t),
         r.r(p.void_t),
-        r.r(p.arr_t),
     );
-
     let mut a = Asm::new();
     a.op(Opcode::GetGlobal {
-        dst: ready,
-        global: g.ready,
+        dst: ready_c,
+        global: g.ready_c,
     });
     a.jmp(
         Opcode::JNull {
-            reg: ready,
+            reg: ready_c,
             offset: 0,
         },
-        "yes",
+        "end",
     );
     a.op(Opcode::GetGlobal {
+        dst: seen_u,
+        global: g.seen_u,
+    });
+    a.op(Opcode::Field {
+        dst: host,
+        obj: game,
+        field: p.game_host.0,
+    });
+    a.jmp(
+        Opcode::JNull {
+            reg: host,
+            offset: 0,
+        },
+        "end",
+    );
+    a.op(Opcode::Field {
+        dst: clients,
+        obj: host,
+        field: p.host_clients,
+    });
+    a.jmp(
+        Opcode::JNull {
+            reg: clients,
+            offset: 0,
+        },
+        "end",
+    );
+    a.op(Opcode::Field {
+        dst: pr,
+        obj: game,
+        field: p.game_ready,
+    });
+    a.op(Opcode::GetGlobal {
+        dst: cls,
+        global: p.cwt_cls,
+    });
+    a.op(Opcode::Int { dst: i, ptr: i0 });
+    a.op(Opcode::Field {
+        dst: len,
+        obj: clients,
+        field: p.arr_len,
+    });
+    a.label("loop");
+    a.op(Opcode::Label);
+    a.jmp(
+        Opcode::JSGte {
+            a: i,
+            b: len,
+            offset: 0,
+        },
+        "end",
+    );
+    a.op(Opcode::Field {
+        dst: raw,
+        obj: clients,
+        field: p.arr_raw.0,
+    });
+    a.op(Opcode::GetArray {
+        dst: e,
+        array: raw,
+        index: i,
+    });
+    a.op(Opcode::Incr { dst: i });
+    a.op(Opcode::UnsafeCast { dst: c, src: e });
+    a.jmp(Opcode::JNull { reg: c, offset: 0 }, "loop");
+    a.op(Opcode::Call2 {
         dst: b,
-        global: g.forced,
+        fun: p.check,
+        arg0: cls,
+        arg1: c,
     });
-    a.jmp(Opcode::JFalse { cond: b, offset: 0 }, "real");
-    a.op(Opcode::Bool {
-        dst: b,
-        value: ValBool(false),
-    });
-    a.op(Opcode::SetGlobal {
-        global: g.forced,
-        src: b,
-    });
-    a.jmp(Opcode::JAlways { offset: 0 }, "yes");
-    a.label("real");
+    a.jmp(
+        Opcode::JFalse {
+            cond: b,
+            offset: 0,
+        },
+        "loop",
+    );
+    a.op(Opcode::UnsafeCast { dst: cw, src: c });
     a.op(Opcode::Call1 {
-        dst: v,
-        fun: fix,
-        arg0: Reg(0),
+        dst: u,
+        fun: p.get_user,
+        arg0: cw,
     });
+    a.jmp(Opcode::JNull { reg: u, offset: 0 }, "loop");
+    a.op(Opcode::Field {
+        dst: uid,
+        obj: u,
+        field: p.user_id,
+    });
+    a.jmp(
+        Opcode::JNull {
+            reg: uid,
+            offset: 0,
+        },
+        "loop",
+    );
+    // Remember UID in seen_u.
+    a.op(Opcode::Call2 {
+        dst: b,
+        fun: p.contains,
+        arg0: seen_u,
+        arg1: uid,
+    });
+    a.jmp(
+        Opcode::JTrue {
+            cond: b,
+            offset: 0,
+        },
+        "seen_ok",
+    );
+    a.op(Opcode::Call2 {
+        dst: n,
+        fun: p.push,
+        arg0: seen_u,
+        arg1: uid,
+    });
+    a.label("seen_ok");
+    // Only the newest connection for this UID governs game.playersReady.
+    a.jmp(
+        Opcode::JNull {
+            reg: pr,
+            offset: 0,
+        },
+        "loop",
+    );
+    a.op(Opcode::Call3 {
+        dst: b,
+        fun: is_latest,
+        arg0: clients,
+        arg1: i,
+        arg2: uid,
+    });
+    a.jmp(
+        Opcode::JFalse {
+            cond: b,
+            offset: 0,
+        },
+        "loop",
+    );
+    a.op(Opcode::Call2 {
+        dst: b,
+        fun: p.contains,
+        arg0: ready_c,
+        arg1: c,
+    });
+    a.jmp(
+        Opcode::JTrue {
+            cond: b,
+            offset: 0,
+        },
+        "ensure_pr",
+    );
+    a.op(Opcode::Call2 {
+        dst: b,
+        fun: p.remove,
+        arg0: pr,
+        arg1: uid,
+    });
+    a.jmp(Opcode::JAlways { offset: 0 }, "loop");
+    a.label("ensure_pr");
+    a.op(Opcode::Call2 {
+        dst: b,
+        fun: p.contains,
+        arg0: pr,
+        arg1: uid,
+    });
+    a.jmp(
+        Opcode::JTrue {
+            cond: b,
+            offset: 0,
+        },
+        "loop",
+    );
+    a.op(Opcode::Call2 {
+        dst: n,
+        fun: p.push,
+        arg0: pr,
+        arg1: uid,
+    });
+    a.jmp(Opcode::JAlways { offset: 0 }, "loop");
+    a.label("end");
+    a.op(Opcode::Ret { ret: v });
+    push_fn(code, vec![p.game_t], p.void_t, r.0, a.finish(), p.dbg_file)
+}
+
+/// readyJoined(c): the host finished handling c's Join (sent SyncDone).
+/// Records `c` in `synced` and its UID in `seen_u` (so a short Join + drop
+/// between two update frames is immediately known as having left).
+fn add_joined(code: &mut Bytecode, p: &Plan, g: &Globals) -> Result<RefFun> {
+    let cls_t = code.globals[p.cwt_cls.0];
+    let mut r = Regs(vec![p.nc_t]);
+    let c = Reg(0);
+    let (synced, seen_u, cls, cw, u, uid, b, n, v) = (
+        r.r(p.arr_t),
+        r.r(p.arr_t),
+        r.r(cls_t),
+        r.r(p.cwt_t),
+        r.r(p.user_t),
+        r.r(p.str_t),
+        r.r(p.bool_t),
+        r.r(p.i32_t),
+        r.r(p.void_t),
+    );
+    let mut a = Asm::new();
+    a.op(Opcode::GetGlobal {
+        dst: synced,
+        global: g.synced,
+    });
+    a.jmp(
+        Opcode::JNull {
+            reg: synced,
+            offset: 0,
+        },
+        "end",
+    );
+    a.op(Opcode::Call2 {
+        dst: b,
+        fun: p.contains,
+        arg0: synced,
+        arg1: c,
+    });
+    a.jmp(
+        Opcode::JTrue {
+            cond: b,
+            offset: 0,
+        },
+        "rec_uid",
+    );
+    a.op(Opcode::Call2 {
+        dst: n,
+        fun: p.push,
+        arg0: synced,
+        arg1: c,
+    });
+    a.label("rec_uid");
+    a.jmp(Opcode::JNull { reg: c, offset: 0 }, "end");
     a.op(Opcode::GetGlobal {
         dst: cls,
         global: p.cwt_cls,
@@ -1252,7 +1620,125 @@ fn add_mark(
         arg0: cls,
         arg1: c,
     });
-    a.jmp(Opcode::JFalse { cond: b, offset: 0 }, "yes");
+    a.jmp(
+        Opcode::JFalse {
+            cond: b,
+            offset: 0,
+        },
+        "end",
+    );
+    a.op(Opcode::UnsafeCast { dst: cw, src: c });
+    a.op(Opcode::Call1 {
+        dst: u,
+        fun: p.get_user,
+        arg0: cw,
+    });
+    a.jmp(Opcode::JNull { reg: u, offset: 0 }, "end");
+    a.op(Opcode::Field {
+        dst: uid,
+        obj: u,
+        field: p.user_id,
+    });
+    a.jmp(
+        Opcode::JNull {
+            reg: uid,
+            offset: 0,
+        },
+        "end",
+    );
+    a.op(Opcode::GetGlobal {
+        dst: seen_u,
+        global: g.seen_u,
+    });
+    a.op(Opcode::Call2 {
+        dst: b,
+        fun: p.contains,
+        arg0: seen_u,
+        arg1: uid,
+    });
+    a.jmp(
+        Opcode::JTrue {
+            cond: b,
+            offset: 0,
+        },
+        "end",
+    );
+    a.op(Opcode::Call2 {
+        dst: n,
+        fun: p.push,
+        arg0: seen_u,
+        arg1: uid,
+    });
+    a.label("end");
+    a.op(Opcode::Ret { ret: v });
+    push_fn(code, vec![p.nc_t], p.void_t, r.0, a.finish(), p.dbg_file)
+}
+
+/// readySendTo(game, c): true if c sent an accepted ReadyToStart AND is the
+/// newest connection for its UID in host.clients (or before readyReset).
+fn add_send_to(code: &mut Bytecode, p: &Plan, g: &Globals, is_latest: RefFun) -> Result<RefFun> {
+    let cls_t = code.globals[p.cwt_cls.0];
+    let i0 = int_const(code, 0);
+    let mut r = Regs(vec![p.game_t, p.nc_t]);
+    let (game, c) = (Reg(0), Reg(1));
+    let (ready_c, host, clients, cls, cw, u, uid, i, len, raw, e, cur, b) = (
+        r.r(p.arr_t),
+        r.r(p.game_host.1),
+        r.r(p.arr_t),
+        r.r(cls_t),
+        r.r(p.cwt_t),
+        r.r(p.user_t),
+        r.r(p.str_t),
+        r.r(p.i32_t),
+        r.r(p.i32_t),
+        r.r(p.arr_raw.1),
+        r.r(p.dyn_t),
+        r.r(p.nc_t),
+        r.r(p.bool_t),
+    );
+    let mut a = Asm::new();
+    a.op(Opcode::GetGlobal {
+        dst: ready_c,
+        global: g.ready_c,
+    });
+    a.jmp(
+        Opcode::JNull {
+            reg: ready_c,
+            offset: 0,
+        },
+        "yes",
+    );
+    a.op(Opcode::Call2 {
+        dst: b,
+        fun: p.contains,
+        arg0: ready_c,
+        arg1: c,
+    });
+    a.jmp(
+        Opcode::JFalse {
+            cond: b,
+            offset: 0,
+        },
+        "no",
+    );
+    a.jmp(Opcode::JNull { reg: c, offset: 0 }, "yes");
+    a.op(Opcode::GetGlobal {
+        dst: cls,
+        global: p.cwt_cls,
+    });
+    a.op(Opcode::Call2 {
+        dst: b,
+        fun: p.check,
+        arg0: cls,
+        arg1: c,
+    });
+    a.jmp(
+        Opcode::JFalse {
+            cond: b,
+            offset: 0,
+        },
+        "yes",
+    );
     a.op(Opcode::UnsafeCast { dst: cw, src: c });
     a.op(Opcode::Call1 {
         dst: u,
@@ -1272,53 +1758,85 @@ fn add_mark(
         },
         "yes",
     );
-    a.op(Opcode::Call2 {
-        dst: b,
-        fun: p.contains,
-        arg0: ready,
-        arg1: uid,
-    });
-    a.jmp(Opcode::JFalse { cond: b, offset: 0 }, "push");
-    a.op(Opcode::Bool {
-        dst: b,
-        value: ValBool(false),
-    });
-    a.op(Opcode::Ret { ret: b });
-    a.label("push");
-    // Before the vanilla count reads playersRemoved.
-    a.op(Opcode::Call2 {
-        dst: v,
-        fun: removed,
-        arg0: Reg(0),
-        arg1: uid,
-    });
-    a.op(Opcode::Call2 {
-        dst: n,
-        fun: p.push,
-        arg0: ready,
-        arg1: uid,
-    });
-    a.op(Opcode::GetGlobal {
-        dst: ready_c,
-        global: g.ready_c,
+    a.op(Opcode::Field {
+        dst: host,
+        obj: game,
+        field: p.game_host.0,
     });
     a.jmp(
         Opcode::JNull {
-            reg: ready_c,
+            reg: host,
             offset: 0,
         },
         "yes",
     );
-    a.op(Opcode::Call2 {
-        dst: n,
-        fun: p.push,
-        arg0: ready_c,
-        arg1: c,
+    a.op(Opcode::Field {
+        dst: clients,
+        obj: host,
+        field: p.host_clients,
     });
+    a.jmp(
+        Opcode::JNull {
+            reg: clients,
+            offset: 0,
+        },
+        "yes",
+    );
+    a.op(Opcode::Int { dst: i, ptr: i0 });
+    a.op(Opcode::Field {
+        dst: len,
+        obj: clients,
+        field: p.arr_len,
+    });
+    a.label("find");
+    a.op(Opcode::Label);
+    a.jmp(
+        Opcode::JSGte {
+            a: i,
+            b: len,
+            offset: 0,
+        },
+        "no",
+    );
+    a.op(Opcode::Field {
+        dst: raw,
+        obj: clients,
+        field: p.arr_raw.0,
+    });
+    a.op(Opcode::GetArray {
+        dst: e,
+        array: raw,
+        index: i,
+    });
+    a.op(Opcode::Incr { dst: i });
+    a.op(Opcode::UnsafeCast { dst: cur, src: e });
+    a.jmp(
+        Opcode::JNotEq {
+            a: cur,
+            b: c,
+            offset: 0,
+        },
+        "find",
+    );
+    // `i` is now the index after `c`; check whether any later client has `uid`.
+    a.op(Opcode::Call3 {
+        dst: b,
+        fun: is_latest,
+        arg0: clients,
+        arg1: i,
+        arg2: uid,
+    });
+    a.op(Opcode::Ret { ret: b });
     a.label("yes");
     a.op(Opcode::Bool {
         dst: b,
         value: ValBool(true),
+    });
+    a.op(Opcode::Ret { ret: b });
+    a.label("no");
+    a.op(Opcode::Bool {
+        dst: b,
+        value: ValBool(false),
     });
     a.op(Opcode::Ret { ret: b });
     push_fn(
@@ -1331,403 +1849,781 @@ fn add_mark(
     )
 }
 
-/// readyTick(game): see the header.
-fn add_tick(
-    code: &mut Bytecode,
-    p: &Plan,
-    g: &Globals,
-    handler: RefFun,
-    fix: RefFun,
-    waiting: RefFun,
-    removed: RefFun,
-) -> Result<RefFun> {
-    let i0 = int_const(code, 0);
-    let log = str_global(code, p.str_t, LOG_FORCED);
-    let log_replay = str_global(code, p.str_t, LOG_REPLAY);
-    let log_absent = str_global(code, p.str_t, LOG_ABSENT);
-    let log_absent_fail = str_global(code, p.str_t, LOG_ABSENT_FAIL);
-    let f0 = float_const(code, 0.0);
-    let f_wait = float_const(code, WAIT_ABSENT);
+/// readyAllReady(game): true when every newest ClientWT per UID in host.clients
+/// is both synced (passed Join) and in ready_c. Also returns true when
+/// host.clients has no such clients.
+fn add_all_ready(code: &mut Bytecode, p: &Plan, g: &Globals, is_latest: RefFun) -> Result<RefFun> {
     let cls_t = code.globals[p.cwt_cls.0];
+    let i0 = int_const(code, 0);
     let mut r = Regs(vec![p.game_t]);
     let game = Reg(0);
-    let (b, host, clients, ready, seen_c, seen_u, i, j, len, zero, cnt) = (
+    let (b, host, clients, ready_c, synced, i, len, raw, e) = (
         r.r(p.bool_t),
         r.r(p.game_host.1),
         r.r(p.arr_t),
         r.r(p.arr_t),
         r.r(p.arr_t),
-        r.r(p.arr_t),
         r.r(p.i32_t),
         r.r(p.i32_t),
-        r.r(p.i32_t),
-        r.r(p.i32_t),
-        r.r(p.i32_t),
-    );
-    let (raw, e, c, c2, cls, cw, u, uid, uid2) = (
         r.r(p.arr_raw.1),
         r.r(p.dyn_t),
-        r.r(p.nc_t),
+    );
+    let (c, cls, cw, u, uid) = (
         r.r(p.nc_t),
         r.r(cls_t),
         r.r(p.cwt_t),
         r.r(p.user_t),
         r.r(p.str_t),
-        r.r(p.str_t),
-    );
-    let (st, prox, pa, players, pl, pu, opt, multi, rem, msg, txt, v, n, exc) = (
-        r.r(p.game_state.1),
-        r.r(p.state_players.1),
-        r.r(p.proxy_array.1),
-        r.r(p.arr_t),
-        r.r(p.player_t),
-        r.r(p.str_t),
-        r.r(p.game_options.1),
-        r.r(p.opt_multi.1),
-        r.r(p.arr_t),
-        r.r(p.msg_t),
-        r.r(p.str_t),
-        r.r(p.void_t),
-        r.r(p.i32_t),
-        r.r(p.dyn_t),
-    );
-    let (ready_c, sur, me, cnt0, ready0, now, since, dt, lim) = (
-        r.r(p.arr_t),
-        r.r(p.nc_t),
-        r.r(p.game_me.1),
-        r.r(p.i32_t),
-        r.r(p.i32_t),
-        r.r(p.f64_t),
-        r.r(p.f64_t),
-        r.r(p.f64_t),
-        r.r(p.f64_t),
     );
     let mut a = Asm::new();
-    let fld =
-        |a: &mut Asm, dst: Reg, obj: Reg, field: RefField| a.op(Opcode::Field { dst, obj, field });
-    // `user id of client c` into `out`, or jump to `skip` when it has none.
-    let user_of = |a: &mut Asm, c: Reg, out: Reg, skip: &'static str| {
-        a.op(Opcode::Call2 {
-            dst: b,
-            fun: p.check,
-            arg0: cls,
-            arg1: c,
-        });
-        a.jmp(Opcode::JFalse { cond: b, offset: 0 }, skip);
-        a.op(Opcode::UnsafeCast { dst: cw, src: c });
-        a.op(Opcode::Call1 {
-            dst: u,
-            fun: p.get_user,
-            arg0: cw,
-        });
-        a.jmp(Opcode::JNull { reg: u, offset: 0 }, skip);
-        a.op(Opcode::Field {
-            dst: out,
-            obj: u,
-            field: p.user_id,
-        });
-        a.jmp(
-            Opcode::JNull {
-                reg: out,
-                offset: 0,
-            },
-            skip,
-        );
-    };
-    // `arr[idx++]` cast into `dst`.
-    let next = |a: &mut Asm, arr: Reg, idx: Reg, dst: Reg, bump: bool| {
-        a.op(Opcode::Field {
-            dst: raw,
-            obj: arr,
-            field: p.arr_raw.0,
-        });
-        a.op(Opcode::GetArray {
-            dst: e,
-            array: raw,
-            index: idx,
-        });
-        if bump {
-            a.op(Opcode::Incr { dst: idx });
-        }
-        a.op(Opcode::UnsafeCast { dst, src: e });
-    };
-    // The vanilla handler run for client `c` as a ReadyToStart that readyMark
-    // lets through uncounted (`forced`).
-    let forced_ready = |a: &mut Asm, c: Reg, caught: &'static str| {
-        a.op(Opcode::Bool {
-            dst: b,
-            value: ValBool(true),
-        });
-        a.op(Opcode::SetGlobal {
-            global: g.forced,
-            src: b,
-        });
-        a.op(Opcode::MakeEnum {
-            dst: msg,
-            construct: p.ready_ctor,
-            args: vec![],
-        });
-        a.jmp(Opcode::Trap { exc, offset: 0 }, caught);
-        a.op(Opcode::Call3 {
-            dst: v,
-            fun: handler,
-            arg0: game,
-            arg1: c,
-            arg2: msg,
-        });
-        a.op(Opcode::EndTrap { exc });
-        a.label(caught);
-        a.op(Opcode::Bool {
-            dst: b,
-            value: ValBool(false),
-        });
-        a.op(Opcode::SetGlobal {
-            global: g.forced,
-            src: b,
-        });
-    };
-
-    // Host only, while it waits for ReadyToStart.
-    fld(&mut a, b, game, p.game_auth);
-    a.jmp(Opcode::JFalse { cond: b, offset: 0 }, "end");
-    fld(&mut a, b, game, p.game_started);
-    a.jmp(Opcode::JTrue { cond: b, offset: 0 }, "end");
-    fld(&mut a, b, game, p.game_reloading);
-    a.jmp(Opcode::JTrue { cond: b, offset: 0 }, "end");
-    // 00. Absent players carry over a host reload.
-    a.op(Opcode::Null { dst: uid });
-    a.op(Opcode::Call2 {
-        dst: v,
-        fun: removed,
-        arg0: game,
-        arg1: uid,
+    a.op(Opcode::GetGlobal {
+        dst: ready_c,
+        global: g.ready_c,
     });
-    fld(&mut a, host, game, p.game_host.0);
+    a.jmp(
+        Opcode::JNull {
+            reg: ready_c,
+            offset: 0,
+        },
+        "yes",
+    );
+    a.op(Opcode::GetGlobal {
+        dst: synced,
+        global: g.synced,
+    });
+    a.op(Opcode::Field {
+        dst: host,
+        obj: game,
+        field: p.game_host.0,
+    });
     a.jmp(
         Opcode::JNull {
             reg: host,
             offset: 0,
         },
-        "end",
+        "yes",
     );
-    fld(&mut a, clients, host, p.host_clients);
+    a.op(Opcode::Field {
+        dst: clients,
+        obj: host,
+        field: p.host_clients,
+    });
     a.jmp(
         Opcode::JNull {
             reg: clients,
             offset: 0,
         },
-        "end",
+        "yes",
     );
-    for (dst, gl) in [(ready, g.ready), (seen_c, g.seen_c), (seen_u, g.seen_u)] {
-        a.op(Opcode::GetGlobal { dst, global: gl });
-        a.jmp(
-            Opcode::JNull {
-                reg: dst,
-                offset: 0,
-            },
-            "end",
-        );
-    }
     a.op(Opcode::GetGlobal {
         dst: cls,
         global: p.cwt_cls,
     });
-    // 0. A counted user back on a new connection waits for its own ReadyToStart.
+    a.op(Opcode::Int { dst: i, ptr: i0 });
+    a.op(Opcode::Field {
+        dst: len,
+        obj: clients,
+        field: p.arr_len,
+    });
+    a.label("loop");
+    a.op(Opcode::Label);
+    a.jmp(
+        Opcode::JSGte {
+            a: i,
+            b: len,
+            offset: 0,
+        },
+        "yes",
+    );
+    a.op(Opcode::Field {
+        dst: raw,
+        obj: clients,
+        field: p.arr_raw.0,
+    });
+    a.op(Opcode::GetArray {
+        dst: e,
+        array: raw,
+        index: i,
+    });
+    a.op(Opcode::Incr { dst: i });
+    a.op(Opcode::UnsafeCast { dst: c, src: e });
+    a.jmp(Opcode::JNull { reg: c, offset: 0 }, "loop");
+    a.op(Opcode::Call2 {
+        dst: b,
+        fun: p.check,
+        arg0: cls,
+        arg1: c,
+    });
+    a.jmp(
+        Opcode::JFalse {
+            cond: b,
+            offset: 0,
+        },
+        "loop",
+    );
+    a.op(Opcode::UnsafeCast { dst: cw, src: c });
+    a.op(Opcode::Call1 {
+        dst: u,
+        fun: p.get_user,
+        arg0: cw,
+    });
+    a.jmp(Opcode::JNull { reg: u, offset: 0 }, "loop");
+    a.op(Opcode::Field {
+        dst: uid,
+        obj: u,
+        field: p.user_id,
+    });
+    a.jmp(
+        Opcode::JNull {
+            reg: uid,
+            offset: 0,
+        },
+        "loop",
+    );
+    a.op(Opcode::Call3 {
+        dst: b,
+        fun: is_latest,
+        arg0: clients,
+        arg1: i,
+        arg2: uid,
+    });
+    a.jmp(
+        Opcode::JFalse {
+            cond: b,
+            offset: 0,
+        },
+        "loop",
+    );
+    a.op(Opcode::Call2 {
+        dst: b,
+        fun: p.contains,
+        arg0: synced,
+        arg1: c,
+    });
+    a.jmp(
+        Opcode::JFalse {
+            cond: b,
+            offset: 0,
+        },
+        "no",
+    );
+    a.op(Opcode::Call2 {
+        dst: b,
+        fun: p.contains,
+        arg0: ready_c,
+        arg1: c,
+    });
+    a.jmp(
+        Opcode::JFalse {
+            cond: b,
+            offset: 0,
+        },
+        "no",
+    );
+    a.jmp(Opcode::JAlways { offset: 0 }, "loop");
+    a.label("yes");
+    a.op(Opcode::Bool {
+        dst: b,
+        value: ValBool(true),
+    });
+    a.op(Opcode::Ret { ret: b });
+    a.label("no");
+    a.op(Opcode::Bool {
+        dst: b,
+        value: ValBool(false),
+    });
+    a.op(Opcode::Ret { ret: b });
+    push_fn(code, vec![p.game_t], p.bool_t, r.0, a.finish(), p.dbg_file)
+}
+
+/// readyMark(game, c): runs at the head of ReadyToStart's counting branch.
+/// Returns false to ignore a duplicate or disconnected client's ReadyToStart;
+/// otherwise records `c` in `ready_c` and takes its UID off `playersRemoved`.
+fn add_mark(
+    code: &mut Bytecode,
+    p: &Plan,
+    g: &Globals,
+    fix: RefFun,
+    removed: RefFun,
+) -> Result<RefFun> {
+    let cls_t = code.globals[p.cwt_cls.0];
+    let mut r = Regs(vec![p.game_t, p.nc_t]);
+    let (game, c) = (Reg(0), Reg(1));
+    let (ready_c, seen_u, synced, host, clients, b, cls, cw, u, uid, n, v) = (
+        r.r(p.arr_t),
+        r.r(p.arr_t),
+        r.r(p.arr_t),
+        r.r(p.game_host.1),
+        r.r(p.arr_t),
+        r.r(p.bool_t),
+        r.r(cls_t),
+        r.r(p.cwt_t),
+        r.r(p.user_t),
+        r.r(p.str_t),
+        r.r(p.i32_t),
+        r.r(p.void_t),
+    );
+    let mut a = Asm::new();
+    a.op(Opcode::GetGlobal {
+        dst: ready_c,
+        global: g.ready_c,
+    });
+    a.jmp(
+        Opcode::JNull {
+            reg: ready_c,
+            offset: 0,
+        },
+        "pass",
+    );
     a.op(Opcode::Call1 {
         dst: v,
         fun: fix,
         arg0: game,
     });
-
-    // 1. Remember every connected client with its user id (from the start of
-    // the wait, before the host counted itself).
-    a.op(Opcode::Int { dst: i, ptr: i0 });
-    a.loop_head("rec");
-    fld(&mut a, len, clients, p.arr_len);
-    a.jmp(
-        Opcode::JSGte {
-            a: i,
-            b: len,
-            offset: 0,
-        },
-        "gone0",
-    );
-    next(&mut a, clients, i, c, true);
-    a.jmp(Opcode::JNull { reg: c, offset: 0 }, "rec");
+    a.jmp(Opcode::JNull { reg: c, offset: 0 }, "pass");
+    a.op(Opcode::GetGlobal {
+        dst: cls,
+        global: p.cwt_cls,
+    });
     a.op(Opcode::Call2 {
         dst: b,
-        fun: p.contains,
-        arg0: seen_c,
+        fun: p.check,
+        arg0: cls,
         arg1: c,
     });
-    a.jmp(Opcode::JTrue { cond: b, offset: 0 }, "rec");
-    user_of(&mut a, c, uid, "rec");
-    a.op(Opcode::Call2 {
-        dst: n,
-        fun: p.push,
-        arg0: seen_c,
-        arg1: c,
-    });
-    a.op(Opcode::Call2 {
-        dst: n,
-        fun: p.push,
-        arg0: seen_u,
-        arg1: uid,
-    });
-    a.jmp(Opcode::JAlways { offset: 0 }, "rec");
-
-    // 2. Users seen before, gone now, not counted: count them (once the host
-    // counted itself).
-    a.label("gone0");
-    fld(&mut a, cnt, game, p.game_ready);
-    a.op(Opcode::Int { dst: zero, ptr: i0 });
     a.jmp(
-        Opcode::JSGte {
-            a: zero,
-            b: cnt,
+        Opcode::JFalse {
+            cond: b,
             offset: 0,
         },
-        "absent0",
+        "pass",
     );
-    a.op(Opcode::Int { dst: i, ptr: i0 });
-    a.loop_head("gone");
-    fld(&mut a, len, seen_c, p.arr_len);
+    a.op(Opcode::UnsafeCast { dst: cw, src: c });
+    a.op(Opcode::Call1 {
+        dst: u,
+        fun: p.get_user,
+        arg0: cw,
+    });
+    a.jmp(Opcode::JNull { reg: u, offset: 0 }, "pass");
+    a.op(Opcode::Field {
+        dst: uid,
+        obj: u,
+        field: p.user_id,
+    });
     a.jmp(
-        Opcode::JSGte {
-            a: i,
-            b: len,
+        Opcode::JNull {
+            reg: uid,
             offset: 0,
         },
-        "absent0",
+        "pass",
     );
-    next(&mut a, seen_c, i, c, false);
-    next(&mut a, seen_u, i, uid, true);
-    a.op(Opcode::Call2 {
-        dst: b,
-        fun: p.contains,
-        arg0: ready,
-        arg1: uid,
+    // Ignore a ReadyToStart from a client no longer in host.clients.
+    a.op(Opcode::Field {
+        dst: host,
+        obj: game,
+        field: p.game_host.0,
     });
-    a.jmp(Opcode::JTrue { cond: b, offset: 0 }, "gone");
+    a.jmp(
+        Opcode::JNull {
+            reg: host,
+            offset: 0,
+        },
+        "drop",
+    );
+    a.op(Opcode::Field {
+        dst: clients,
+        obj: host,
+        field: p.host_clients,
+    });
+    a.jmp(
+        Opcode::JNull {
+            reg: clients,
+            offset: 0,
+        },
+        "drop",
+    );
     a.op(Opcode::Call2 {
         dst: b,
         fun: p.contains,
         arg0: clients,
         arg1: c,
     });
-    a.jmp(Opcode::JTrue { cond: b, offset: 0 }, "gone");
-    // Reconnected under another client object: not gone.
-    a.op(Opcode::Int { dst: j, ptr: i0 });
-    a.loop_head("same");
-    fld(&mut a, len, clients, p.arr_len);
     a.jmp(
-        Opcode::JSGte {
-            a: j,
-            b: len,
+        Opcode::JFalse {
+            cond: b,
             offset: 0,
         },
-        "players",
+        "drop",
     );
-    next(&mut a, clients, j, c2, true);
-    a.jmp(Opcode::JNull { reg: c2, offset: 0 }, "same");
-    user_of(&mut a, c2, uid2, "same");
+    // Ignore an early ReadyToStart from a client whose Join has not finished yet.
+    a.op(Opcode::GetGlobal {
+        dst: synced,
+        global: g.synced,
+    });
+    a.op(Opcode::Call2 {
+        dst: b,
+        fun: p.contains,
+        arg0: synced,
+        arg1: c,
+    });
     a.jmp(
-        Opcode::JNotEq {
-            a: uid2,
-            b: uid,
+        Opcode::JFalse {
+            cond: b,
             offset: 0,
         },
-        "same",
+        "drop",
     );
-    a.jmp(Opcode::JAlways { offset: 0 }, "gone");
-    // Owns a player the vanilla count includes.
-    a.label("players");
-    fld(&mut a, st, game, p.game_state.0);
-    a.jmp(Opcode::JNull { reg: st, offset: 0 }, "gone");
-    fld(&mut a, prox, st, p.state_players.0);
+    a.op(Opcode::Call2 {
+        dst: v,
+        fun: removed,
+        arg0: game,
+        arg1: uid,
+    });
+    // Duplicate ReadyToStart from the same connection: ignore.
+    a.op(Opcode::Call2 {
+        dst: b,
+        fun: p.contains,
+        arg0: ready_c,
+        arg1: c,
+    });
     a.jmp(
-        Opcode::JNull {
-            reg: prox,
+        Opcode::JTrue {
+            cond: b,
             offset: 0,
         },
-        "gone",
+        "drop",
     );
-    fld(&mut a, pa, prox, p.proxy_array.0);
-    a.op(Opcode::SafeCast {
-        dst: players,
-        src: pa,
+    a.op(Opcode::Call2 {
+        dst: n,
+        fun: p.push,
+        arg0: ready_c,
+        arg1: c,
+    });
+    a.op(Opcode::GetGlobal {
+        dst: seen_u,
+        global: g.seen_u,
+    });
+    a.op(Opcode::Call2 {
+        dst: b,
+        fun: p.contains,
+        arg0: seen_u,
+        arg1: uid,
+    });
+    a.jmp(
+        Opcode::JTrue {
+            cond: b,
+            offset: 0,
+        },
+        "pass",
+    );
+    a.op(Opcode::Call2 {
+        dst: n,
+        fun: p.push,
+        arg0: seen_u,
+        arg1: uid,
+    });
+    a.label("pass");
+    a.op(Opcode::Bool {
+        dst: b,
+        value: ValBool(true),
+    });
+    a.op(Opcode::Ret { ret: b });
+    a.label("drop");
+    a.op(Opcode::Bool {
+        dst: b,
+        value: ValBool(false),
+    });
+    a.op(Opcode::Ret { ret: b });
+    push_fn(
+        code,
+        vec![p.game_t, p.nc_t],
+        p.bool_t,
+        r.0,
+        a.finish(),
+        p.dbg_file,
+    )
+}
+
+/// readyPrep(game): entry guard of Game.checkPlayersReady. Ensures the host has
+/// finished Game.start(), restores playersRemoved, observes clients and cleans
+/// stale playersReady entries, and clears `since` if any client is not ready.
+fn add_prep(
+    code: &mut Bytecode,
+    p: &Plan,
+    g: &Globals,
+    fix: RefFun,
+    removed: RefFun,
+    all_ready: RefFun,
+) -> Result<RefFun> {
+    let f0 = float_const(code, 0.0);
+    let mut r = Regs(vec![p.game_t]);
+    let game = Reg(0);
+    let (ready_c, b, host, st, opt, multi, nul, t0, v) = (
+        r.r(p.arr_t),
+        r.r(p.bool_t),
+        r.r(p.game_host.1),
+        r.r(p.game_state.1),
+        r.r(p.game_options.1),
+        r.r(p.opt_multi.1),
+        r.r(p.str_t),
+        r.r(p.f64_t),
+        r.r(p.void_t),
+    );
+    let mut a = Asm::new();
+    a.op(Opcode::GetGlobal {
+        dst: ready_c,
+        global: g.ready_c,
     });
     a.jmp(
         Opcode::JNull {
-            reg: players,
+            reg: ready_c,
             offset: 0,
         },
-        "gone",
+        "ok",
     );
-    a.op(Opcode::Int { dst: j, ptr: i0 });
-    a.loop_head("pl");
-    fld(&mut a, len, players, p.arr_len);
+    a.op(Opcode::GetGlobal {
+        dst: b,
+        global: g.host_ready,
+    });
     a.jmp(
-        Opcode::JSGte {
-            a: j,
-            b: len,
+        Opcode::JFalse {
+            cond: b,
             offset: 0,
         },
-        "gone",
+        "no",
     );
-    next(&mut a, players, j, pl, true);
-    a.jmp(Opcode::JNull { reg: pl, offset: 0 }, "pl");
-    fld(&mut a, pu, pl, p.player_user);
+    a.op(Opcode::Field {
+        dst: b,
+        obj: game,
+        field: p.game_auth,
+    });
     a.jmp(
-        Opcode::JNotEq {
-            a: pu,
-            b: uid,
+        Opcode::JFalse {
+            cond: b,
             offset: 0,
         },
-        "pl",
+        "no",
     );
-    fld(&mut a, opt, game, p.game_options.0);
+    a.op(Opcode::Field {
+        dst: b,
+        obj: game,
+        field: p.game_started,
+    });
+    a.jmp(
+        Opcode::JTrue {
+            cond: b,
+            offset: 0,
+        },
+        "no",
+    );
+    a.op(Opcode::Field {
+        dst: b,
+        obj: game,
+        field: p.game_reloading,
+    });
+    a.jmp(
+        Opcode::JTrue {
+            cond: b,
+            offset: 0,
+        },
+        "no",
+    );
+    a.op(Opcode::Field {
+        dst: host,
+        obj: game,
+        field: p.game_host.0,
+    });
+    a.jmp(
+        Opcode::JNull {
+            reg: host,
+            offset: 0,
+        },
+        "no",
+    );
+    a.op(Opcode::Field {
+        dst: st,
+        obj: game,
+        field: p.game_state.0,
+    });
+    a.jmp(
+        Opcode::JNull {
+            reg: st,
+            offset: 0,
+        },
+        "no",
+    );
+    a.op(Opcode::Field {
+        dst: opt,
+        obj: game,
+        field: p.game_options.0,
+    });
     a.jmp(
         Opcode::JNull {
             reg: opt,
             offset: 0,
         },
-        "force",
+        "no",
     );
-    fld(&mut a, multi, opt, p.opt_multi.0);
+    a.op(Opcode::Field {
+        dst: multi,
+        obj: opt,
+        field: p.opt_multi.0,
+    });
     a.jmp(
         Opcode::JNull {
             reg: multi,
             offset: 0,
         },
-        "force",
+        "no",
     );
-    fld(&mut a, rem, multi, p.multi_removed.0);
+    a.op(Opcode::Null { dst: nul });
+    a.op(Opcode::Call2 {
+        dst: v,
+        fun: removed,
+        arg0: game,
+        arg1: nul,
+    });
+    a.op(Opcode::Call1 {
+        dst: v,
+        fun: fix,
+        arg0: game,
+    });
+    a.op(Opcode::Call1 {
+        dst: b,
+        fun: all_ready,
+        arg0: game,
+    });
     a.jmp(
-        Opcode::JNull {
-            reg: rem,
+        Opcode::JTrue {
+            cond: b,
             offset: 0,
         },
-        "force",
+        "ok",
     );
+    a.op(Opcode::Float { dst: t0, ptr: f0 });
+    a.op(Opcode::SetGlobal {
+        global: g.since,
+        src: t0,
+    });
+    a.label("ok");
+    a.op(Opcode::Bool {
+        dst: b,
+        value: ValBool(true),
+    });
+    a.op(Opcode::Ret { ret: b });
+    a.label("no");
+    a.op(Opcode::Bool {
+        dst: b,
+        value: ValBool(false),
+    });
+    a.op(Opcode::Ret { ret: b });
+    push_fn(code, vec![p.game_t], p.bool_t, r.0, a.finish(), p.dbg_file)
+}
+
+/// readySkip(game, uid): replaces `appTime() < serverStartTime + 120` when
+/// `host.isConnected(p)` is false.
+/// Returns true to skip waiting for `uid`, false to keep waiting:
+///   - if any client in host.clients currently has `uid`: false (still connected)
+///   - if `uid` is in `seen_u`: true immediately (dropped after connecting)
+///   - if `since > 0 && sys_time() - since >= WAIT_ABSENT`: true (never connected)
+///   - otherwise: false.
+fn add_skip(code: &mut Bytecode, p: &Plan, g: &Globals) -> Result<RefFun> {
+    let cls_t = code.globals[p.cwt_cls.0];
+    let i0 = int_const(code, 0);
+    let f0 = float_const(code, 0.0);
+    let f_wait = float_const(code, WAIT_ABSENT);
+    let log_left = str_global(code, p.str_t, LOG_FORCED);
+    let log_absent = str_global(code, p.str_t, LOG_ABSENT);
+    let mut r = Regs(vec![p.game_t, p.str_t]);
+    let (game, uid) = (Reg(0), Reg(1));
+    let (ready_c, seen_u, logged, host, clients, i, len, raw, e) = (
+        r.r(p.arr_t),
+        r.r(p.arr_t),
+        r.r(p.arr_t),
+        r.r(p.game_host.1),
+        r.r(p.arr_t),
+        r.r(p.i32_t),
+        r.r(p.i32_t),
+        r.r(p.arr_raw.1),
+        r.r(p.dyn_t),
+    );
+    let (c, cls, cw, u, cuid, b, n, txt, v) = (
+        r.r(p.nc_t),
+        r.r(cls_t),
+        r.r(p.cwt_t),
+        r.r(p.user_t),
+        r.r(p.str_t),
+        r.r(p.bool_t),
+        r.r(p.i32_t),
+        r.r(p.str_t),
+        r.r(p.void_t),
+    );
+    let (since, now, dt, lim) = (r.r(p.f64_t), r.r(p.f64_t), r.r(p.f64_t), r.r(p.f64_t));
+    let mut a = Asm::new();
+    a.op(Opcode::GetGlobal {
+        dst: ready_c,
+        global: g.ready_c,
+    });
+    a.jmp(
+        Opcode::JNull {
+            reg: ready_c,
+            offset: 0,
+        },
+        "no",
+    );
+    a.jmp(
+        Opcode::JNull {
+            reg: uid,
+            offset: 0,
+        },
+        "no",
+    );
+    // Check if any currently-connected client has this UID (even before Join
+    // binds ownerObject).
+    a.op(Opcode::Field {
+        dst: host,
+        obj: game,
+        field: p.game_host.0,
+    });
+    a.jmp(
+        Opcode::JNull {
+            reg: host,
+            offset: 0,
+        },
+        "not_conn",
+    );
+    a.op(Opcode::Field {
+        dst: clients,
+        obj: host,
+        field: p.host_clients,
+    });
+    a.jmp(
+        Opcode::JNull {
+            reg: clients,
+            offset: 0,
+        },
+        "not_conn",
+    );
+    a.op(Opcode::GetGlobal {
+        dst: cls,
+        global: p.cwt_cls,
+    });
+    a.op(Opcode::Int { dst: i, ptr: i0 });
+    a.op(Opcode::Field {
+        dst: len,
+        obj: clients,
+        field: p.arr_len,
+    });
+    a.label("cloop");
+    a.op(Opcode::Label);
+    a.jmp(
+        Opcode::JSGte {
+            a: i,
+            b: len,
+            offset: 0,
+        },
+        "not_conn",
+    );
+    a.op(Opcode::Field {
+        dst: raw,
+        obj: clients,
+        field: p.arr_raw.0,
+    });
+    a.op(Opcode::GetArray {
+        dst: e,
+        array: raw,
+        index: i,
+    });
+    a.op(Opcode::Incr { dst: i });
+    a.op(Opcode::UnsafeCast { dst: c, src: e });
+    a.jmp(Opcode::JNull { reg: c, offset: 0 }, "cloop");
+    a.op(Opcode::Call2 {
+        dst: b,
+        fun: p.check,
+        arg0: cls,
+        arg1: c,
+    });
+    a.jmp(
+        Opcode::JFalse {
+            cond: b,
+            offset: 0,
+        },
+        "cloop",
+    );
+    a.op(Opcode::UnsafeCast { dst: cw, src: c });
+    a.op(Opcode::Call1 {
+        dst: u,
+        fun: p.get_user,
+        arg0: cw,
+    });
+    a.jmp(Opcode::JNull { reg: u, offset: 0 }, "cloop");
+    a.op(Opcode::Field {
+        dst: cuid,
+        obj: u,
+        field: p.user_id,
+    });
+    a.jmp(
+        Opcode::JNull {
+            reg: cuid,
+            offset: 0,
+        },
+        "cloop",
+    );
+    a.jmp(
+        Opcode::JEq {
+            a: cuid,
+            b: uid,
+            offset: 0,
+        },
+        "no",
+    );
+    a.jmp(Opcode::JAlways { offset: 0 }, "cloop");
+
+    // Not connected right now. If previously seen, skip immediately.
+    a.label("not_conn");
+    a.op(Opcode::GetGlobal {
+        dst: seen_u,
+        global: g.seen_u,
+    });
     a.op(Opcode::Call2 {
         dst: b,
         fun: p.contains,
-        arg0: rem,
+        arg0: seen_u,
         arg1: uid,
     });
-    a.jmp(Opcode::JTrue { cond: b, offset: 0 }, "gone");
-    // Count it through the vanilla handler, as if it had sent ReadyToStart.
-    a.label("force");
+    a.jmp(
+        Opcode::JFalse {
+            cond: b,
+            offset: 0,
+        },
+        "check_absent",
+    );
+    a.op(Opcode::GetGlobal {
+        dst: logged,
+        global: g.logged_left,
+    });
+    a.op(Opcode::Call2 {
+        dst: b,
+        fun: p.contains,
+        arg0: logged,
+        arg1: uid,
+    });
+    a.jmp(
+        Opcode::JTrue {
+            cond: b,
+            offset: 0,
+        },
+        "yes",
+    );
     a.op(Opcode::Call2 {
         dst: n,
         fun: p.push,
-        arg0: ready,
+        arg0: logged,
         arg1: uid,
     });
     a.op(Opcode::GetGlobal {
         dst: txt,
-        global: log,
+        global: log_left,
     });
     a.op(Opcode::Call2 {
         dst: txt,
@@ -1740,82 +2636,28 @@ fn add_tick(
         fun: p.println,
         arg0: txt,
     });
-    forced_ready(&mut a, c, "caught");
-    fld(&mut a, b, game, p.game_started);
-    a.jmp(Opcode::JTrue { cond: b, offset: 0 }, "end");
-    a.jmp(Opcode::JAlways { offset: 0 }, "gone");
+    a.jmp(Opcode::JAlways { offset: 0 }, "yes");
 
-    // 2b. Every connected client counted for WAIT_ABSENT s: a save player whose
-    // client never came (back) is counted too, through a counted client.
-    a.label("absent0");
-    fld(&mut a, cnt, game, p.game_ready);
-    a.jmp(
-        Opcode::JSGte {
-            a: zero,
-            b: cnt,
-            offset: 0,
-        },
-        "unsince",
-    );
-    a.op(Opcode::GetGlobal {
-        dst: ready_c,
-        global: g.ready_c,
-    });
-    a.jmp(
-        Opcode::JNull {
-            reg: ready_c,
-            offset: 0,
-        },
-        "unsince",
-    );
-    a.op(Opcode::Null { dst: sur });
-    a.op(Opcode::Int { dst: i, ptr: i0 });
-    a.loop_head("elig");
-    fld(&mut a, len, clients, p.arr_len);
-    a.jmp(
-        Opcode::JSGte {
-            a: i,
-            b: len,
-            offset: 0,
-        },
-        "elig_end",
-    );
-    next(&mut a, clients, i, c, true);
-    a.jmp(Opcode::JNull { reg: c, offset: 0 }, "elig");
-    a.op(Opcode::Call2 {
-        dst: b,
-        fun: p.contains,
-        arg0: ready_c,
-        arg1: c,
-    });
-    a.jmp(Opcode::JFalse { cond: b, offset: 0 }, "unsince");
-    a.op(Opcode::Mov { dst: sur, src: c });
-    a.jmp(Opcode::JAlways { offset: 0 }, "elig");
-    // no client at all (`sur` null): the only guests are gone, timed the same
-    a.label("elig_end");
-    a.op(Opcode::Call0 {
-        dst: now,
-        fun: p.sys_time,
-    });
+    // Never connected: wait until WAIT_ABSENT seconds after all connected
+    // clients became ready.
+    a.label("check_absent");
     a.op(Opcode::GetGlobal {
         dst: since,
         global: g.since,
     });
-    a.op(Opcode::Float { dst: dt, ptr: f0 });
+    a.op(Opcode::Float { dst: lim, ptr: f0 });
     a.jmp(
-        Opcode::JSLt {
-            a: dt,
-            b: since,
+        Opcode::JEq {
+            a: since,
+            b: lim,
             offset: 0,
         },
-        "timed",
+        "no",
     );
-    a.op(Opcode::SetGlobal {
-        global: g.since,
-        src: now,
+    a.op(Opcode::Call0 {
+        dst: now,
+        fun: p.sys_time,
     });
-    a.jmp(Opcode::JAlways { offset: 0 }, "replay");
-    a.label("timed");
     a.op(Opcode::Sub {
         dst: dt,
         a: now,
@@ -1831,128 +2673,30 @@ fn add_tick(
             b: lim,
             offset: 0,
         },
-        "replay",
+        "no",
     );
-    fld(&mut a, st, game, p.game_state.0);
-    a.jmp(Opcode::JNull { reg: st, offset: 0 }, "replay");
-    fld(&mut a, prox, st, p.state_players.0);
-    a.jmp(
-        Opcode::JNull {
-            reg: prox,
-            offset: 0,
-        },
-        "replay",
-    );
-    fld(&mut a, pa, prox, p.proxy_array.0);
-    a.op(Opcode::SafeCast {
-        dst: players,
-        src: pa,
+    a.op(Opcode::GetGlobal {
+        dst: logged,
+        global: g.logged_absent,
     });
-    a.jmp(
-        Opcode::JNull {
-            reg: players,
-            offset: 0,
-        },
-        "replay",
-    );
-    fld(&mut a, me, game, p.game_me.0);
-    fld(&mut a, ready0, game, p.game_ready);
-    a.op(Opcode::Int { dst: j, ptr: i0 });
-    a.loop_head("ab");
-    fld(&mut a, len, players, p.arr_len);
-    a.jmp(
-        Opcode::JSGte {
-            a: j,
-            b: len,
-            offset: 0,
-        },
-        "ab_end",
-    );
-    next(&mut a, players, j, pl, true);
-    a.jmp(Opcode::JNull { reg: pl, offset: 0 }, "ab");
-    fld(&mut a, pu, pl, p.player_user);
-    a.jmp(Opcode::JNull { reg: pu, offset: 0 }, "ab");
-    // the host itself
-    a.jmp(Opcode::JNull { reg: me, offset: 0 }, "notme");
-    fld(&mut a, uid2, me, p.player_user);
-    a.jmp(
-        Opcode::JEq {
-            a: uid2,
-            b: pu,
-            offset: 0,
-        },
-        "ab",
-    );
-    a.label("notme");
     a.op(Opcode::Call2 {
         dst: b,
         fun: p.contains,
-        arg0: ready,
-        arg1: pu,
+        arg0: logged,
+        arg1: uid,
     });
-    a.jmp(Opcode::JTrue { cond: b, offset: 0 }, "ab");
-    fld(&mut a, opt, game, p.game_options.0);
     a.jmp(
-        Opcode::JNull {
-            reg: opt,
+        Opcode::JTrue {
+            cond: b,
             offset: 0,
         },
-        "conn",
+        "yes",
     );
-    fld(&mut a, multi, opt, p.opt_multi.0);
-    a.jmp(
-        Opcode::JNull {
-            reg: multi,
-            offset: 0,
-        },
-        "conn",
-    );
-    fld(&mut a, rem, multi, p.multi_removed.0);
-    a.jmp(
-        Opcode::JNull {
-            reg: rem,
-            offset: 0,
-        },
-        "conn",
-    );
-    a.op(Opcode::Call2 {
-        dst: b,
-        fun: p.contains,
-        arg0: rem,
-        arg1: pu,
-    });
-    a.jmp(Opcode::JTrue { cond: b, offset: 0 }, "ab");
-    // connected (still syncing, or under a client the count skipped): not absent
-    a.label("conn");
-    a.op(Opcode::Int { dst: i, ptr: i0 });
-    a.loop_head("ac");
-    fld(&mut a, len, clients, p.arr_len);
-    a.jmp(
-        Opcode::JSGte {
-            a: i,
-            b: len,
-            offset: 0,
-        },
-        "absent",
-    );
-    next(&mut a, clients, i, c2, true);
-    a.jmp(Opcode::JNull { reg: c2, offset: 0 }, "ac");
-    user_of(&mut a, c2, uid2, "ac");
-    a.jmp(
-        Opcode::JNotEq {
-            a: uid2,
-            b: pu,
-            offset: 0,
-        },
-        "ac",
-    );
-    a.jmp(Opcode::JAlways { offset: 0 }, "ab");
-    a.label("absent");
     a.op(Opcode::Call2 {
         dst: n,
         fun: p.push,
-        arg0: ready,
-        arg1: pu,
+        arg0: logged,
+        arg1: uid,
     });
     a.op(Opcode::GetGlobal {
         dst: txt,
@@ -1962,119 +2706,249 @@ fn add_tick(
         dst: txt,
         fun: p.str_add,
         arg0: txt,
-        arg1: pu,
+        arg1: uid,
     });
     a.op(Opcode::Call1 {
         dst: v,
         fun: p.println,
         arg0: txt,
+    });
+
+    a.label("yes");
+    a.op(Opcode::Bool {
+        dst: b,
+        value: ValBool(true),
+    });
+    a.op(Opcode::Ret { ret: b });
+    a.label("no");
+    a.op(Opcode::Bool {
+        dst: b,
+        value: ValBool(false),
+    });
+    a.op(Opcode::Ret { ret: b });
+    push_fn(
+        code,
+        vec![p.game_t, p.str_t],
+        p.bool_t,
+        r.0,
+        a.finish(),
+        p.dbg_file,
+    )
+}
+
+/// readyHold(game): true (hold gameplayStart) while any newest ClientWT per UID
+/// in host.clients has not finished Join yet. Logs hold / release transitions once.
+fn add_hold(code: &mut Bytecode, p: &Plan, g: &Globals, is_latest: RefFun) -> Result<RefFun> {
+    let cls_t = code.globals[p.cwt_cls.0];
+    let i0 = int_const(code, 0);
+    let log_hold = str_global(code, p.str_t, LOG_HOLD);
+    let log_replay = str_global(code, p.str_t, LOG_REPLAY);
+    let mut r = Regs(vec![p.game_t]);
+    let game = Reg(0);
+    let (b, host, clients, synced, i, len, raw, e) = (
+        r.r(p.bool_t),
+        r.r(p.game_host.1),
+        r.r(p.arr_t),
+        r.r(p.arr_t),
+        r.r(p.i32_t),
+        r.r(p.i32_t),
+        r.r(p.arr_raw.1),
+        r.r(p.dyn_t),
+    );
+    let (c, cls, cw, u, uid, txt, v) = (
+        r.r(p.nc_t),
+        r.r(cls_t),
+        r.r(p.cwt_t),
+        r.r(p.user_t),
+        r.r(p.str_t),
+        r.r(p.str_t),
+        r.r(p.void_t),
+    );
+    let mut a = Asm::new();
+    a.op(Opcode::GetGlobal {
+        dst: synced,
+        global: g.synced,
     });
     a.jmp(
         Opcode::JNull {
-            reg: sur,
+            reg: synced,
             offset: 0,
         },
-        "alone",
+        "go",
     );
-    fld(&mut a, cnt0, game, p.game_ready);
-    forced_ready(&mut a, sur, "caught3");
-    fld(&mut a, b, game, p.game_started);
-    a.jmp(Opcode::JTrue { cond: b, offset: 0 }, "end");
-    fld(&mut a, cnt, game, p.game_ready);
+    a.op(Opcode::Field {
+        dst: host,
+        obj: game,
+        field: p.game_host.0,
+    });
     a.jmp(
-        Opcode::JNotEq {
-            a: cnt,
-            b: cnt0,
+        Opcode::JNull {
+            reg: host,
             offset: 0,
         },
-        "ab",
+        "go",
     );
-    // the count did not take it: uncount, say so, try again after WAIT_ABSENT
+    a.op(Opcode::Field {
+        dst: clients,
+        obj: host,
+        field: p.host_clients,
+    });
+    a.jmp(
+        Opcode::JNull {
+            reg: clients,
+            offset: 0,
+        },
+        "go",
+    );
+    a.op(Opcode::GetGlobal {
+        dst: cls,
+        global: p.cwt_cls,
+    });
+    a.op(Opcode::Int { dst: i, ptr: i0 });
+    a.op(Opcode::Field {
+        dst: len,
+        obj: clients,
+        field: p.arr_len,
+    });
+    a.label("loop");
+    a.op(Opcode::Label);
+    a.jmp(
+        Opcode::JSGte {
+            a: i,
+            b: len,
+            offset: 0,
+        },
+        "go",
+    );
+    a.op(Opcode::Field {
+        dst: raw,
+        obj: clients,
+        field: p.arr_raw.0,
+    });
+    a.op(Opcode::GetArray {
+        dst: e,
+        array: raw,
+        index: i,
+    });
+    a.op(Opcode::Incr { dst: i });
+    a.op(Opcode::UnsafeCast { dst: c, src: e });
+    a.jmp(Opcode::JNull { reg: c, offset: 0 }, "loop");
     a.op(Opcode::Call2 {
         dst: b,
-        fun: p.remove,
-        arg0: ready,
-        arg1: pu,
+        fun: p.check,
+        arg0: cls,
+        arg1: c,
+    });
+    a.jmp(
+        Opcode::JFalse {
+            cond: b,
+            offset: 0,
+        },
+        "loop",
+    );
+    a.op(Opcode::UnsafeCast { dst: cw, src: c });
+    a.op(Opcode::Call1 {
+        dst: u,
+        fun: p.get_user,
+        arg0: cw,
+    });
+    a.jmp(Opcode::JNull { reg: u, offset: 0 }, "loop");
+    a.op(Opcode::Field {
+        dst: uid,
+        obj: u,
+        field: p.user_id,
+    });
+    a.jmp(
+        Opcode::JNull {
+            reg: uid,
+            offset: 0,
+        },
+        "loop",
+    );
+    a.op(Opcode::Call3 {
+        dst: b,
+        fun: is_latest,
+        arg0: clients,
+        arg1: i,
+        arg2: uid,
+    });
+    a.jmp(
+        Opcode::JFalse {
+            cond: b,
+            offset: 0,
+        },
+        "loop",
+    );
+    a.op(Opcode::Call2 {
+        dst: b,
+        fun: p.contains,
+        arg0: synced,
+        arg1: c,
+    });
+    a.jmp(
+        Opcode::JFalse {
+            cond: b,
+            offset: 0,
+        },
+        "hold",
+    );
+    a.jmp(Opcode::JAlways { offset: 0 }, "loop");
+
+    a.label("hold");
+    a.op(Opcode::GetGlobal {
+        dst: b,
+        global: g.held_logged,
+    });
+    a.jmp(
+        Opcode::JTrue {
+            cond: b,
+            offset: 0,
+        },
+        "ret_hold",
+    );
+    a.op(Opcode::Bool {
+        dst: b,
+        value: ValBool(true),
+    });
+    a.op(Opcode::SetGlobal {
+        global: g.held_logged,
+        src: b,
     });
     a.op(Opcode::GetGlobal {
         dst: txt,
-        global: log_absent_fail,
-    });
-    a.op(Opcode::Call2 {
-        dst: txt,
-        fun: p.str_add,
-        arg0: txt,
-        arg1: pu,
+        global: log_hold,
     });
     a.op(Opcode::Call1 {
         dst: v,
         fun: p.println,
         arg0: txt,
     });
-    a.op(Opcode::SetGlobal {
-        global: g.since,
-        src: now,
-    });
-    a.jmp(Opcode::JAlways { offset: 0 }, "replay");
-    // No client to run the handler for (it logs client.get_user() first): count
-    // the absent player here, and once all are counted start as the handler
-    // does (its broadcast has no client to reach).
-    a.label("alone");
-    fld(&mut a, cnt, game, p.game_ready);
-    a.op(Opcode::Incr { dst: cnt });
-    a.op(Opcode::SetField {
-        obj: game,
-        field: p.game_ready,
-        src: cnt,
-    });
-    a.jmp(Opcode::JAlways { offset: 0 }, "ab");
-    a.label("ab_end");
-    a.jmp(
-        Opcode::JNotNull {
-            reg: sur,
-            offset: 0,
-        },
-        "replay",
-    );
-    fld(&mut a, cnt, game, p.game_ready);
-    a.jmp(
-        Opcode::JSGte {
-            a: ready0,
-            b: cnt,
-            offset: 0,
-        },
-        "replay",
-    );
-    a.op(Opcode::Call1 {
-        dst: v,
-        fun: p.gp_start,
-        arg0: game,
-    });
-    a.jmp(Opcode::JAlways { offset: 0 }, "end");
-    a.label("unsince");
-    a.op(Opcode::Float { dst: dt, ptr: f0 });
-    a.op(Opcode::SetGlobal {
-        global: g.since,
-        src: dt,
-    });
-
-    // 3. A held start with no connected client left unsynced: replay it.
-    a.label("replay");
-    a.op(Opcode::GetGlobal {
-        dst: c,
-        global: g.held,
-    });
-    a.jmp(Opcode::JNull { reg: c, offset: 0 }, "end");
-    a.op(Opcode::Call1 {
+    a.label("ret_hold");
+    a.op(Opcode::Bool {
         dst: b,
-        fun: waiting,
-        arg0: game,
+        value: ValBool(true),
     });
-    a.jmp(Opcode::JTrue { cond: b, offset: 0 }, "end");
-    a.op(Opcode::Null { dst: c2 });
+    a.op(Opcode::Ret { ret: b });
+
+    a.label("go");
+    a.op(Opcode::GetGlobal {
+        dst: b,
+        global: g.held_logged,
+    });
+    a.jmp(
+        Opcode::JFalse {
+            cond: b,
+            offset: 0,
+        },
+        "ret_go",
+    );
+    a.op(Opcode::Bool {
+        dst: b,
+        value: ValBool(false),
+    });
     a.op(Opcode::SetGlobal {
-        global: g.held,
-        src: c2,
+        global: g.held_logged,
+        src: b,
     });
     a.op(Opcode::GetGlobal {
         dst: txt,
@@ -2085,7 +2959,209 @@ fn add_tick(
         fun: p.println,
         arg0: txt,
     });
-    forced_ready(&mut a, c, "caught2");
+    a.label("ret_go");
+    a.op(Opcode::Bool {
+        dst: b,
+        value: ValBool(false),
+    });
+    a.op(Opcode::Ret { ret: b });
+    push_fn(code, vec![p.game_t], p.bool_t, r.0, a.finish(), p.dbg_file)
+}
+
+/// readyTick(game): runs at Game.update op 0.
+/// Keeps `playersRemoved` synced (or forgets it in solo), observes connected
+/// clients even before Game.start() finishes, advances the `since` grace timer
+/// once every connected client is synced and ready, and calls checkPlayersReady.
+fn add_tick(
+    code: &mut Bytecode,
+    p: &Plan,
+    g: &Globals,
+    fix: RefFun,
+    removed: RefFun,
+    all_ready: RefFun,
+) -> Result<RefFun> {
+    let f0 = float_const(code, 0.0);
+    let mut r = Regs(vec![p.game_t]);
+    let game = Reg(0);
+    let (ready_c, b, host, st, opt, multi, nul, since, t0, v) = (
+        r.r(p.arr_t),
+        r.r(p.bool_t),
+        r.r(p.game_host.1),
+        r.r(p.game_state.1),
+        r.r(p.game_options.1),
+        r.r(p.opt_multi.1),
+        r.r(p.str_t),
+        r.r(p.f64_t),
+        r.r(p.f64_t),
+        r.r(p.void_t),
+    );
+    let mut a = Asm::new();
+    a.op(Opcode::Null { dst: nul });
+    a.op(Opcode::Call2 {
+        dst: v,
+        fun: removed,
+        arg0: game,
+        arg1: nul,
+    });
+    a.op(Opcode::GetGlobal {
+        dst: ready_c,
+        global: g.ready_c,
+    });
+    a.jmp(
+        Opcode::JNull {
+            reg: ready_c,
+            offset: 0,
+        },
+        "end",
+    );
+    a.op(Opcode::Field {
+        dst: b,
+        obj: game,
+        field: p.game_auth,
+    });
+    a.jmp(
+        Opcode::JFalse {
+            cond: b,
+            offset: 0,
+        },
+        "end",
+    );
+    a.op(Opcode::Field {
+        dst: b,
+        obj: game,
+        field: p.game_started,
+    });
+    a.jmp(
+        Opcode::JTrue {
+            cond: b,
+            offset: 0,
+        },
+        "end",
+    );
+    a.op(Opcode::Field {
+        dst: b,
+        obj: game,
+        field: p.game_reloading,
+    });
+    a.jmp(
+        Opcode::JTrue {
+            cond: b,
+            offset: 0,
+        },
+        "end",
+    );
+    a.op(Opcode::Field {
+        dst: host,
+        obj: game,
+        field: p.game_host.0,
+    });
+    a.jmp(
+        Opcode::JNull {
+            reg: host,
+            offset: 0,
+        },
+        "end",
+    );
+    // Observe clients and clear stale playersReady even before Game.start() returns.
+    a.op(Opcode::Call1 {
+        dst: v,
+        fun: fix,
+        arg0: game,
+    });
+    a.op(Opcode::GetGlobal {
+        dst: b,
+        global: g.host_ready,
+    });
+    a.jmp(
+        Opcode::JFalse {
+            cond: b,
+            offset: 0,
+        },
+        "end",
+    );
+    a.op(Opcode::Field {
+        dst: st,
+        obj: game,
+        field: p.game_state.0,
+    });
+    a.jmp(
+        Opcode::JNull {
+            reg: st,
+            offset: 0,
+        },
+        "end",
+    );
+    a.op(Opcode::Field {
+        dst: opt,
+        obj: game,
+        field: p.game_options.0,
+    });
+    a.jmp(
+        Opcode::JNull {
+            reg: opt,
+            offset: 0,
+        },
+        "end",
+    );
+    a.op(Opcode::Field {
+        dst: multi,
+        obj: opt,
+        field: p.opt_multi.0,
+    });
+    a.jmp(
+        Opcode::JNull {
+            reg: multi,
+            offset: 0,
+        },
+        "end",
+    );
+    // Maintain the grace timer for save players who never connected.
+    a.op(Opcode::Call1 {
+        dst: b,
+        fun: all_ready,
+        arg0: game,
+    });
+    a.jmp(
+        Opcode::JFalse {
+            cond: b,
+            offset: 0,
+        },
+        "clear_since",
+    );
+    a.op(Opcode::GetGlobal {
+        dst: since,
+        global: g.since,
+    });
+    a.op(Opcode::Float { dst: t0, ptr: f0 });
+    a.jmp(
+        Opcode::JNotEq {
+            a: since,
+            b: t0,
+            offset: 0,
+        },
+        "do_check",
+    );
+    a.op(Opcode::Call0 {
+        dst: since,
+        fun: p.sys_time,
+    });
+    a.op(Opcode::SetGlobal {
+        global: g.since,
+        src: since,
+    });
+    a.jmp(Opcode::JAlways { offset: 0 }, "do_check");
+    a.label("clear_since");
+    a.op(Opcode::Float { dst: t0, ptr: f0 });
+    a.op(Opcode::SetGlobal {
+        global: g.since,
+        src: t0,
+    });
+    a.label("do_check");
+    a.op(Opcode::Call1 {
+        dst: v,
+        fun: p.check_ready,
+        arg0: game,
+    });
     a.label("end");
     a.op(Opcode::Ret { ret: v });
     push_fn(code, vec![p.game_t], p.void_t, r.0, a.finish(), p.dbg_file)
@@ -2097,34 +3173,89 @@ fn apply(code: &mut Bytecode, p: Plan) -> Result<()> {
         RefGlobal(code.globals.len() - 1)
     };
     let g = Globals {
-        seen_c: global(p.arr_t),
         seen_u: global(p.arr_t),
-        ready: global(p.arr_t),
         ready_c: global(p.arr_t),
         synced: global(p.arr_t),
-        forced: global(p.bool_t),
-        held: global(p.nc_t),
+        logged_left: global(p.arr_t),
+        logged_absent: global(p.arr_t),
+        host_ready: global(p.bool_t),
+        held_logged: global(p.bool_t),
         removed: global(p.arr_t),
+        removed_reload: global(p.bool_t),
         since: global(p.f64_t),
     };
-    let handler = code.functions[p.join_fi].findex;
     // Appended in this order (the tests' `k` indices).
-    let fix = add_fix(code, &p, &g)?;
+    let is_latest = add_is_latest(code, &p)?;
+    let fix = add_fix(code, &p, &g, is_latest)?;
     let reset = add_reset(code, &p, &g)?;
+    let copy_removed = add_copy_removed(code, &p, &g)?;
+    let on_dispose = add_on_dispose(code, &p, &g)?;
     let removed = add_removed(code, &p, &g)?;
+    let host_loaded = add_host_loaded(code, &p, &g, removed)?;
+    let all_ready = add_all_ready(code, &p, &g, is_latest)?;
     let mark = add_mark(code, &p, &g, fix, removed)?;
-    let waiting = add_waiting(code, &p, &g)?;
-    let tick = add_tick(code, &p, &g, handler, fix, waiting, removed)?;
-    let hold = add_hold(code, &p, &g, waiting)?;
+    let prep = add_prep(code, &p, &g, fix, removed, all_ready)?;
+    let skip = add_skip(code, &p, &g)?;
+    let hold = add_hold(code, &p, &g, is_latest)?;
+    let tick = add_tick(code, &p, &g, fix, removed, all_ready)?;
     let joined = add_joined(code, &p, &g)?;
-    let send_to = add_send_to(code, &p, &g)?;
+    let send_to = add_send_to(code, &p, &g, is_latest)?;
 
-    // Game.startServer: readyReset().
+    // 0a. Game.gameOver backup restart: copy playersRemoved onto rebuilt multi.
+    let f = &mut code.functions[p.gameover_fi];
+    f.regs.push(p.void_t);
+    let v = Reg((f.regs.len() - 1) as u32);
+    insert_ops(
+        f,
+        p.gameover_at,
+        vec![Opcode::Call2 {
+            dst: v,
+            fun: copy_removed,
+            arg0: p.gameover_game,
+            arg1: p.gameover_multi,
+        }],
+    );
+
+    // 0b. Game.dispose: readyOnDispose(this) at op 0.
+    let f = &mut code.functions[p.dispose_fi];
+    f.regs.push(p.void_t);
+    let v = Reg((f.regs.len() - 1) as u32);
+    insert_ops(
+        f,
+        0,
+        vec![Opcode::Call1 {
+            dst: v,
+            fun: on_dispose,
+            arg0: Reg(0),
+        }],
+    );
+
+    // 1. Game.startServer: readyReset() at op 0.
     let f = &mut code.functions[p.start_fi];
     f.regs.push(p.void_t);
     let v = Reg((f.regs.len() - 1) as u32);
     insert_ops(f, 0, vec![Opcode::Call0 { dst: v, fun: reset }]);
-    // Game.update: readyTick(this).
+
+    // 2. startServer callback: route `playerCount == 1` through checkPlayersReady,
+    //    and mark host_ready right after Game.start().
+    let f = &mut code.functions[p.cb_fi];
+    match &mut f.ops[p.cb_gp_at] {
+        Opcode::Call1 { fun, .. } => *fun = p.check_ready,
+        _ => bail!("startServer callback: gameplayStart call moved"),
+    }
+    f.regs.push(p.void_t);
+    let v = Reg((f.regs.len() - 1) as u32);
+    insert_ops(
+        f,
+        p.cb_after_start,
+        vec![Opcode::Call1 {
+            dst: v,
+            fun: host_loaded,
+            arg0: Reg(0),
+        }],
+    );
+
+    // 3. Game.update: readyTick(this) at op 0.
     let f = &mut code.functions[p.update_fi];
     f.regs.push(p.void_t);
     let v = Reg((f.regs.len() - 1) as u32);
@@ -2137,41 +3268,14 @@ fn apply(code: &mut Bytecode, p: Plan) -> Result<()> {
             arg0: Reg(0),
         }],
     );
-    // The message handler, last site first so the earlier indices hold.
+
+    // 4. host.onMessage: highest index first so earlier indices stay valid.
     let f = &mut code.functions[p.join_fi];
     f.regs.push(p.bool_t);
     let b = Reg((f.regs.len() - 1) as u32);
     f.regs.push(p.void_t);
     let v = Reg((f.regs.len() - 1) as u32);
-    // The broadcast: if (!readySendTo(c)) continue (skip GetGlobal + send).
-    insert_ops(
-        f,
-        p.send_at,
-        vec![
-            Opcode::Call1 {
-                dst: b,
-                fun: send_to,
-                arg0: p.send_c,
-            },
-            Opcode::JFalse { cond: b, offset: 2 },
-        ],
-    );
-    // The start: if (readyHold(this, client)) return.
-    insert_ops(
-        f,
-        p.start_at,
-        vec![
-            Opcode::Call2 {
-                dst: b,
-                fun: hold,
-                arg0: Reg(0),
-                arg1: Reg(1),
-            },
-            Opcode::JFalse { cond: b, offset: 1 },
-            Opcode::Ret { ret: v },
-        ],
-    );
-    // The counting branch: if (!readyMark(this, client)) return.
+    // ReadyToStart counting branch: if (!readyMark(this, client)) return.
     let head = vec![
         Opcode::Call2 {
             dst: b,
@@ -2184,25 +3288,92 @@ fn apply(code: &mut Bytecode, p: Plan) -> Result<()> {
     ];
     let n = head.len() as i32;
     insert_ops(f, p.branch_at, head);
-    // insert_ops moved the branch entry past the new head; point it back.
     let Opcode::JFalse { offset, .. } = &mut f.ops[p.branch_jump] else {
         bail!("the hasGameplayStarted test moved");
     };
     *offset -= n;
-    // The Join case: readyJoined(client); the switch enters it at the call.
+    // Join case: readyJoined(client) right after sendMessage(SyncDone).
     insert_ops(
         f,
-        p.join_at,
+        p.join_done_at,
         vec![Opcode::Call1 {
             dst: v,
             fun: joined,
             arg0: Reg(1),
         }],
     );
-    let Opcode::Switch { offsets, .. } = &mut f.ops[p.switch_at] else {
-        bail!("the message switch moved");
+
+    // 5. Game.checkPlayersReady: highest index first.
+    let f = &mut code.functions[p.check_fi];
+    f.regs.push(p.bool_t);
+    let b = Reg((f.regs.len() - 1) as u32);
+    f.regs.push(p.void_t);
+    let v = Reg((f.regs.len() - 1) as u32);
+    f.regs.push(p.str_t);
+    let u = Reg((f.regs.len() - 1) as u32);
+    // Broadcast loop: if (!readySendTo(this, c)) continue (skip NullCheck + GetGlobal + Call2).
+    insert_ops(
+        f,
+        p.check_send_at,
+        vec![
+            Opcode::Call2 {
+                dst: b,
+                fun: send_to,
+                arg0: Reg(0),
+                arg1: p.check_send_c,
+            },
+            Opcode::JFalse { cond: b, offset: 3 },
+        ],
+    );
+    // Before gameplayStart: if (readyHold(this)) return.
+    let hold_ops = vec![
+        Opcode::Call1 {
+            dst: b,
+            fun: hold,
+            arg0: Reg(0),
+        },
+        Opcode::JFalse { cond: b, offset: 1 },
+        Opcode::Ret { ret: v },
+    ];
+    let hn = hold_ops.len() as i32;
+    insert_ops(f, p.check_start_at, hold_ops);
+    let Opcode::JSGte { offset, .. } = &mut f.ops[p.check_loop_exit] else {
+        bail!("Game.checkPlayersReady: loop exit jump moved");
     };
-    offsets[0] -= 1;
+    *offset -= hn;
+    // Replace the 5-op `appTime() < serverStartTime + 120` test in place.
+    let t = p.check_timeout_at;
+    f.ops[t] = Opcode::NullCheck {
+        reg: p.check_player_reg,
+    };
+    f.ops[t + 1] = Opcode::Field {
+        dst: u,
+        obj: p.check_player_reg,
+        field: p.player_user,
+    };
+    f.ops[t + 2] = Opcode::Call2 {
+        dst: b,
+        fun: skip,
+        arg0: Reg(0),
+        arg1: u,
+    };
+    f.ops[t + 3] = Opcode::JTrue { cond: b, offset: 2 };
+    f.ops[t + 4] = Opcode::Nop;
+    // Entry guard: if (!readyPrep(this)) return.
+    insert_ops(
+        f,
+        0,
+        vec![
+            Opcode::Call1 {
+                dst: b,
+                fun: prep,
+                arg0: Reg(0),
+            },
+            Opcode::JTrue { cond: b, offset: 1 },
+            Opcode::Ret { ret: v },
+        ],
+    );
+
     eprintln!(
         "patched ready start: a co-op load stops waiting for a player who left before ReadyToStart, \
          and starts no one who has not joined"
@@ -2221,7 +3392,15 @@ pub(crate) fn patch_ready_start(code: &mut Bytecode) {
         }
     };
     let snap = Snap::take(code);
-    let touched = [p.start_fi, p.update_fi, p.join_fi];
+    let touched = [
+        p.gameover_fi,
+        p.dispose_fi,
+        p.start_fi,
+        p.cb_fi,
+        p.update_fi,
+        p.join_fi,
+        p.check_fi,
+    ];
     let saved: Vec<Function> = touched.iter().map(|&i| code.functions[i].clone()).collect();
     if let Err(e) = apply(code, p) {
         snap.restore(code);
@@ -2240,38 +3419,33 @@ mod tests {
 
     /// The new functions, in the order `apply` appends them.
     mod k {
-        pub(super) const RESET: usize = 1;
-        pub(super) const TICK: usize = 5;
-        pub(super) const JOINED: usize = 7;
-        pub(super) const COUNT: usize = 9;
+        pub(super) const RESET: usize = 2;
+        pub(super) const COPY_REMOVED: usize = 3;
+        pub(super) const ON_DISPOSE: usize = 4;
+        pub(super) const HOST_LOADED: usize = 6;
+        pub(super) const TICK: usize = 12;
+        pub(super) const JOINED: usize = 13;
+        pub(super) const COUNT: usize = 15;
     }
 
     /// Patches a copy of the installed game (skipped when absent): only
-    /// startServer, Game.update and the message handler change, the new
-    /// functions are well typed, the image round-trips, and a second pass
-    /// changes nothing.
+    /// gameOver restart, Game.dispose, startServer, its callback, Game.update,
+    /// host.onMessage and checkPlayersReady change, the new functions are well
+    /// typed, the image round-trips, and a second pass changes nothing.
     #[test]
     fn patches_installed_game() {
         let Some(image) = game() else { return };
         let orig = read(&image);
         let p = plan(&orig).expect("plan");
-        let (start_fi, update_fi, join_fi, branch_jump) =
-            (p.start_fi, p.update_fi, p.join_fi, p.branch_jump);
-        // Handler insertions (original index, length), ascending.
-        let sites = [
-            (p.join_at, 1),
-            (p.branch_at, 3),
-            (p.start_at, 3),
-            (p.send_at, 2),
+        let touched = [
+            p.gameover_fi,
+            p.dispose_fi,
+            p.start_fi,
+            p.cb_fi,
+            p.update_fi,
+            p.join_fi,
+            p.check_fi,
         ];
-        let m = |t: usize| {
-            t + sites
-                .iter()
-                .filter(|s| s.0 <= t)
-                .map(|s| s.1)
-                .sum::<usize>()
-        };
-        let at = |t: usize| t + sites.iter().filter(|s| s.0 < t).map(|s| s.1).sum::<usize>();
         let mut code = read(&image);
         patch_ready_start(&mut code);
         let patched = write(&code);
@@ -2279,64 +3453,48 @@ mod tests {
         let nf = orig.functions.len();
         assert_eq!(back.functions.len(), nf + k::COUNT);
         for (i, (a, b)) in orig.functions.iter().zip(&back.functions).enumerate() {
-            let same = format!("{:?}", a.ops) == format!("{:?}", b.ops) && a.regs == b.regs;
-            let touched = [start_fi, update_fi, join_fi].contains(&i);
-            assert_eq!(same, !touched, "function #{i} (fn@{})", a.findex.0);
+            assert_eq!(same(a, b), !touched.contains(&i), "function #{i}");
         }
-        for k in 0..k::COUNT {
-            let f = &back.functions[nf + k];
+        for i in nf..back.functions.len() {
+            let f = &back.functions[i];
             check_types(&back, f, 0..f.ops.len());
             check_flow(f);
         }
-        for fi in [start_fi, update_fi] {
-            shifted(&orig.functions[fi], &back.functions[fi], 0, 1);
-            check_types(&back, &back.functions[fi], 0..1);
+        for &fi in &touched {
+            let b = &back.functions[fi];
+            check_types(&back, b, 0..b.ops.len());
+            check_flow(b);
         }
-        let (a, b) = (&orig.functions[join_fi], &back.functions[join_fi]);
-        assert_eq!(b.ops.len(), a.ops.len() + 9);
-        for &(s, n) in &sites {
-            check_types(&back, b, at(s)..at(s) + n);
-        }
-        check_flow(b);
-        // Every original op kept; the hasGameplayStarted test and the Join
-        // case enter their new heads, the start and the send fall into theirs.
-        for i in 0..a.ops.len() {
-            let want: Vec<usize> = if i == branch_jump {
-                vec![at(p.branch_at)]
-            } else if i == p.switch_at {
-                let mut t: Vec<usize> = jump_targets(a, i).into_iter().map(m).collect();
-                t[0] = at(p.join_at);
-                t
-            } else {
-                jump_targets(a, i).into_iter().map(m).collect()
-            };
-            assert_eq!(jump_targets(b, m(i)), want, "op {i}");
-        }
-        // The send skip lands on the loop's back jump.
-        assert_eq!(
-            jump_targets(b, at(p.send_at) + 1),
-            [m(p.send_at) + 2],
-            "send skip"
+        shifted(&orig.functions[p.start_fi], &back.functions[p.start_fi], 0, 1);
+        shifted(
+            &orig.functions[p.update_fi],
+            &back.functions[p.update_fi],
+            0,
+            1,
         );
-        for s in [p.branch_at, p.start_at] {
-            assert!(matches!(
-                b.ops[at(s)],
-                Opcode::Call2 {
-                    arg0: Reg(0),
-                    arg1: Reg(1),
-                    ..
-                }
-            ));
-        }
-
+        // The JFalse on hasGameplayStarted enters the new readyMark head.
+        let hj = &back.functions[p.join_fi];
+        assert_eq!(
+            jump_targets(hj, p.branch_jump + 1),
+            [p.branch_at + 1],
+            "hasGameplayStarted JFalse must target readyMark"
+        );
+        // checkPlayersReady's loop exit enters readyHold, not gameplayStart.
+        let ch = &back.functions[p.check_fi];
+        assert_eq!(
+            jump_targets(ch, p.check_loop_exit + 3),
+            [p.check_start_at + 3],
+            "roster loop exit must target readyHold"
+        );
+        // A second pass is refused and changes nothing.
         let mut again = read(&patched);
         assert!(plan(&again).is_err());
         patch_ready_start(&mut again);
         assert!(write(&again) == patched);
     }
 
-    /// The broadcast filtered must send the late joiner's ReadyToStart with
-    /// the late joiner's send: another message global or call is refused.
+    /// A changed broadcast loop in checkPlayersReady is refused rather than
+    /// mispatched.
     #[test]
     fn refuses_another_broadcast() {
         let Some(image) = game() else { return };
@@ -2344,8 +3502,8 @@ mod tests {
         let p = plan(&orig).expect("plan");
         for k in 0..2 {
             let mut code = read(&image);
-            let f = &mut code.functions[p.join_fi];
-            match &mut f.ops[p.send_at + k] {
+            let f = &mut code.functions[p.check_fi];
+            match &mut f.ops[p.check_send_at + 1 + k] {
                 Opcode::GetGlobal { global, .. } if k == 0 => global.0 += 1,
                 Opcode::Call2 { fun, .. } if k == 1 => fun.0 += 1,
                 o => panic!("unexpected {o:?}"),
@@ -2376,7 +3534,8 @@ mod tests {
         Send(usize),
     }
 
-    /// Executes the real handler and the new functions on a toy heap.
+    /// Executes the real handler, checkPlayersReady, and the new functions on a
+    /// toy heap.
     struct Sim<'a> {
         code: &'a Bytecode,
         p: &'a Plan,
@@ -2385,17 +3544,29 @@ mod tests {
         heap: Vec<H>,
         globals: HashMap<usize, V>,
         users: HashMap<usize, usize>,
+        /// Client -> bound ent.BasePlayer (simulates hxbit ownerObject).
+        owners: HashMap<usize, usize>,
         events: Vec<Ev>,
         game: usize,
         clients: usize,
         players: usize,
         removed: usize,
-        /// Sys.time()
+        ready_arr: usize,
+        /// Sys.time() / appTime()
         now: f64,
+        /// Game.serverStartTime field
+        server_start_f: RefField,
+        is_connected_fn: RefFun,
     }
 
     impl<'a> Sim<'a> {
         fn new(code: &'a Bytecode, p: &'a Plan, players: &[&str], nf: Option<usize>) -> Self {
+            let game_me_f = field(code, p.game_t, "me").unwrap().0;
+            let (state_players_f, state_players_t) = field(code, p.game_state.1, "players").unwrap();
+            let proxy_array_f = field(code, state_players_t, "array").unwrap().0;
+            let server_start_f = field(code, p.game_t, "serverStartTime").unwrap().0;
+            let nh_t = obj_type(code, "hxbit.NetworkHost").unwrap();
+            let is_connected_fn = method(code, nh_t, "isConnected").unwrap().findex;
             let mut s = Sim {
                 code,
                 p,
@@ -2403,12 +3574,16 @@ mod tests {
                 heap: vec![],
                 globals: HashMap::new(),
                 users: HashMap::new(),
+                owners: HashMap::new(),
                 events: vec![],
                 game: 0,
                 clients: 0,
                 players: 0,
                 removed: 0,
+                ready_arr: 0,
                 now: 0.0,
+                server_start_f,
+                is_connected_fn,
             };
             s.game = s.obj();
             let host = s.obj();
@@ -2419,12 +3594,13 @@ mod tests {
             let opt = s.obj();
             let multi = s.obj();
             s.removed = s.arr();
+            s.ready_arr = s.arr();
             for (k, u) in players.iter().enumerate() {
                 let pl = s.obj();
                 s.set(pl, p.player_user, V::S(u.to_string()));
                 s.list(s.players).push(V::R(pl));
                 if k == 0 {
-                    s.set(s.game, p.game_me.0, V::R(pl));
+                    s.set(s.game, game_me_f, V::R(pl));
                 }
             }
             s.set(s.game, p.game_auth, V::B(true));
@@ -2433,23 +3609,23 @@ mod tests {
             s.set(s.game, p.game_host.0, V::R(host));
             s.set(s.game, p.game_state.0, V::R(state));
             s.set(s.game, p.game_options.0, V::R(opt));
+            s.set(s.game, server_start_f, V::F(0.0));
             s.set(host, p.host_clients, V::R(s.clients));
-            s.set(state, p.state_players.0, V::R(proxy));
-            s.set(proxy, p.proxy_array.0, V::R(s.players));
+            s.set(state, state_players_f, V::R(proxy));
+            s.set(proxy, proxy_array_f, V::R(s.players));
             s.set(opt, p.opt_multi.0, V::R(multi));
             s.set(multi, p.multi_removed.0, V::R(s.removed));
-            // Game.startServer: playersReady = 0, then the host counts itself.
-            s.set(s.game, p.game_ready, V::I(0));
+            // Game.startServer: playersReady = [], readyReset(), then host start().
+            s.set(s.game, p.game_ready, V::R(s.ready_arr));
             if s.patched() {
                 s.call(s.fun(k::RESET), vec![]);
+                s.call(s.fun(k::HOST_LOADED), vec![V::R(s.game)]);
             }
-            s.set(s.game, p.game_ready, V::I(1));
             s
         }
         fn patched(&self) -> bool {
             self.nf.is_some()
         }
-        /// New function `k` (see `k::*`).
         fn fun(&self, k: usize) -> RefFun {
             self.code.functions[self.nf.expect("patched") + k].findex
         }
@@ -2484,8 +3660,20 @@ mod tests {
         fn started(&self) -> bool {
             self.get(self.game, self.p.game_started) == V::B(true)
         }
-        fn ready_count(&self) -> V {
-            self.get(self.game, self.p.game_ready)
+        fn ready_uids(&self) -> Vec<String> {
+            let V::R(a) = self.get(self.game, self.p.game_ready) else {
+                return vec![];
+            };
+            let H::Arr(items) = &self.heap[a] else {
+                panic!()
+            };
+            items
+                .iter()
+                .map(|v| match v {
+                    V::S(s) => s.clone(),
+                    _ => panic!("non-string uid {v:?}"),
+                })
+                .collect()
         }
         /// A client of user `uid` connects and the host handles its Join.
         fn connect(&mut self, uid: &str) -> usize {
@@ -2502,40 +3690,74 @@ mod tests {
             self.list(self.clients).push(V::R(c));
             c
         }
-        /// The host handles c's Join (the handler's Join case: the new head;
-        /// the vanilla rest gives a new user a player).
+        /// The host handles c's Join (creates/binds ownerObject, then readyJoined).
         fn join(&mut self, c: usize) {
-            if self.patched() {
-                self.call(self.fun(k::JOINED), vec![V::R(c)]);
-            }
             let u = self.users[&c];
             let uid = self.get(u, self.p.user_id);
             let players = self.players;
-            let known = (0..self.list(players).len()).any(|i| {
+            let mut found = None;
+            for i in 0..self.list(players).len() {
                 let V::R(pl) = self.list(players)[i] else {
-                    return false;
+                    continue;
                 };
-                self.get(pl, self.p.player_user) == uid
-            });
-            if !known {
-                let pl = self.obj();
-                self.set(pl, self.p.player_user, uid);
-                self.list(players).push(V::R(pl));
+                if self.get(pl, self.p.player_user) == uid {
+                    found = Some(pl);
+                    break;
+                }
+            }
+            let pl = match found {
+                Some(pl) => pl,
+                None => {
+                    let pl = self.obj();
+                    self.set(pl, self.p.player_user, uid);
+                    self.list(players).push(V::R(pl));
+                    pl
+                }
+            };
+            self.owners.insert(c, pl);
+            if self.patched() {
+                self.call(self.fun(k::JOINED), vec![V::R(c)]);
             }
         }
         /// The connection drops: hxbit takes it out of host.clients.
         fn drop_client(&mut self, c: usize) {
             self.list(self.clients).retain(|x| *x != V::R(c));
+            self.owners.remove(&c);
         }
         /// A ReadyToStart from `c` reaches the host's handler.
         fn ready(&mut self, c: usize) {
             let h = self.code.functions[self.p.join_fi].findex;
             self.call(h, vec![V::R(self.game), V::R(c), V::E(2)]);
         }
-        /// One host frame (Game.update's new prologue).
+        /// One host frame (Game.update).
         fn frame(&mut self) {
             if self.patched() {
                 self.call(self.fun(k::TICK), vec![V::R(self.game)]);
+            } else if !self.started() {
+                self.call(self.p.check_ready, vec![V::R(self.game)]);
+            }
+        }
+        /// Simulate a confirmed host reload (Game.loadGame sets reloading=true,
+        /// calls Game.dispose, rebuilds options.multi without playersRemoved,
+        /// fresh playersReady = [], readyReset(), then host_loaded).
+        fn reload_host(&mut self, multi: usize) {
+            self.set(self.game, self.p.game_reloading, V::B(true));
+            if self.patched() {
+                self.call(self.fun(k::ON_DISPOSE), vec![V::R(self.game)]);
+            }
+            self.set(self.game, self.p.game_reloading, V::B(false));
+            let opt = match self.get(self.game, self.p.game_options.0) {
+                V::R(o) => o,
+                v => panic!("options {v:?}"),
+            };
+            self.set(opt, self.p.opt_multi.0, V::R(multi));
+            self.ready_arr = self.arr();
+            self.set(self.game, self.p.game_ready, V::R(self.ready_arr));
+            self.set(self.game, self.p.game_started, V::B(false));
+            self.set(self.game, self.server_start_f, V::F(self.now));
+            if self.patched() {
+                self.call(self.fun(k::RESET), vec![]);
+                self.call(self.fun(k::HOST_LOADED), vec![V::R(self.game)]);
             }
         }
         fn call(&mut self, f: RefFun, args: Vec<V>) -> V {
@@ -2544,7 +3766,7 @@ mod tests {
             if self.patched() && (0..k::COUNT).any(|k| self.fun(k) == f) {
                 return self.exec(f, args);
             }
-            if f == code.functions[p.join_fi].findex {
+            if f == code.functions[p.join_fi].findex || f == p.check_ready {
                 return self.exec(f, args);
             }
             let arr = |v: &V| match v {
@@ -2557,6 +3779,13 @@ mod tests {
             if f == p.get_user {
                 let V::R(c) = args[0] else { panic!() };
                 return V::R(self.users[&c]);
+            }
+            if f == self.is_connected_fn {
+                let V::R(pl) = args[1] else {
+                    return V::B(false);
+                };
+                let conn = self.owners.values().any(|&o| o == pl);
+                return V::B(conn);
             }
             if f == p.contains {
                 let a = arr(&args[0]);
@@ -2605,6 +3834,7 @@ mod tests {
                         V::Null
                     }
                 }
+                "appTime" => V::F(self.now),
                 "string" => V::S(format!("{:?}", args[0])),
                 "gameplayStart" => {
                     self.set(self.game, p.game_started, V::B(true));
@@ -2637,7 +3867,7 @@ mod tests {
                 let jump = |pc: &mut usize, off: i32| *pc = (*pc as i64 + off as i64) as usize;
                 let rg = |x: &Reg| x.0 as usize;
                 match op {
-                    Opcode::Label | Opcode::EndTrap { .. } | Opcode::Trap { .. } => {}
+                    Opcode::Nop | Opcode::Label | Opcode::EndTrap { .. } | Opcode::Trap { .. } => {}
                     Opcode::Ret { ret } => return r[rg(ret)].clone(),
                     Opcode::Mov { dst, src }
                     | Opcode::UnsafeCast { dst, src }
@@ -2656,6 +3886,12 @@ mod tests {
                     Opcode::Bool { dst, value } => r[rg(dst)] = V::B(value.0),
                     Opcode::Int { dst, ptr } => r[rg(dst)] = V::I(code.ints[ptr.0]),
                     Opcode::Float { dst, ptr } => r[rg(dst)] = V::F(code.floats[ptr.0]),
+                    Opcode::Add { dst, a, b } => {
+                        let (V::F(x), V::F(y)) = (&r[rg(a)], &r[rg(b)]) else {
+                            panic!("sim: Add on non-floats")
+                        };
+                        r[rg(dst)] = V::F(x + y);
+                    }
                     Opcode::Sub { dst, a, b } => {
                         let (V::F(x), V::F(y)) = (&r[rg(a)], &r[rg(b)]) else {
                             panic!("sim: Sub on non-floats")
@@ -2664,6 +3900,15 @@ mod tests {
                     }
                     Opcode::Incr { dst } => r[rg(dst)] = V::I(int(&r[rg(dst)]) + 1),
                     Opcode::Decr { dst } => r[rg(dst)] = V::I(int(&r[rg(dst)]) - 1),
+                    Opcode::GetThis { dst, field } => {
+                        let V::R(o) = r[0] else { panic!() };
+                        r[rg(dst)] = self.get(o, *field);
+                    }
+                    Opcode::SetThis { field, src } => {
+                        let V::R(o) = r[0] else { panic!() };
+                        let v = r[rg(src)].clone();
+                        self.set(o, *field, v);
+                    }
                     Opcode::Field { dst, obj, field } => {
                         let V::R(o) = r[rg(obj)] else {
                             panic!("null access fn@{} op {}", f.0, pc - 1)
@@ -2685,6 +3930,7 @@ mod tests {
                                 }
                                 None => match &code.types[code.globals[global.0].0] {
                                     Type::Bool => V::B(false),
+                                    Type::F64 => V::F(0.0),
                                     _ => V::Null,
                                 },
                             },
@@ -2726,6 +3972,14 @@ mod tests {
                     Opcode::JEq { a, b, offset } | Opcode::JNotEq { a, b, offset } => {
                         let want = matches!(op, Opcode::JEq { .. });
                         if (r[rg(a)] == r[rg(b)]) == want {
+                            jump(&mut pc, *offset);
+                        }
+                    }
+                    Opcode::JNotLt { a, b, offset } => {
+                        let (V::F(x), V::F(y)) = (&r[rg(a)], &r[rg(b)]) else {
+                            panic!("sim: JNotLt on non-floats")
+                        };
+                        if !(x < y) {
                             jump(&mut pc, *offset);
                         }
                     }
@@ -2791,9 +4045,9 @@ mod tests {
     }
 
     /// The 2026-11-02 reload: a 4-player save, C's client never reconnects.
-    /// Vanilla waits at ready=3 of 4 for good; patched, WAIT_ABSENT s after
-    /// A and B are counted C is counted too and gameplay starts for A and B.
-    /// A client that connects meanwhile restarts the wait.
+    /// Vanilla waits 120 s; patched, WAIT_ABSENT (15 s) after A and B are ready
+    /// C is skipped and gameplay starts for A and B. A client that connects
+    /// meanwhile restarts the wait.
     #[test]
     fn player_who_never_connects_is_waited_for_a_while() {
         let Some((orig, code)) = images() else { return };
@@ -2801,35 +4055,30 @@ mod tests {
         for (img, fixed) in [(&orig, false), (&code, true)] {
             let nf = fixed.then_some(orig.functions.len());
             let mut s = Sim::new(img, &p, &["host", "a", "b", "c"], nf);
-            s.now = 100.0;
+            s.now = 10.0;
+            s.set(s.game, s.server_start_f, V::F(10.0));
             let a = s.connect("a");
             s.frame();
             s.ready(a);
-            s.now = 150.0;
+            s.now = 20.0;
             s.frame();
             // b still loading: no wait yet
             let b = s.connect("b");
-            s.now = 170.0;
+            s.now = 40.0;
             s.frame();
             s.ready(b);
-            assert_eq!(s.ready_count(), V::I(3));
-            s.now = 171.0;
+            assert_eq!(s.ready_uids(), ["a", "b"]);
+            s.now = 41.0;
             s.frame(); // the wait starts here
-            s.now = 171.0 + WAIT_ABSENT - 1.0;
+            s.now = 41.0 + WAIT_ABSENT - 1.0;
             s.frame();
             assert!(!s.started(), "still within the grace period");
-            s.now = 171.0 + WAIT_ABSENT + 0.5;
+            s.now = 41.0 + WAIT_ABSENT + 0.5;
             s.frame();
             assert_eq!(s.started(), fixed, "fixed={fixed}");
             if fixed {
-                assert_eq!(s.ready_count(), V::I(4));
-                // only the counted clients get the start
-                let sent: Vec<&Ev> = s
-                    .events
-                    .iter()
-                    .filter(|e| matches!(e, Ev::Send(_)))
-                    .collect();
-                assert_eq!(sent, [&Ev::Send(a), &Ev::Send(b)]);
+                assert_eq!(s.ready_uids(), ["a", "b"]);
+                assert_eq!(s.events, [Ev::Start, Ev::Send(a), Ev::Send(b)]);
             }
         }
         // A newly connected client that is still loading restarts the wait.
@@ -2857,13 +4106,11 @@ mod tests {
         s.now += 2.0;
         s.frame();
         assert!(s.started());
-        assert_eq!(s.ready_count(), V::I(4));
+        assert_eq!(s.events, [Ev::Start, Ev::Send(a), Ev::Send(b)]);
     }
 
-    /// A 2-player save whose only guest never comes back (its game crashed,
-    /// then the host reloaded): no client exists to run the handler for, so
-    /// the absent guest is counted directly and gameplay starts (harness run
-    /// 20261103-032417 waited at ready=1 for good).
+    /// A 2-player save whose only guest never comes back: empty host.clients
+    /// still starts the 15 s grace timer and starts gameplay.
     #[test]
     fn only_guest_who_never_connects() {
         let Some((orig, code)) = images() else { return };
@@ -2872,6 +4119,7 @@ mod tests {
             let nf = fixed.then_some(orig.functions.len());
             let mut s = Sim::new(img, &p, &["host", "a"], nf);
             s.now = 10.0;
+            s.set(s.game, s.server_start_f, V::F(10.0));
             s.frame(); // the wait starts here
             s.now = 10.0 + WAIT_ABSENT - 1.0;
             s.frame();
@@ -2880,14 +4128,13 @@ mod tests {
             s.frame();
             assert_eq!(s.started(), fixed, "fixed={fixed}");
             if fixed {
-                assert_eq!(s.ready_count(), V::I(2));
+                assert_eq!(s.events, [Ev::Start]);
             }
         }
     }
 
-    /// Host + A + B load a save; B's client drops before ReadyToStart (a Join
-    /// the barrier parked until JOIN_CAP). Vanilla waits forever; patched,
-    /// the next frame counts B and starts gameplay for A.
+    /// Host + A + B load a save; B's client drops before ReadyToStart.
+    /// Vanilla waits 120 s; patched, the next frame skips B and starts for A.
     #[test]
     fn player_who_left_is_not_waited_for() {
         let Some((orig, code)) = images() else { return };
@@ -2908,7 +4155,7 @@ mod tests {
             assert_eq!(s.started(), fixed);
             if fixed {
                 assert_eq!(s.events, [Ev::Start, Ev::Send(a)]);
-                assert_eq!(s.ready_count(), V::I(3));
+                assert_eq!(s.ready_uids(), ["a"]);
                 // B comes back: a late joiner, started on its own ReadyToStart.
                 let b2 = s.connect("b");
                 s.frame();
@@ -2920,7 +4167,7 @@ mod tests {
         }
     }
 
-    /// B leaves first, then A gets ready: the count already includes B.
+    /// B leaves first, then A gets ready: A's ReadyToStart immediately starts.
     #[test]
     fn left_before_the_others_were_ready() {
         let Some((orig, code)) = images() else { return };
@@ -2932,13 +4179,13 @@ mod tests {
         s.drop_client(b);
         s.frame();
         assert!(!s.started());
-        assert_eq!(s.ready_count(), V::I(2));
+        assert!(s.ready_uids().is_empty());
         s.ready(a);
         assert!(s.started());
         assert_eq!(s.events, [Ev::Start, Ev::Send(a)]);
     }
 
-    /// Nobody leaves: the frames change nothing, the last ReadyToStart starts.
+    /// Nobody leaves: frames change nothing, the last ReadyToStart starts.
     #[test]
     fn normal_load_is_unchanged() {
         let Some((orig, code)) = images() else { return };
@@ -2955,9 +4202,8 @@ mod tests {
         assert_eq!(s.events, [Ev::Start, Ev::Send(a), Ev::Send(b)]);
     }
 
-    /// B reconnects during the wait: never forced (same user connected), and
-    /// its second ReadyToStart is not counted twice (vanilla would start
-    /// without A).
+    /// B reconnects during the wait: never skipped while connected, and its
+    /// second ReadyToStart does not start without A.
     #[test]
     fn reconnect_during_wait_counts_once() {
         let Some((orig, code)) = images() else { return };
@@ -2970,17 +4216,18 @@ mod tests {
         s.drop_client(b);
         let b2 = s.connect("b");
         s.frame();
+        assert!(s.ready_uids().is_empty(), "stale B cleared on reconnect");
         s.ready(b2);
         s.frame();
         assert!(!s.started(), "A is not ready yet");
-        assert_eq!(s.ready_count(), V::I(2));
+        assert_eq!(s.ready_uids(), ["b"]);
         s.ready(a);
         assert_eq!(s.events, [Ev::Start, Ev::Send(a), Ev::Send(b2)]);
     }
 
-    /// B leaves and is forced; B reconnects while A still loads. A's
-    /// ReadyToStart must not start (and message) the loading B2: B2 is counted
-    /// again only by its own ReadyToStart.
+    /// B leaves, then reconnects while A still loads. A's ReadyToStart must not
+    /// start (and message) the loading B2: B2 is waited for until its own
+    /// ReadyToStart (even with no frame in between!).
     #[test]
     fn forced_player_back_waits_for_its_own_ready() {
         let Some((orig, code)) = images() else { return };
@@ -2991,57 +4238,63 @@ mod tests {
         s.frame();
         s.drop_client(b);
         s.frame();
-        assert_eq!(s.ready_count(), V::I(2), "B forced");
         let b2 = s.connect("b");
         s.ready(a);
         assert!(!s.started(), "B2 is still loading");
-        assert_eq!(s.ready_count(), V::I(2));
         s.frame();
+        assert!(!s.started());
         s.ready(b2);
         assert_eq!(s.events, [Ev::Start, Ev::Send(a), Ev::Send(b2)]);
     }
 
-    /// B was ready, then reconnects: its new connection is not ready yet.
+    /// B was ready, then reconnects (even before the next frame): its new
+    /// connection is not ready yet, so A's ReadyToStart must not start gameplay.
     #[test]
     fn ready_player_back_waits_for_its_own_ready() {
         let Some((orig, code)) = images() else { return };
         let p = plan(&orig).expect("plan");
-        let mut s = Sim::new(&code, &p, &["host", "a", "b"], Some(orig.functions.len()));
-        let a = s.connect("a");
-        let b = s.connect("b");
-        s.frame();
-        s.ready(b);
-        s.drop_client(b);
-        let b2 = s.connect("b");
-        s.frame();
-        s.ready(a);
-        assert!(!s.started(), "B2 is still loading");
-        s.ready(b2);
-        assert_eq!(s.events, [Ev::Start, Ev::Send(a), Ev::Send(b2)]);
+        for with_frame in [true, false] {
+            let mut s = Sim::new(&code, &p, &["host", "a", "b"], Some(orig.functions.len()));
+            let a = s.connect("a");
+            let b = s.connect("b");
+            s.frame();
+            s.ready(b);
+            s.drop_client(b);
+            let b2 = s.connect("b");
+            if with_frame {
+                s.frame();
+            }
+            s.ready(a);
+            assert!(!s.started(), "B2 is still loading (with_frame={with_frame})");
+            s.ready(b2);
+            assert_eq!(s.events, [Ev::Start, Ev::Send(a), Ev::Send(b2)]);
+        }
     }
 
-    /// B connects and drops before the host counted itself: still forced.
+    /// B connects and drops before Game.start() returns (host_ready is false):
+    /// update frames before start() never start gameplay, and once start()
+    /// finishes B is remembered as having left and skipped immediately.
     #[test]
     fn left_before_the_host_was_ready() {
         let Some((orig, code)) = images() else { return };
         let p = plan(&orig).expect("plan");
         let mut s = Sim::new(&code, &p, &["host", "a", "b"], Some(orig.functions.len()));
-        s.set(s.game, p.game_ready, V::I(0));
+        // Re-reset without calling HOST_LOADED: host is still inside start().
+        s.call(s.fun(k::RESET), vec![]);
         let a = s.connect("a");
         let b = s.connect("b");
         s.frame();
         s.drop_client(b);
         s.frame();
-        assert_eq!(s.ready_count(), V::I(0));
-        s.set(s.game, p.game_ready, V::I(1));
-        s.frame();
-        assert_eq!(s.ready_count(), V::I(2));
         s.ready(a);
+        assert!(!s.started(), "host has not finished start() yet");
+        s.call(s.fun(k::HOST_LOADED), vec![V::R(s.game)]);
+        s.frame();
+        assert!(s.started());
         assert_eq!(s.events, [Ev::Start, Ev::Send(a)]);
     }
 
-    /// A user without a player in the count (removed in the lobby, or none at
-    /// all) is never forced: forcing it would overshoot `==`.
+    /// A user removed in the lobby or unknown is never waited for.
     #[test]
     fn removed_or_unknown_user_is_not_counted() {
         let Some((orig, code)) = images() else { return };
@@ -3056,14 +4309,13 @@ mod tests {
         s.drop_client(rc);
         s.drop_client(x);
         s.frame();
-        assert_eq!(s.ready_count(), V::I(1));
+        assert!(!s.started());
         s.ready(a);
         assert_eq!(s.events, [Ev::Start, Ev::Send(a)]);
     }
 
-    /// A host reload (in-game load, battle restart) rebuilds options.multi
-    /// without playersRemoved, so vanilla waits for the absent players of the
-    /// save forever; the lobby's list is given back and A alone starts it.
+    /// A host reload rebuilds options.multi without playersRemoved; the lobby's
+    /// list is restored and A alone starts it without waiting.
     #[test]
     fn reload_keeps_absent_players() {
         let Some((orig, code)) = images() else { return };
@@ -3078,16 +4330,8 @@ mod tests {
         s.list(r).push(V::S("r1".into()));
         s.list(r).push(V::S("r2".into()));
         s.frame();
-        // The reload: new options.multi {hostID, isServer, serverID}, startServer.
-        let opt = match s.get(s.game, p.game_options.0) {
-            V::R(o) => o,
-            v => panic!("options {v:?}"),
-        };
         let multi = s.obj();
-        s.set(opt, p.opt_multi.0, V::R(multi));
-        s.set(s.game, p.game_ready, V::I(0));
-        s.call(s.fun(k::RESET), vec![]);
-        s.set(s.game, p.game_ready, V::I(1));
+        s.reload_host(multi);
         // No frame between the reload and A's ReadyToStart.
         let a = s.connect("a");
         s.ready(a);
@@ -3095,8 +4339,8 @@ mod tests {
         assert_eq!(s.events, [Ev::Start, Ev::Send(a)]);
     }
 
-    /// An absent player who came back (drop-in) before the reload is in the
-    /// remembered list; its ReadyToStart takes it off and it is counted.
+    /// An absent player who came back before the reload is taken off the
+    /// remembered playersRemoved list when it sends ReadyToStart.
     #[test]
     fn reload_counts_a_returned_absent_player() {
         let Some((orig, code)) = images() else { return };
@@ -3111,15 +4355,8 @@ mod tests {
         s.list(r).push(V::S("r1".into()));
         s.list(r).push(V::S("r2".into()));
         s.frame();
-        let opt = match s.get(s.game, p.game_options.0) {
-            V::R(o) => o,
-            v => panic!("options {v:?}"),
-        };
         let multi = s.obj();
-        s.set(opt, p.opt_multi.0, V::R(multi));
-        s.set(s.game, p.game_ready, V::I(0));
-        s.call(s.fun(k::RESET), vec![]);
-        s.set(s.game, p.game_ready, V::I(1));
+        s.reload_host(multi);
         let a = s.connect("a");
         let c1 = s.connect("r1");
         s.ready(c1);
@@ -3150,10 +4387,9 @@ mod tests {
         assert_eq!(s.get(multi, p.multi_removed.0), V::Null);
     }
 
-    /// Host + A + B known, J1 + J2 still joining (connected, Join not handled:
-    /// on their way, or parked by the barrier). Vanilla starts on B's
-    /// ReadyToStart and sends the start to J1 and J2 before their SyncDone;
-    /// patched, the start waits until both joined and are ready.
+    /// Host + A + B known, J1 + J2 still joining (Join not handled yet).
+    /// Vanilla starts on B's ReadyToStart and sends ReadyToStart to unsynced
+    /// J1 and J2; patched, the start waits until both joined and are ready.
     #[test]
     fn joining_players_are_waited_for() {
         let Some((orig, code)) = images() else { return };
@@ -3181,25 +4417,40 @@ mod tests {
                 continue;
             }
             assert!(!s.started(), "J1, J2 have not joined");
-            assert_eq!(s.ready_count(), V::I(2), "B's count is held");
             s.join(j1);
             s.frame();
             assert!(!s.started(), "J2 has not joined");
             s.join(j2);
             s.frame();
             assert!(!s.started(), "J1, J2 joined, not ready");
-            assert_eq!(s.ready_count(), V::I(3), "B counted again");
             s.ready(j1);
             s.frame();
             assert!(!s.started(), "J2 is not ready");
             s.ready(j2);
             assert_eq!(s.events, all);
-            assert_eq!(s.ready_count(), V::I(5));
         }
     }
 
-    /// The start is held for J, whose Join never comes: J drops (or the
-    /// barrier's JOIN_CAP disconnects it), and the next frame starts.
+    /// A 1-player host session (`playerCount == 1`) with a parked Join waits
+    /// until that client finishes joining (or drops).
+    #[test]
+    fn single_player_host_waits_for_parked_join() {
+        let Some((orig, code)) = images() else { return };
+        let p = plan(&orig).expect("plan");
+        let mut s = Sim::new(&code, &p, &["host"], Some(orig.functions.len()));
+        let j = s.arrive("j");
+        // Simulate the patched `playerCount == 1` branch calling checkPlayersReady.
+        s.call(p.check_ready, vec![V::R(s.game)]);
+        assert!(!s.started(), "parked joiner must hold start");
+        s.join(j);
+        s.frame();
+        assert!(!s.started(), "joined guest is still loading");
+        s.ready(j);
+        assert_eq!(s.events, [Ev::Start, Ev::Send(j)]);
+    }
+
+    /// The start is held for J, whose Join never comes: J drops and the next
+    /// frame starts.
     #[test]
     fn joining_player_who_drops_is_not_waited_for() {
         let Some((orig, code)) = images() else { return };
@@ -3218,15 +4469,14 @@ mod tests {
         s.drop_client(j);
         s.frame();
         assert_eq!(s.events, [Ev::Start, Ev::Send(a), Ev::Send(b)]);
-        assert_eq!(s.ready_count(), V::I(3));
         // J comes back: a late joiner, started on its own ReadyToStart.
         let j2 = s.connect("j");
         s.ready(j2);
         assert_eq!(s.events[3..], [Ev::Send(j2)]);
     }
 
-    /// The start goes only to clients whose ReadyToStart was counted: R
-    /// (removed in the lobby, back and synced, outside the count) is still
+    /// The start goes only to clients whose ReadyToStart was accepted: R
+    /// (removed in the lobby, back and synced, outside the wait) is still
     /// loading when A's ReadyToStart starts; R's own takes the late path.
     #[test]
     fn start_goes_only_to_ready_clients() {
@@ -3243,5 +4493,212 @@ mod tests {
         assert_eq!(s.events, [Ev::Start, Ev::Send(a)]);
         s.ready(r);
         assert_eq!(s.events[2..], [Ev::Send(r)]);
+    }
+
+    /// Overlapping connections for the same UID in host.clients:
+    /// (a) stale dead c1 (never Ready) + fresh c2 (joined & Ready) -> starts
+    ///     and messages only c2, never wiped by stale c1;
+    /// (b) ready c1 + fresh c2 (reconnecting, not Ready yet) -> holds until c2
+    ///     joins and sends ReadyToStart.
+    #[test]
+    fn overlapping_connections_same_uid() {
+        let Some((orig, code)) = images() else { return };
+        let p = plan(&orig).expect("plan");
+        // (a) Stale dead c1 + new ready c2
+        let mut s = Sim::new(&code, &p, &["host", "a", "b"], Some(orig.functions.len()));
+        let a = s.connect("a");
+        let _b1 = s.arrive("b"); // stale dead connection, never finished Join/Ready
+        let b2 = s.connect("b"); // fresh connection for "b"
+        s.frame();
+        s.ready(b2);
+        s.frame();
+        assert!(!s.started(), "A is not ready yet");
+        assert_eq!(s.ready_uids(), ["b"], "stale b1 must not wipe b2's ready");
+        s.ready(a);
+        assert_eq!(
+            s.events,
+            [Ev::Start, Ev::Send(a), Ev::Send(b2)],
+            "only ready clients receive ReadyToStart"
+        );
+        // (b) Ready c1 still in host.clients while fresh c2 connects
+        let mut s = Sim::new(&code, &p, &["host", "a", "b"], Some(orig.functions.len()));
+        let a = s.connect("a");
+        let b1 = s.connect("b");
+        s.ready(b1);
+        let b2 = s.arrive("b");
+        s.frame();
+        s.ready(a);
+        assert!(!s.started(), "fresh b2 has not joined/readied yet");
+        s.join(b2);
+        s.frame();
+        assert!(!s.started(), "fresh b2 is still loading");
+        s.ready(b2);
+        assert_eq!(
+            s.events,
+            [Ev::Start, Ev::Send(a), Ev::Send(b2)],
+            "superseded b1 must not receive ReadyToStart"
+        );
+        // (c) Ready b1 + fresh b2 that drops before Ready -> b1 keeps its
+        // accepted Ready and starts immediately once b2 is gone.
+        let mut s = Sim::new(&code, &p, &["host", "a", "b"], Some(orig.functions.len()));
+        let a = s.connect("a");
+        let b1 = s.connect("b");
+        s.ready(b1);
+        let b2 = s.arrive("b");
+        s.frame();
+        s.ready(a);
+        assert!(!s.started(), "b2 is still connecting");
+        s.drop_client(b2);
+        s.frame();
+        assert_eq!(
+            s.events,
+            [Ev::Start, Ev::Send(a), Ev::Send(b1)],
+            "b1 must retain its accepted Ready when b2 drops"
+        );
+    }
+
+    /// Exiting to title and starting a new lobby (even on Steam / direct where
+    /// hostID / serverID is identical) or running as a guest never inherits a
+    /// previous lobby's `playersRemoved`.
+    #[test]
+    fn new_lobby_does_not_inherit_removed_players() {
+        let Some((orig, code)) = images() else { return };
+        let p = plan(&orig).expect("plan");
+        let mut s = Sim::new(
+            &code,
+            &p,
+            &["host", "a", "r1"],
+            Some(orig.functions.len()),
+        );
+        let r = s.removed;
+        s.list(r).push(V::S("r1".into()));
+        s.frame();
+        // Exit to title (reloading == false): Game.dispose clears the cache.
+        s.set(s.game, p.game_reloading, V::B(false));
+        s.call(s.fun(k::ON_DISPOSE), vec![V::R(s.game)]);
+        // New co-op lobby with playersRemoved == null.
+        let opt = match s.get(s.game, p.game_options.0) {
+            V::R(o) => o,
+            v => panic!("options {v:?}"),
+        };
+        let multi2 = s.obj();
+        s.set(opt, p.opt_multi.0, V::R(multi2));
+        s.ready_arr = s.arr();
+        s.set(s.game, p.game_ready, V::R(s.ready_arr));
+        s.call(s.fun(k::RESET), vec![]);
+        s.call(s.fun(k::HOST_LOADED), vec![V::R(s.game)]);
+        s.frame();
+        assert_eq!(
+            s.get(multi2, p.multi_removed.0),
+            V::Null,
+            "new lobby must not inherit old playersRemoved"
+        );
+        // Even without a dispose call, a new Game without a confirmed reload
+        // does not restore old playersRemoved.
+        let mut s = Sim::new(&code, &p, &["host", "a", "r1"], Some(orig.functions.len()));
+        let r = s.removed;
+        s.list(r).push(V::S("r1".into()));
+        s.frame();
+        let opt = match s.get(s.game, p.game_options.0) {
+            V::R(o) => o,
+            v => panic!("options {v:?}"),
+        };
+        let multi3 = s.obj();
+        s.set(opt, p.opt_multi.0, V::R(multi3));
+        s.frame();
+        assert_eq!(s.get(multi3, p.multi_removed.0), V::Null);
+        // A guest (isAuth == false) must not get playersRemoved mutated even
+        // if a host reload flag were armed earlier.
+        let mut s = Sim::new(&code, &p, &["host", "a", "r1"], Some(orig.functions.len()));
+        let r = s.removed;
+        s.list(r).push(V::S("r1".into()));
+        s.frame();
+        s.set(s.game, p.game_reloading, V::B(true));
+        s.call(s.fun(k::ON_DISPOSE), vec![V::R(s.game)]);
+        s.set(s.game, p.game_reloading, V::B(false));
+        let opt = match s.get(s.game, p.game_options.0) {
+            V::R(o) => o,
+            v => panic!("options {v:?}"),
+        };
+        let guest_multi = s.obj();
+        s.set(opt, p.opt_multi.0, V::R(guest_multi));
+        s.set(s.game, p.game_auth, V::B(false));
+        s.frame();
+        assert_eq!(s.get(guest_multi, p.multi_removed.0), V::Null);
+    }
+
+    /// An early ReadyToStart received before Join finishes (e.g. while Join is
+    /// parked) is ignored and must not count after Join replays.
+    #[test]
+    fn early_ready_before_join_is_ignored() {
+        let Some((orig, code)) = images() else { return };
+        let p = plan(&orig).expect("plan");
+        let mut s = Sim::new(&code, &p, &["host", "a", "b"], Some(orig.functions.len()));
+        let a = s.connect("a");
+        let b = s.arrive("b"); // Join parked / not finished yet
+        s.ready(b); // premature ReadyToStart
+        assert!(s.ready_uids().is_empty(), "premature Ready must be ignored");
+        s.join(b);
+        s.ready(a);
+        s.frame();
+        assert!(!s.started(), "B must send ReadyToStart after Join");
+        s.ready(b);
+        assert_eq!(s.events, [Ev::Start, Ev::Send(a), Ev::Send(b)]);
+    }
+
+    /// A client that completes Join and drops between two update frames is
+    /// already recorded in seen_u and skipped immediately (no 15 s wait).
+    #[test]
+    fn join_and_drop_between_frames_is_not_waited_for() {
+        let Some((orig, code)) = images() else { return };
+        let p = plan(&orig).expect("plan");
+        let mut s = Sim::new(&code, &p, &["host", "a", "b"], Some(orig.functions.len()));
+        let a = s.connect("a");
+        let b = s.connect("b");
+        // No frame() between b's Join and b's drop!
+        s.drop_client(b);
+        s.ready(a);
+        assert!(s.started(), "B's Join recorded seen_u so drop skips immediately");
+        assert_eq!(s.events, [Ev::Start, Ev::Send(a)]);
+    }
+
+    /// Game.gameOver backup restart rebuilds options.multi without
+    /// playersRemoved and calls Game.dispose without setting reloading = true;
+    /// readyCopyRemoved copies playersRemoved onto the new options.multi
+    /// before dispose clears the cache.
+    #[test]
+    fn gameover_restart_keeps_removed_players() {
+        let Some((orig, code)) = images() else { return };
+        let p = plan(&orig).expect("plan");
+        let mut s = Sim::new(
+            &code,
+            &p,
+            &["host", "a", "r1", "r2"],
+            Some(orig.functions.len()),
+        );
+        let r = s.removed;
+        s.list(r).push(V::S("r1".into()));
+        s.list(r).push(V::S("r2".into()));
+        s.frame();
+        // Simulate gameOver restart: build new multi, copy removed, dispose
+        // with reloading == false, then start new Game with that multi.
+        let new_multi = s.obj();
+        s.call(s.fun(k::COPY_REMOVED), vec![V::R(s.game), V::R(new_multi)]);
+        assert_eq!(s.get(new_multi, p.multi_removed.0), V::R(r));
+        s.set(s.game, p.game_reloading, V::B(false));
+        s.call(s.fun(k::ON_DISPOSE), vec![V::R(s.game)]);
+        let opt = match s.get(s.game, p.game_options.0) {
+            V::R(o) => o,
+            v => panic!("options {v:?}"),
+        };
+        s.set(opt, p.opt_multi.0, V::R(new_multi));
+        s.ready_arr = s.arr();
+        s.set(s.game, p.game_ready, V::R(s.ready_arr));
+        s.set(s.game, p.game_started, V::B(false));
+        s.call(s.fun(k::RESET), vec![]);
+        s.call(s.fun(k::HOST_LOADED), vec![V::R(s.game)]);
+        let a = s.connect("a");
+        s.ready(a);
+        assert_eq!(s.events, [Ev::Start, Ev::Send(a)]);
     }
 }

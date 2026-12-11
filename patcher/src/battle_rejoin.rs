@@ -224,34 +224,85 @@ fn plan(code: &Bytecode) -> Result<Plan> {
     }
     let println = println.findex;
 
-    // The handler; the ReadyToStart global is the one the start broadcast
-    // sends in its loop (`GetGlobal g; Call2 send(c, g); JAlways back`).
+    // The handler and Game.checkPlayersReady; the ReadyToStart global is the
+    // one checkPlayersReady's start broadcast sends in its loop after
+    // gameplayStart (`GetGlobal g; Call2 send(c, g); JAlways back`).
     let (join_fi, msg_t) = crate::ready_start::plan_handler(code, game_t, nc_t)?;
     let h = &code.functions[join_fi];
     if h.regs.first() != Some(&game_t) {
         bail!("the message handler is not (Game, NetworkClient, msg)");
     }
-    let sends = |i: usize| match (&h.ops[i], &h.ops[i + 1]) {
-        (Opcode::GetGlobal { dst, global }, Opcode::Call2 { arg0, arg1, .. })
-            if arg1 == dst && h.regs[dst.0 as usize] == msg_t =>
+    let check_ready = method(code, game_t, "checkPlayersReady")?;
+    let gp_start = method(code, game_t, "gameplayStart")?.findex;
+    let gp_hits: Vec<usize> = (0..check_ready.ops.len())
+        .filter(|&i| {
+            matches!(
+                check_ready.ops[i],
+                Opcode::Call1 {
+                    fun,
+                    arg0: Reg(0),
+                    ..
+                } if fun == gp_start
+            )
+        })
+        .collect();
+    let [gp_at] = gp_hits[..] else {
+        bail!("Game.checkPlayersReady: expected one gameplayStart call");
+    };
+    let check_sends = |i: usize| match (&check_ready.ops[i], &check_ready.ops[i + 1]) {
+        (
+            Opcode::GetGlobal { dst, global },
+            Opcode::Call2 {
+                fun, arg0, arg1, ..
+            },
+        ) if arg1 == dst
+            && check_ready.regs[dst.0 as usize] == msg_t
+            && is_sub(code, check_ready.regs[arg0.0 as usize], nc_t) =>
         {
-            Some((*global, *arg0))
+            Some((*global, *fun))
         }
         _ => None,
     };
-    let n = h.ops.len();
-    let loop_globals: Vec<RefGlobal> = (0..n.saturating_sub(2))
-        .filter(|&i| matches!(h.ops[i + 2], Opcode::JAlways { offset } if offset < 0))
-        .filter_map(|i| sends(i).map(|(g, _)| g))
+    let cn = check_ready.ops.len();
+    let loop_globals: Vec<(RefGlobal, RefFun)> = (gp_at + 1..cn.saturating_sub(2))
+        .filter(|&i| matches!(check_ready.ops[i + 2], Opcode::JAlways { offset } if offset < 0))
+        .filter_map(check_sends)
         .collect();
-    let [ready] = loop_globals[..] else {
-        bail!("the message handler: expected one start broadcast loop");
+    let [(ready, send_fn)] = loop_globals[..] else {
+        bail!("Game.checkPlayersReady: expected one start broadcast loop");
     };
-    // The late joiner's `client.sendMessage(ReadyToStart)`: the other send of it.
-    let late: Vec<(usize, Reg)> = (0..n.saturating_sub(2))
-        .filter(|&i| !matches!(h.ops[i + 2], Opcode::JAlways { offset } if offset < 0))
-        .filter_map(|i| match sends(i) {
-            Some((g, c)) if g == ready && is_sub(code, h.regs[c.0 as usize], nc_t) => Some((i, c)),
+    // The late joiner's `client.sendMessage(ReadyToStart)` in the message
+    // handler's `if (hasGameplayStarted)` branch.
+    let game_started = typed(code, game_t, "hasGameplayStarted", bool_t)?;
+    let n = h.ops.len();
+    let jumps: Vec<usize> = (1..n)
+        .filter(|&i| {
+            matches!((&h.ops[i - 1], &h.ops[i]),
+                (Opcode::Field { dst, obj: Reg(0), field }, Opcode::JFalse { cond, .. })
+                    if *field == game_started && dst == cond)
+        })
+        .collect();
+    let [branch_jump] = jumps[..] else {
+        bail!("the message handler: expected one hasGameplayStarted test");
+    };
+    let [branch_at] = jump_targets(h, branch_jump)[..] else {
+        unreachable!()
+    };
+    let late: Vec<(usize, Reg)> = (branch_jump + 1..branch_at.saturating_sub(1))
+        .filter_map(|i| match (&h.ops[i], &h.ops[i + 1]) {
+            (
+                Opcode::GetGlobal { dst, global },
+                Opcode::Call2 {
+                    fun, arg0, arg1, ..
+                },
+            ) if *global == ready
+                && *fun == send_fn
+                && arg1 == dst
+                && h.regs[dst.0 as usize] == msg_t
+                && is_sub(code, h.regs[arg0.0 as usize], nc_t) =>
+            {
+                Some((i, *arg0))
+            }
             _ => None,
         })
         .collect();
