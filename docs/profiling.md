@@ -10,32 +10,62 @@ $env:TEMP = $env:TMP = (New-Item -ItemType Directory -Force "$bench\temp").FullN
 $env:WMP_VERSION = (Get-Content VERSION -Raw).Trim()
 $env:WARTALES_MP_BUILD = (git rev-parse --short=12 HEAD).Trim()
 cargo build --locked --release --manifest-path winmm/Cargo.toml --features profiler,harness
+cargo build --locked --release --manifest-path tools/bench-desktop/Cargo.toml
+cargo build --locked --release --manifest-path tools/summarize/Cargo.toml
 ~~~
 
 - Use the resulting cargo\release\winmm.dll only in the isolated test tree. The ordinary build script deliberately rejects profiler binaries. Build with only profiler for real solo measurements without harness changes. Omit both features for the control. Keep the DLL identical on both co-op peers.
-- The isolated harness root must contain A\Wartales.exe, A\.wartales-harness and A\winmm.dll. Give each instance private saves, prefs, console, app data, caches including shadercache.dx and refshaders.cache2, and matching data packs. The stock setup script links some top-level caches. Use the reviewed isolated fixture.
-- For a solo run set LOCALAPPDATA to a fresh private directory below the bench before starting that instance. The trace is under LOCALAPPDATA\wartales-mp. The harness sets this directory itself per instance.
+- Use the harness feature alone for the command-driven control. WARTALES_MP_BENCH enables the file channel while preserving the display mode and save identity. Leave WARTALES_MP_TEST_INSTANCE unset. Give each instance private saves, prefs, console, app data and caches including shadercache.dx and refshaders.cache2. Keep the data packs identical. The stock setup script links some top-level caches.
+- Use an isolated, game-validated prefs.sav with globalVol=0 and noSound=false. A text edit invalidates the game's checksum and can reset the sound level. The launcher checks the zero field, not the checksum. Never use an unverified file. Launch only through bench-desktop on its own Win32 desktop. Never switch desktops or send real input.
 - Verify WMP_PROFILER, bytecode success and both GC hooks in shim.log. Capture only after loading settles. Use a unique tag per interval. A new mark closes the previous one. Stop the interval while the game is still running, allow several seconds for pending queries, then summarize.
 
 ~~~powershell
-$root = "$bench\harness"
+$root = "$bench\harness" # private fixture in $root\A
 $c = '.\tools\harness\coop.ps1'
-& $c start -Root $root -Inst A
-# Load the fixture and settle on the chosen camera pose.
+$dir = "$root\A"
+$run = "$root\runs\$(Get-Date -Format yyyyMMdd-HHmmss)"
+$la = "$run\A"
+New-Item -ItemType Directory "$la\wartales-mp\harness" | Out-Null
+$vars = @{ LOCALAPPDATA=$la; APPDATA=$la; TEMP=$la; TMP=$la; WARTALES_MP_BENCH='1'
+           WARTALES_MP_TEST_INSTANCE=$null; SteamAppId='1527950'; SteamGameId='1527950' }
+$bin = "$env:CARGO_TARGET_DIR\release"
+$launcher = Start-Process "$bin\bench-desktop.exe" -ArgumentList @($dir,900) -Environment $vars -WindowStyle Hidden -PassThru -RedirectStandardOutput "$run\bench.log" -RedirectStandardError "$run\bench.err"
+Start-Sleep -Seconds 2
+if ((Get-Content "$run\bench.log" -First 1) -notmatch '^pid=(\d+)$') { throw "see $run\bench.err" }
+$p = Get-Process -Id $Matches[1] -ErrorAction Stop
+if ($p.Path -ne "$dir\Wartales.exe") { throw 'wrong instance' }
+@{A=@{pid=$p.Id;path=$p.Path;start=$p.StartTime.ToUniversalTime().Ticks}} | ConvertTo-Json | Set-Content "$run\run.json"
+Set-Content "$root\runs\current.txt" $run
+# The private desktop has no window handle on the caller's desktop.
+$log = "$la\wartales-mp\shim.log"
+$deadline = (Get-Date).AddSeconds(90)
+while (!(Test-Path $log) -or !(Select-String $log -Pattern 'game: harness: WMP_TEST_SEAM' -Quiet)) {
+    if ($p.HasExited -or (Get-Date) -gt $deadline) { throw "see $run\bench.err and $log" }
+    Start-Sleep -Seconds 1
+}
+Start-Sleep -Seconds 6
+# Use only cmd.txt and sidecar marks.
+& $c cmd -Root $root -Inst A -Line 'host save162'
+Start-Sleep -Seconds 4
+& $c cmd -Root $root -Inst A -Line solostart
+& $c wait -Root $root -Inst A -Until '$s.hasGameplayStarted -and $s.mode -eq "world.World"'
+Start-Sleep -Seconds 10
 & $c mark -Root $root -Inst A -Tag S02
 Start-Sleep -Seconds 45
 & $c mark -Root $root -Inst A -Tag stop
-# Default D/A bindings, four cycles, wheel coordinates in window pixels.
-& .\tools\harness\scenarios\perf.ps1 -Root $root -Inst A -Tag S03 -X 640 -Y 360
+& .\tools\harness\scenarios\perf.ps1 -Root $root -Inst A -Tag S03
 Start-Sleep -Seconds 3
+New-Item -ItemType File "$la\bench-close" | Out-Null
+$launcher.WaitForExit()
 $run = (Get-Content "$root\runs\current.txt" -Raw).Trim()
 $id = (Get-Content "$run\run.json" -Raw | ConvertFrom-Json).A.pid
 $trace = "$run\A\wartales-mp\profile-$id.jsonl"
-cargo run --locked --release --manifest-path tools/summarize/Cargo.toml -- $trace --scene S03 > "$run\S03.jsonl"
+& "$bin\summarize.exe" $trace --scene S03 > "$run\S03.jsonl"
 Get-Content "$run\S03.jsonl" -Tail 1
 ~~~
 
-- Repeat from identical save, camera, resolution, AA, FPS cap and cache state. Verify movement and endpoints visually. Discard runs with skipped input, loss of focus or dropped events. Capture save list, world static/pan, town/camp, battle and reload loops for 30–60 seconds first.
+- Repeat from identical save, camera, resolution, AA, FPS cap and cache state. Verify the scene and endpoints with dump. Discard runs with unexpected modes or dropped events. Capture savelist, world static and walking, town/camp, battle and reload loops for 30–60 seconds first.
+- Run a five-second PresentMon smoke test for the game PID. Count only DXGI rows for the game swap chain. A separate Other stream can duplicate frames on a private desktop. Compare with QPC frame counts and nonzero GPU query coverage. Hidden presents measure submissions, not physical display cadence.
 - The last JSON line is the summary. Earlier lines report frames over p99 or 33.33 ms and the worst frame. Percentiles use nearest rank. Lows use the mean interval of the slowest 1% or 0.1%, rounded up to whole frames. Treat tails from short runs as exploratory.
 - Frame time spans consecutive mainLoop entries. The zone triples record main-thread calls, inclusive QPC ticks and self ticks. Draw counts submissions, including one per multi-draw. Shader and upload measure driver method calls. Unbalanced zones invalidate CPU attribution for that frame. External marks use the same QPC clock. Use PresentMon separately for displayed frames and to measure overhead.
 - GPU samples cover DX11 Engine.render to the first Present entry and can include submission gaps. Delayed results carry frame IDs. Missing, disjoint or zero samples stay unavailable. OpenGL gets CPU timing and draw counts only.

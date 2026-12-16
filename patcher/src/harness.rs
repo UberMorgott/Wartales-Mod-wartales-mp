@@ -9,7 +9,9 @@
 // (every frame, title screen and game alike):
 //
 //   state 0 (first frame): WARTALES_MP_TEST_INSTANCE unset -> state 1 (off,
-//     one global read per frame from then on); else dir =
+//     one global read per frame from then on), unless WARTALES_MP_BENCH is set
+//     for a single host (keep the real display mode and save-list identity).
+//     When enabled, dir =
 //     %LOCALAPPDATA%\wartales-mp\harness\ (the driver creates it), state 2, and
 //     the window goes windowed: Game.PREFS.displayMode = 0 (in memory) +
 //     GraphicsControl.applyDisplayMode(), the options screen's own call.
@@ -22,18 +24,21 @@
 //                       get_isAdmin() && canCheat()), restored and the command
 //                       set rebuilt after (also when it throws). Ack "dispatched".
 //       dump            JSON of the game state -> dir+"state.json"
+//       savelist        run the title screen's LoadGame.loadGames without loading
 //       host            the newest save (LoadGame.loadGames) through a real
 //                       LoadGame window in a Pause.doLoad mode: on the title
 //                       screen (solo mode: every save of this player)
 //                       convertGame() for a solo save, else loadGame() (co-op
 //                       lobby + LoadMultiGame, its join code is dump's
-//                       lobby.code); in game (co-op mode: this game's saves)
-//                       loadGame(), the in-game reload.
+//                       lobby.code); in game reload with Pause.doLoad's
+//                       solo / multiplayer mode.
 //       join <code>     the title screen's join-by-code submit closure (the
 //                       only caller of Lobby.joinCode).
 //       slot            LobbyState.addSlot() (the lobby's "+": a loaded save
 //                       admits a new player only into an opened slot).
 //       start           LoadMultiGame.startGame() of the open lobby window.
+//       solostart       open the selected local fixture using the single-host
+//                       TitleScreen.start options of LoadMultiGame.startGame.
 //       backup <n>      onClick of Pause.backups[n] (the pause menu's backup
 //                       button n, a st.SaveKey) of the open Pause window.
 //       give <n>        host fixture: Unit.swapOwner (what the vanilla Transfer
@@ -278,6 +283,8 @@ struct Ctx {
     load_game: RefFun,
     convert_game: RefFun,
     lmg_t: RefType,
+    lmg_current: RefField,
+    local_file: RefField,
     start_game: RefFun,
     add_slot: RefFun,
     pause_t: RefType,
@@ -886,6 +893,11 @@ fn plan(code: &Bytecode) -> Result<Ctx> {
     let load_game = mfn(load_t, "loadGame", &[load_t], void_t)?;
     let convert_game = mfn(load_t, "convertGame", &[load_t], void_t)?;
     let lmg_t = obj_type(code, "ui.win.LoadMultiGame")?;
+    let lmg_current = typed(code, lmg_t, "current", load_current.1)?;
+    let (local_file, local_t) = field_of_virtual(code, load_current.1, "localFile")?;
+    if local_t != str_t {
+        bail!("save info localFile is not a String");
+    }
     let start_game = mfn(lmg_t, "startGame", &[lmg_t], void_t)?;
     let pause_backups = typed(code, pause_t, "backups", arr_t)?;
     let elem_t = obj_type(code, "ui.comp.Element")?;
@@ -1050,6 +1062,8 @@ fn plan(code: &Bytecode) -> Result<Ctx> {
         load_game,
         convert_game,
         lmg_t,
+        lmg_current,
+        local_file,
         start_game,
         add_slot,
         pause_t,
@@ -2120,8 +2134,13 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
     let s_k = super::asm::string_ref(code, "k");
     let k_start_choice = super::asm::string_ref(code, "startChoice");
     let k_save_name = super::asm::string_ref(code, "saveName");
+    let k_file = super::asm::string_ref(code, "saveFile");
+    let k_local = super::asm::string_ref(code, "localSaveFile");
+    let k_friendly = super::asm::string_ref(code, "isCoopFriendly");
     let mut gs = |v: &'static str| str_global(code, c.str_t, v);
     let s_inst = gs("WARTALES_MP_TEST_INSTANCE");
+    let s_bench = gs("WARTALES_MP_BENCH");
+    let s_list = gs("savelist");
     let s_la = gs("LOCALAPPDATA");
     let s_sub = gs("\\wartales-mp\\harness\\");
     let s_on = gs("harness: WMP_TEST_SEAM instance ");
@@ -2135,6 +2154,7 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
     let s_join = gs("join ");
     let s_newgame = gs("newgame");
     let s_start = gs("start");
+    let s_solo = gs("solostart");
     let s_slot = gs("slot");
     let s_backup = gs("backup ");
     let s_give = gs("give ");
@@ -2436,7 +2456,11 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
     });
     a.gg(s, s_inst);
     a.call(seq, c.get_env, &[s]);
+    a.if_set(seq, "instance");
+    a.gg(s, s_bench);
+    a.call(seq, c.get_env, &[s]);
     a.if_null(seq, "ret");
+    a.label("instance");
     a.gg(s, s_la);
     a.call(dir, c.get_env, &[s]);
     a.if_null(dir, "ret");
@@ -2458,7 +2482,10 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
     a.call(s, c.add, &[s, dir]);
     a.op(Opcode::Mov { dst: d, src: s });
     a.call(void, c.println, &[d]);
-    // windowed, in memory only (prefs.sav is never edited by the harness)
+    // Only the multi-instance harness needs windowed mode.
+    a.gg(s, s_inst);
+    a.call(s2, c.get_env, &[s]);
+    a.if_null(s2, "on");
     a.gg(gcls, c.game_g);
     a.fld(gprefs, gcls, c.game_prefs.0);
     a.if_null(gprefs, "on");
@@ -2607,6 +2634,13 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
     a.go("ack");
     a.label("not_console");
 
+    verb(&mut a, s_list, "not_savelist", None);
+    a.gg(lmode, c.load_solo_mode);
+    a.call(list, c.load_games, &[lmode]);
+    a.gg(res, s_ok);
+    a.go("ack");
+    a.label("not_savelist");
+
     // verb: host  (title: lobby from the newest save; game: in-game reload)
     verb(&mut a, s_host, "not_host", None);
     a.gg(res, s_nosave);
@@ -2614,6 +2648,10 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
     a.gg(gcls, c.game_g);
     a.fld(g, gcls, c.game_inst);
     a.if_null(g, "host_list");
+    // Multiplayer mode reads hostID from a network host absent in a solo game.
+    let is_multi = c.g.bools.iter().find(|(name, _)| *name == "isMulti");
+    a.fld(b, g, is_multi.context("missing Game.isMulti")?.1);
+    a.if_false(b, "host_list");
     a.gg(lmode, c.load_multi_mode);
     a.label("host_list");
     // PREFS.admin forced around the listing: a non-admin loadGames drops every
@@ -2780,8 +2818,16 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
     a.go("ack");
     a.label("not_newgame");
 
-    // verb: start  (host, lobby window)
+    // A saved co-op roster can have absent players. Start the local fixture
+    // without attempting to connect to them or editing their slots.
+    verb(&mut a, s_solo, "normal_start", None);
+    a.gg(s, s_bench);
+    a.call(s2, c.get_env, &[s]);
+    a.if_null(s2, "ack");
+    a.go("find_load");
+    a.label("normal_start");
     verb(&mut a, s_start, "not_start", None);
+    a.label("find_load");
     a.gg(res, s_nowindow);
     a.op(Opcode::Type {
         dst: ty,
@@ -2790,6 +2836,39 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
     a.call(win, find, &[ty]);
     a.if_null(win, "ack");
     a.op(Opcode::SafeCast { dst: lmg, src: win });
+    verb(&mut a, s_solo, "start_lobby", None);
+    a.gg(tcls, c.title.0);
+    a.fld(ts, tcls, c.title.2);
+    a.if_null(ts, "ack");
+    a.fld(cur, lmg, c.lmg_current);
+    a.if_null(cur, "ack");
+    a.op(Opcode::New { dst: dobj });
+    for (key, field) in [(k_file, c.save_file), (k_local, c.local_file)] {
+        a.fld(s, cur, field);
+        a.op(Opcode::DynSet {
+            obj: dobj,
+            field: key,
+            src: s,
+        });
+    }
+    a.op(Opcode::Bool {
+        dst: b,
+        value: ValBool(true),
+    });
+    a.op(Opcode::DynSet {
+        obj: dobj,
+        field: k_friendly,
+        src: b,
+    });
+    a.op(Opcode::ToVirtual {
+        dst: ng_opts,
+        src: dobj,
+    });
+    a.op(Opcode::Ref { dst: ng_rb, src: b });
+    a.call(void, c.title_start.0, &[ts, ng_opts, ng_rb]);
+    a.gg(res, s_ok);
+    a.go("ack");
+    a.label("start_lobby");
     a.call(void, c.start_game, &[lmg]);
     a.gg(res, s_ok);
     a.go("ack");

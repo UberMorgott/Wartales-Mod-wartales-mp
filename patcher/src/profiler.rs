@@ -39,6 +39,7 @@ pub const ZONES: &[&str] = &[
     "start",
     "update_ui",
     "image_load",
+    "soft_vsync",
 ];
 
 // Count native submissions, including one per indirect/multi-draw API call.
@@ -123,6 +124,7 @@ pub fn patch(code: &mut Bytecode) -> Result<()> {
         (24, "Game", "start"),
         (25, "ui.BaseUI", "updateUI"),
         (26, "hxd.res.Image", "loadSync"),
+        (27, "gfx.Renderer", "softVSync"),
     ] {
         let original = static_fn(code, class, name)?;
         let fi = fun_index(code, original.findex)?;

@@ -1,29 +1,30 @@
-# Fixed input sequence for a warmed, stationary scene with default camera bindings.
+# Follow the party between two points on an isolated save162 fixture.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Root,
     [string]$Inst = 'A',
-    [string]$Tag = 'S03',
-    [int]$X = 640,
-    [int]$Y = 360
+    [string]$Tag = 'S03'
 )
 
 $ErrorActionPreference = 'Stop'
 $driver = Join-Path $PSScriptRoot '..\coop.ps1'
 $instance = @{ Root = $Root; Inst = $Inst }
 
-function Invoke-CameraStep([string]$Action, [hashtable]$Options) {
-    $message = & $driver $Action @instance @Options 6>&1
-    if ("$message" -notmatch "^$($Inst): $Action ") { throw "camera input failed ($message)" }
+function Assert-Position([int]$X) {
+    $state = & $driver cmd @instance -Line dump | ConvertFrom-Json
+    if ($state.mode -ne 'world.World' -or $state.isLoading -or $state.pos.Count -ne 2 -or
+        [Math]::Abs($state.pos[0] - $X) -gt 1 -or [Math]::Abs($state.pos[1] - 364) -gt 1) {
+        throw "save162 route diverged near $X,364"
+    }
 }
 
+Assert-Position 1496
 & $driver mark @instance -Tag $Tag
 try {
-    foreach ($cycle in 1..4) {
-        Invoke-CameraStep key @{ Key = 'D'; Hold = 3000 }
-        Invoke-CameraStep wheel @{ X = $X; Y = $Y; Delta = -2 }
-        Invoke-CameraStep key @{ Key = 'A'; Hold = 3000 }
-        Invoke-CameraStep wheel @{ X = $X; Y = $Y; Delta = 2 }
+    foreach ($x in 1490,1496,1490,1496,1490,1496,1490,1496) {
+        & $driver cmd @instance -Line "walk $x 364"
+        Start-Sleep -Milliseconds 4300
+        Assert-Position $x
     }
 } finally {
     & $driver mark @instance -Tag stop
