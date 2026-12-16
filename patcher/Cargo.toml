@@ -16,6 +16,7 @@ path = "src/main.rs"
 [features]
 # Local co-op test harness (harness.rs): only for tools\build.ps1 -Test, never shipped.
 harness = []
+profiler = []
 
 [dependencies]
 hlbc = { path = "vendor/hlbc", default-features = false }

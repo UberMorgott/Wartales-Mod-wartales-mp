@@ -1,0 +1,299 @@
+//! Render-thread D3D11 timestamps. The GPU interval can include gaps in CPU submission.
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::ptr::null_mut;
+use std::sync::Once;
+
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+
+use crate::dll::shim_log;
+use crate::steam::fn_ptr;
+
+type Ptr = *mut c_void;
+const DEPTH: usize = 8;
+const TIMESTAMP: u32 = 2;
+const TIMESTAMP_DISJOINT: u32 = 3;
+const DONOTFLUSH: u32 = 1;
+
+// Both exports read the same driver global. Present then uses its swap chain at +16.
+const GET_RVA: usize = 0x13a0;
+const GET: &[u8] = &[0x48, 0x8b, 0x05, 0x21, 0xcd, 0, 0, 0xc3];
+const PRESENT_RVA: usize = 0x1600;
+const PRESENT: &[u8] = &[
+    0x48, 0x83, 0xec, 0x28, 0x48, 0x8b, 0x05, 0xbd, 0xca, 0, 0, 0x44, 0x8b, 0xc9, 0x44, 0x8b, 0xc2,
+    0x41, 0x8b, 0xd1, 0x48, 0x8b, 0x48, 0x10, 0x48, 0x8b, 0x01, 0xff, 0x50, 0x40,
+];
+
+// Slots from ID3D11DeviceVtbl / ID3D11DeviceContextVtbl in d3d11.h, including IUnknown.
+unsafe fn method<F: Copy>(object: Ptr, slot: usize) -> F {
+    // SAFETY: the caller supplies a live COM interface and its method's exact slot and ABI.
+    unsafe { fn_ptr((*object.cast::<*const *const c_void>()).add(slot).read()) }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Driver {
+    device: Ptr,
+    context: Ptr,
+}
+
+fn warn_once(reason: &str, hr: i32) {
+    static LOG: Once = Once::new();
+    LOG.call_once(|| {
+        shim_log(&format!(
+            "profiler: GPU timing unavailable: {reason} ({hr:#010x})"
+        ));
+    });
+}
+
+fn driver() -> Driver {
+    // SAFETY: the game owns directx.hdll during the render callback. Never cache an export
+    // or dereference a previous frame's driver. Only the inspected x64 layout is supported.
+    unsafe {
+        let module = GetModuleHandleW(windows_sys::w!("directx.hdll"));
+        if module.is_null() {
+            return Driver::default();
+        }
+        let Some(get) = GetProcAddress(module, windows_sys::s!("directx_get_driver")) else {
+            warn_once("no directx_get_driver", 0);
+            return Driver::default();
+        };
+        let Some(present) = GetProcAddress(module, windows_sys::s!("directx_present")) else {
+            warn_once("no directx_present", 0);
+            return Driver::default();
+        };
+        if (get as usize).wrapping_sub(module as usize) != GET_RVA
+            || (present as usize).wrapping_sub(module as usize) != PRESENT_RVA
+            || std::slice::from_raw_parts(get as *const u8, GET.len()) != GET
+            || std::slice::from_raw_parts(present as *const u8, PRESENT.len()) != PRESENT
+        {
+            warn_once("unknown directx.hdll layout", 0);
+            return Driver::default();
+        }
+        let get: unsafe extern "C" fn() -> *const Driver = fn_ptr(get as *const c_void);
+        get().as_ref().copied().unwrap_or_default()
+    }
+}
+
+fn release(object: Ptr) {
+    // SAFETY: each caller transfers one owned COM reference to IUnknown::Release.
+    unsafe { method::<unsafe extern "system" fn(Ptr) -> u32>(object, 2)(object) };
+}
+
+struct Query(Ptr);
+
+impl Drop for Query {
+    fn drop(&mut self) {
+        release(self.0);
+    }
+}
+
+impl Query {
+    fn create(device: Ptr, kind: u32) -> Result<Self, i32> {
+        type CreateQuery = unsafe extern "system" fn(Ptr, *const u32, *mut Ptr) -> i32;
+        let mut out = null_mut();
+        // SAFETY: ID3D11Device::CreateQuery takes D3D11_QUERY_DESC { Query, MiscFlags }.
+        let hr =
+            unsafe { method::<CreateQuery>(device, 24)(device, [kind, 0].as_ptr(), &raw mut out) };
+        if hr != 0 || out.is_null() {
+            return Err(hr);
+        }
+        Ok(Self(out))
+    }
+
+    fn end(&self, ctx: Ptr) {
+        // SAFETY: the immediate context and query belong to the same live device.
+        unsafe { method::<unsafe extern "system" fn(Ptr, Ptr)>(ctx, 28)(ctx, self.0) };
+    }
+
+    fn read<T: Default>(&self, ctx: Ptr) -> Result<Option<T>, i32> {
+        type GetData = unsafe extern "system" fn(Ptr, Ptr, Ptr, u32, u32) -> i32;
+        let mut data = T::default();
+        let size = u32::try_from(size_of::<T>()).unwrap();
+        // SAFETY: callers pair the query type with its SDK payload (u64 or Disjoint).
+        let hr = unsafe {
+            method::<GetData>(ctx, 29)(ctx, self.0, (&raw mut data).cast(), size, DONOTFLUSH)
+        };
+        match hr {
+            0 => Ok(Some(data)),
+            1 => Ok(None), // S_FALSE: try again on another frame.
+            _ => Err(hr),
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Disjoint {
+    frequency: u64,
+    disjoint: i32,
+}
+
+impl Disjoint {
+    fn nanos(&self, start: u64, stop: u64) -> u64 {
+        if self.disjoint != 0 || self.frequency == 0 || stop <= start {
+            return 0;
+        }
+        let ns = u128::from(stop - start) * 1_000_000_000 / u128::from(self.frequency);
+        u64::try_from(ns).unwrap_or_default()
+    }
+}
+
+struct Slot {
+    clock: Query,
+    start: Query,
+    stop: Query,
+    frame: Option<u64>,
+}
+
+impl Slot {
+    fn poll(&self, ctx: Ptr) -> Result<Option<u64>, i32> {
+        let Some(clock) = self.clock.read::<Disjoint>(ctx)? else {
+            return Ok(None);
+        };
+        let Some(start) = self.start.read(ctx)? else {
+            return Ok(None);
+        };
+        Ok(self.stop.read(ctx)?.map(|stop| clock.nanos(start, stop)))
+    }
+}
+
+#[derive(Default)]
+struct Ring {
+    driver: Driver,
+    slots: Vec<Slot>,
+    head: usize,
+    pending: usize,
+    open: Option<u64>,
+}
+
+impl Ring {
+    fn init(&mut self) -> Result<(), i32> {
+        let device = self.driver.device;
+        let mut immediate = null_mut();
+        // SAFETY: GetImmediateContext on the game's live device returns one owned reference.
+        unsafe {
+            method::<unsafe extern "system" fn(Ptr, *mut Ptr)>(device, 40)(
+                device,
+                &raw mut immediate,
+            );
+        }
+        if immediate.is_null() {
+            return Err(0);
+        }
+        release(immediate);
+        if immediate != self.driver.context {
+            return Err(0);
+        }
+        for _ in 0..DEPTH {
+            self.slots.push(Slot {
+                clock: Query::create(device, TIMESTAMP_DISJOINT)?,
+                start: Query::create(device, TIMESTAMP)?,
+                stop: Query::create(device, TIMESTAMP)?,
+                frame: None,
+            });
+        }
+        Ok(())
+    }
+
+    fn close(&mut self, presented: bool) {
+        if let Some(frame) = self.open.take() {
+            let slot = &mut self.slots[(self.head + self.pending) % DEPTH];
+            slot.stop.end(self.driver.context);
+            slot.clock.end(self.driver.context);
+            slot.frame = presented.then_some(frame);
+            self.pending += 1;
+        }
+    }
+
+    fn begin(&mut self, frame: u64) -> Result<(), i32> {
+        let current = driver();
+        if current != self.driver {
+            *self = Self {
+                driver: current,
+                ..Self::default()
+            };
+            if !current.device.is_null() && !current.context.is_null() {
+                self.init()?;
+            }
+        }
+        if self.slots.is_empty() {
+            return Ok(());
+        }
+        self.close(false); // No Present marker in the previous iteration.
+        let ctx = current.context;
+        while self.pending > 0 {
+            let slot = &self.slots[self.head];
+            let Some(ns) = slot.poll(ctx)? else { break };
+            if let Some(id) = slot.frame {
+                super::gpu_result(id, ns);
+            }
+            self.head = (self.head + 1) % DEPTH;
+            self.pending -= 1;
+        }
+        if self.pending < DEPTH {
+            let slot = &self.slots[(self.head + self.pending) % DEPTH];
+            // SAFETY: ID3D11DeviceContext::Begin on an idle TIMESTAMP_DISJOINT query.
+            unsafe { method::<unsafe extern "system" fn(Ptr, Ptr)>(ctx, 27)(ctx, slot.clock.0) };
+            slot.start.end(ctx);
+            self.open = Some(frame);
+        }
+        Ok(())
+    }
+}
+
+thread_local! {
+    static RING: RefCell<Ring> = RefCell::default();
+}
+
+pub(super) fn begin(frame: u64) {
+    RING.with_borrow_mut(|ring| {
+        if let Err(hr) = ring.begin(frame) {
+            ring.slots.clear(); // Retry only for a new device or context.
+            warn_once("D3D11 query or immediate context", hr);
+        }
+    });
+}
+
+pub(super) fn end() {
+    RING.with_borrow_mut(|ring| {
+        if ring.open.is_some() {
+            if ring.driver == driver() {
+                ring.close(true);
+            } else {
+                *ring = Ring::default();
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Disjoint, GET, GET_RVA, PRESENT, PRESENT_RVA};
+
+    #[test]
+    fn installed_directx_driver_matches() {
+        let path = std::path::Path::new(r"D:\Steam\steamapps\common\Wartales\directx.hdll");
+        if !path.exists() {
+            eprintln!("skip: no {}", path.display());
+            return;
+        }
+        let image = std::fs::read(path).unwrap();
+        // The inspected .text section starts at RVA 0x1000, file offset 0x400.
+        for (rva, code) in [(GET_RVA, GET), (PRESENT_RVA, PRESENT)] {
+            let offset = rva - 0x1000 + 0x400;
+            assert_eq!(&image[offset..offset + code.len()], code);
+        }
+    }
+
+    #[test]
+    fn invalid_gpu_intervals_are_missing() {
+        let mut clock = Disjoint::default();
+        assert_eq!(clock.nanos(1, 10), 0);
+        clock.frequency = 10_000_000;
+        assert_eq!(clock.nanos(0, 50_000_000_000), 5_000_000_000_000);
+        assert_eq!(clock.nanos(10, 1), 0);
+        clock.disjoint = 1;
+        assert_eq!(clock.nanos(1, 10), 0);
+    }
+}

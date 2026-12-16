@@ -68,6 +68,8 @@ mod npc_inspect;
 mod own_top;
 mod party_inventory;
 mod patch_queue;
+#[cfg(feature = "profiler")]
+pub mod profiler;
 mod ping_cell;
 mod prepared_skill;
 mod ready_start;
@@ -155,7 +157,8 @@ fn progress_step(before: usize) {
 macro_rules! passes {
     ($($pass:expr;)*) => {
         progress_begin(
-            <[&str]>::len(&[$(stringify!($pass)),*]) as u32 + cfg!(feature = "harness") as u32,
+            <[&str]>::len(&[$(stringify!($pass)),*]) as u32 + cfg!(feature = "harness") as u32
+                + cfg!(feature = "profiler") as u32,
         );
         $(
             let before = skipped_count();
@@ -268,6 +271,12 @@ pub fn patch_image(image: &[u8]) -> Result<Vec<u8>> {
     {
         let before = skipped_count();
         harness::patch_harness(&mut code);
+        progress_step(before);
+    }
+    #[cfg(feature = "profiler")]
+    {
+        let before = skipped_count();
+        profiler::patch(&mut code)?;
         progress_step(before);
     }
     jit_globals::patch_jit_globals(&mut code);

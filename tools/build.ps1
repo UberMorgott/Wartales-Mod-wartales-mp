@@ -34,6 +34,7 @@ $built = Join-Path $crate "$target\release\winmm.dll"
 # WMP_TEST_SEAM; a release file must contain neither (ASCII or UTF-16).
 $latin = [Text.Encoding]::GetEncoding(28591)
 $text = $latin.GetString([IO.File]::ReadAllBytes($built))
+if ($text.Contains('WMP_PROFILER')) { throw "profiler leaked into $built" }
 $hit = foreach ($m in 'WMP_TEST_SEAM', 'WARTALES_MP_TEST_INSTANCE') {
     if ($text.Contains($m) -or $text.Contains(($m.ToCharArray() -join "`0"))) { $m }
 }

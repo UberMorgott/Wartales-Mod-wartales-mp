@@ -13,6 +13,8 @@ pub mod forward;
 pub mod gamelog;
 pub mod hook;
 pub mod pe;
+#[cfg(feature = "profiler")]
+mod profiler;
 pub mod splash;
 
 pub mod applog;

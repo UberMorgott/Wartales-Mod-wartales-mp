@@ -26,6 +26,7 @@
 #   coop.ps1 drag    -Inst A -X 1 -Y 2 -X2 3 -Y2 4 [-Steps 8] [-StepMs 300] [-Tag t]  press, move, release (shots per step)
 #                    [-Right] [-HoldKey W [-KeyAt 0] [-Lead 1000]]  right button; a key held during it
 #   coop.ps1 wheel   -Inst A -X 1 -Y 2 [-Delta -1]  mouse wheel notches at a pixel (negative = down)
+#   coop.ps1 mark    -Inst A -Tag S03   start a profiler interval; -Tag stop ends it
 #   coop.ps1 shot    [-Inst A,B] [-Tag x] PrintWindow screenshot per window
 #   coop.ps1 place   [-Inst A,B] [-W 852 -H 480]  windows side by side
 #   coop.ps1 close   -Inst B              WM_CLOSE (Alt+F4, soft)
@@ -41,7 +42,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0, Mandatory)]
-    [ValidateSet('start', 'cmd', 'wait', 'key', 'click', 'drag', 'wheel', 'shot', 'place', 'close', 'kill', 'freeze', 'thaw', 'drop', 'stop', 'status', 'logs')]
+    [ValidateSet('start', 'cmd', 'wait', 'key', 'click', 'drag', 'wheel', 'mark', 'shot', 'place', 'close', 'kill', 'freeze', 'thaw', 'drop', 'stop', 'status', 'logs')]
     [string]$Action,
     [string[]]$Inst = @('A', 'B'),
     [string]$Line = 'dump',
@@ -224,6 +225,19 @@ switch ($Action) {
             Write-Host "$i window up, harness channel active"
         }
         Write-Host "run: $run"
+    }
+    'mark' {
+        if ($Tag -cnotmatch '^[A-Za-z0-9_-]{1,48}$') { throw 'mark requires a short alphanumeric -Tag' }
+        $run = Run-Dir
+        foreach ($i in $Inst) {
+            $p = Game-Proc $run $i
+            if (-not $p) { throw "$i is not running" }
+            $base = Join-Path (Mod-Dir $run $i) "profile-$($p.Id)"
+            if (-not (Test-Path -LiteralPath "$base.jsonl")) { throw "no profiler trace for $i" }
+            # Stopwatch uses the same QPC clock as the DLL. Never poll files on the game thread.
+            [IO.File]::AppendAllText("$base.marks", "$([Diagnostics.Stopwatch]::GetTimestamp()) $Tag`n")
+            Write-Host "${i}: $Tag $base.jsonl"
+        }
     }
     'cmd' {
         $run = Run-Dir

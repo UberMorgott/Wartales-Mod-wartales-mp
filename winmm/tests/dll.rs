@@ -36,6 +36,7 @@ fn u32_fn(m: HMODULE, name: &CStr) -> U32Fn {
 fn built_dll() -> PathBuf {
     let features: Vec<&str> = [
         ("harness", cfg!(feature = "harness")),
+        ("profiler", cfg!(feature = "profiler")),
         ("weaponswap", cfg!(feature = "weaponswap")),
     ]
     .into_iter()
