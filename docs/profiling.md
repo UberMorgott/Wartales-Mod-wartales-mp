@@ -31,7 +31,7 @@ Start-Sleep -Seconds 3
 $run = (Get-Content "$root\runs\current.txt" -Raw).Trim()
 $id = (Get-Content "$run\run.json" -Raw | ConvertFrom-Json).A.pid
 $trace = "$run\A\wartales-mp\profile-$id.jsonl"
-python -B tools/harness/summarize.py $trace --scene S03 > "$run\S03.jsonl"
+cargo run --locked --release --manifest-path tools/summarize/Cargo.toml -- $trace --scene S03 > "$run\S03.jsonl"
 Get-Content "$run\S03.jsonl" -Tail 1
 ~~~
 
