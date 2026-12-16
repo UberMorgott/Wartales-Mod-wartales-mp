@@ -1,10 +1,13 @@
 //! Render-thread D3D11 timestamps. The GPU interval can include gaps in CPU submission.
 use std::cell::RefCell;
 use std::ffi::c_void;
+use std::mem::ManuallyDrop;
 use std::ptr::null_mut;
-use std::sync::Once;
+use std::sync::{Once, OnceLock};
 
-use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetModuleHandleExW, GetProcAddress, GET_MODULE_HANDLE_EX_FLAG_PIN,
+};
 
 use crate::dll::shim_log;
 use crate::steam::fn_ptr;
@@ -46,21 +49,27 @@ fn warn_once(reason: &str, hr: i32) {
     });
 }
 
-fn driver() -> Driver {
-    // SAFETY: the game owns directx.hdll during the render callback. Never cache an export
-    // or dereference a previous frame's driver. Only the inspected x64 layout is supported.
+type GetDriver = unsafe extern "C" fn() -> *const Driver;
+
+fn resolve_driver() -> Option<GetDriver> {
+    // SAFETY: pin the module for the cached export and validate the inspected x64 layout.
     unsafe {
-        let module = GetModuleHandleW(windows_sys::w!("directx.hdll"));
-        if module.is_null() {
-            return Driver::default();
+        let mut module = null_mut();
+        if GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_PIN,
+            windows_sys::w!("directx.hdll"),
+            &raw mut module,
+        ) == 0
+        {
+            return None;
         }
         let Some(get) = GetProcAddress(module, windows_sys::s!("directx_get_driver")) else {
             warn_once("no directx_get_driver", 0);
-            return Driver::default();
+            return None;
         };
         let Some(present) = GetProcAddress(module, windows_sys::s!("directx_present")) else {
             warn_once("no directx_present", 0);
-            return Driver::default();
+            return None;
         };
         if (get as usize).wrapping_sub(module as usize) != GET_RVA
             || (present as usize).wrapping_sub(module as usize) != PRESENT_RVA
@@ -68,11 +77,19 @@ fn driver() -> Driver {
             || std::slice::from_raw_parts(present as *const u8, PRESENT.len()) != PRESENT
         {
             warn_once("unknown directx.hdll layout", 0);
-            return Driver::default();
+            return None;
         }
-        let get: unsafe extern "C" fn() -> *const Driver = fn_ptr(get as *const c_void);
-        get().as_ref().copied().unwrap_or_default()
+        Some(fn_ptr(get as *const c_void))
     }
+}
+
+fn driver() -> Driver {
+    static GET_DRIVER: OnceLock<Option<GetDriver>> = OnceLock::new();
+    let Some(get) = GET_DRIVER.get_or_init(resolve_driver) else {
+        return Driver::default();
+    };
+    // SAFETY: only the export is cached. The render callback owns the current driver.
+    unsafe { get().as_ref().copied().unwrap_or_default() }
 }
 
 fn release(object: Ptr) {
@@ -243,7 +260,8 @@ impl Ring {
 }
 
 thread_local! {
-    static RING: RefCell<Ring> = RefCell::default();
+    // Never release COM objects under the loader lock during TLS teardown.
+    static RING: RefCell<ManuallyDrop<Ring>> = RefCell::default();
 }
 
 pub(super) fn begin(frame: u64) {
@@ -261,7 +279,7 @@ pub(super) fn end() {
             if ring.driver == driver() {
                 ring.close(true);
             } else {
-                *ring = Ring::default();
+                **ring = Ring::default();
             }
         }
     });
@@ -270,6 +288,14 @@ pub(super) fn end() {
 #[cfg(test)]
 mod tests {
     use super::{Disjoint, GET, GET_RVA, PRESENT, PRESENT_RVA};
+
+    #[test]
+    fn gpu_tls_has_no_destructor() {
+        fn check<T>(_: &T) {
+            assert!(!std::mem::needs_drop::<T>());
+        }
+        super::RING.with(check);
+    }
 
     #[test]
     fn installed_directx_driver_matches() {

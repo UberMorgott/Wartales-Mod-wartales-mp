@@ -106,7 +106,9 @@ impl Timeline {
                 if exit {
                     if let Some(pos) = self.stack.iter().rposition(|&(i, _)| i == index) {
                         self.incomplete |= pos + 1 != self.stack.len();
-                        self.zones[index][1] += at - self.stack[pos].1;
+                        if !self.stack[..pos].iter().any(|&(i, _)| i == index) {
+                            self.zones[index][1] += at - self.stack[pos].1;
+                        }
                         self.stack.truncate(pos);
                     } else {
                         self.incomplete = true;
@@ -217,6 +219,8 @@ mod tests {
             boundary(1),
             zone(110, 1, false),
             zone(120, 2, false),
+            zone(121, 1, false),
+            zone(124, 1, true),
             zone(130, 2, true),
             zone(160, 1, true),
             zone(180, 0, true),
@@ -233,7 +237,8 @@ mod tests {
             .into_iter()
             .map(Result::unwrap)
             .collect();
-        assert_eq!(rows[0]["zones"][1], serde_json::json!([1, 50, 40]));
+        assert_eq!(rows[0]["zones"][1], serde_json::json!([2, 50, 43]));
+        assert_eq!(rows[0]["zones"][2], serde_json::json!([1, 10, 7]));
         assert_eq!(rows[0]["zones"][DRAW][0], 7);
         assert_eq!(rows[0]["alloc"], serde_json::json!([50, 2]));
         assert_eq!(rows[0]["valid"], true);

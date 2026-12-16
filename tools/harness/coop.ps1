@@ -233,6 +233,7 @@ switch ($Action) {
             $p = Game-Proc $run $i
             if (-not $p) { throw "$i is not running" }
             $base = Join-Path (Mod-Dir $run $i) "profile-$($p.Id)"
+            $base = [IO.Path]::GetFullPath($base, $PWD.ProviderPath)
             if (-not (Test-Path -LiteralPath "$base.jsonl")) { throw "no profiler trace for $i" }
             # Stopwatch uses the same QPC clock as the DLL. Never poll files on the game thread.
             [IO.File]::AppendAllText("$base.marks", "$([Diagnostics.Stopwatch]::GetTimestamp()) $Tag`n")

@@ -67,7 +67,8 @@ def summarize(path, tag):
         elif "process" in r and start <= r["process"] < stop:
             memory.append(r)
         elif "frame" in r and start <= r["start"] < r["end"] <= stop:
-            first = first or r["start"]
+            if first is None:
+                first = r["start"]
             last = r["end"]
             dropped += r["dropped"]
             # Keep a slow frame with an exception in the histogram. Its zones are unreliable.
@@ -87,7 +88,14 @@ def summarize(path, tag):
                 alloc_ticks += dt
     if not times:
         raise ValueError("no complete frames inside interval")
-    pauses = sorted((r for r in pauses if first <= r["gc"] < last), key=lambda r: r["gc"])
+    pauses = sorted((r for r in pauses if r["end"] > first and r["gc"] < last),
+                    key=lambda r: r["gc"])
+    for p in pauses:
+        # Without exact mark timestamps, only the unavoidably overlapping STW is known.
+        clipped = max(0, first - p["gc"]) + max(0, p["end"] - last)
+        if p["stw_lower"] >= 0:
+            p["stw_lower"] = max(0, p["stw_lower"] - clipped)
+        p["gc"], p["end"] = max(first, p["gc"]), min(last, p["end"])
     seconds = sum(times) / 1000
     good = len(times) - invalid
     frame_stats = distribution(times)

@@ -77,15 +77,24 @@ impl Ring {
     }
 
     fn push(&self, value: Event) {
-        let next = self
-            .head
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |h| {
-                (h.wrapping_sub(self.tail.load(Ordering::Acquire)) < self.slots.len())
-                    .then(|| h.wrapping_add(1))
-            });
-        let Ok(h) = next else {
-            self.lost.fetch_add(1, Ordering::Relaxed);
-            return;
+        let h = loop {
+            let h = self.head.load(Ordering::Relaxed);
+            let tail = self.tail.load(Ordering::Acquire);
+            if h.wrapping_sub(tail) >= self.slots.len() {
+                // Another producer and the consumer may both have passed h.
+                if self.head.load(Ordering::Relaxed) != h {
+                    continue;
+                }
+                self.lost.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            if self
+                .head
+                .compare_exchange_weak(h, h.wrapping_add(1), Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                break h;
+            }
         };
         let slot = &self.slots[h % self.slots.len()];
         // SAFETY: reserved by this producer, not yet published.
@@ -265,6 +274,29 @@ mod tests {
         assert_eq!(marker(MAGIC + 3, std::ptr::null(), 0), Some((1, true)));
         assert_eq!(marker(MAGIC, c"x".as_ptr().cast(), 0), None);
         assert_eq!(marker(MAGIC, std::ptr::null(), 1), None);
+    }
+
+    #[test]
+    fn concurrent_drain_with_spare_capacity() {
+        let q = Ring::new(8192);
+        std::thread::scope(|s| {
+            for ns in 0..4 {
+                let q = &q;
+                s.spawn(move || {
+                    for frame in 0..2000 {
+                        q.push(Event::Gpu { frame, ns });
+                    }
+                });
+            }
+            let mut received = 0;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while received < 8000 && std::time::Instant::now() < deadline {
+                // SAFETY: this test is the sole consumer.
+                received += usize::from(unsafe { q.pop() }.is_some());
+            }
+            assert_eq!(q.lost.load(Ordering::Relaxed), 0);
+            assert_eq!(received, 8000);
+        });
     }
 
     #[test]
