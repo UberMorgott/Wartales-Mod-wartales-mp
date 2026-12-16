@@ -37,8 +37,7 @@
 //       slot            LobbyState.addSlot() (the lobby's "+": a loaded save
 //                       admits a new player only into an opened slot).
 //       start           LoadMultiGame.startGame() of the open lobby window.
-//       solostart       open the selected local fixture using the single-host
-//                       TitleScreen.start options of LoadMultiGame.startGame.
+//       solo <file>     load an exact local solo save after checking its header.
 //       backup <n>      onClick of Pause.backups[n] (the pause menu's backup
 //                       button n, a st.SaveKey) of the open Pause window.
 //       give <n>        host fixture: Unit.swapOwner (what the vanilla Transfer
@@ -83,6 +82,7 @@
 //       choose          the open ChooseUnit: select its first unit with no
 //                       disable reason, validate (Confirm).
 //       tutorial        the open Tutorial: close (Continue, runs its callback).
+//       intro           close the solo new game's WelcomeMessage.
 //       craft / confirm the open Craft: forgeRecipe(selectedRecipe); the open
 //                       Confirm: onResult(true), else the open CraftConfirm: onResult().
 //       forgehit <k>    the open ForgeAction: validateStep(metalShards[k]).
@@ -283,8 +283,6 @@ struct Ctx {
     load_game: RefFun,
     convert_game: RefFun,
     lmg_t: RefType,
-    lmg_current: RefField,
-    local_file: RefField,
     start_game: RefFun,
     add_slot: RefFun,
     pause_t: RefType,
@@ -411,7 +409,7 @@ struct Ctx {
     cb_t: RefType,
     dynobj_t: RefType,
     state_player: (RefField, RefType),
-    /// `welcome`: ui.win.WelcomeMessage and its close (the Start button's call).
+    /// `welcome`: ui.win.WaitConnexionCoop and its close (the Start button's call).
     welcome: (RefType, RefFun),
     /// `tree`: ui.win.UnitInfo and its switchShowLevelTree (the level-tree button);
     /// `tree <y>`: its scrollarea (h2d.Flow) and Flow.set_scrollPosY.
@@ -435,6 +433,7 @@ struct Ctx {
     ujob: UJob,
     /// `tutorial`: ui.win.Tutorial and its close (the Continue button).
     tutorial: (RefType, RefFun),
+    intro: (RefType, RefFun),
     /// `lpstop`: ui.win.LockPick and its stopActivity (the Leave button's onClick).
     lpstop: (RefType, RefFun),
     np: NpF,
@@ -893,11 +892,6 @@ fn plan(code: &Bytecode) -> Result<Ctx> {
     let load_game = mfn(load_t, "loadGame", &[load_t], void_t)?;
     let convert_game = mfn(load_t, "convertGame", &[load_t], void_t)?;
     let lmg_t = obj_type(code, "ui.win.LoadMultiGame")?;
-    let lmg_current = typed(code, lmg_t, "current", load_current.1)?;
-    let (local_file, local_t) = field_of_virtual(code, load_current.1, "localFile")?;
-    if local_t != str_t {
-        bail!("save info localFile is not a String");
-    }
     let start_game = mfn(lmg_t, "startGame", &[lmg_t], void_t)?;
     let pause_backups = typed(code, pause_t, "backups", arr_t)?;
     let elem_t = obj_type(code, "ui.comp.Element")?;
@@ -1062,8 +1056,6 @@ fn plan(code: &Bytecode) -> Result<Ctx> {
         load_game,
         convert_game,
         lmg_t,
-        lmg_current,
-        local_file,
         start_game,
         add_slot,
         pause_t,
@@ -1474,6 +1466,10 @@ fn plan(code: &Bytecode) -> Result<Ctx> {
         },
         tutorial: {
             let t = obj_type(code, "ui.win.Tutorial")?;
+            (t, mfn(t, "close", &[t], void_t)?)
+        },
+        intro: {
+            let t = obj_type(code, "ui.win.WelcomeMessage")?;
             (t, mfn(t, "close", &[t], void_t)?)
         },
         ujob: {
@@ -2134,9 +2130,6 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
     let s_k = super::asm::string_ref(code, "k");
     let k_start_choice = super::asm::string_ref(code, "startChoice");
     let k_save_name = super::asm::string_ref(code, "saveName");
-    let k_file = super::asm::string_ref(code, "saveFile");
-    let k_local = super::asm::string_ref(code, "localSaveFile");
-    let k_friendly = super::asm::string_ref(code, "isCoopFriendly");
     let mut gs = |v: &'static str| str_global(code, c.str_t, v);
     let s_inst = gs("WARTALES_MP_TEST_INSTANCE");
     let s_bench = gs("WARTALES_MP_BENCH");
@@ -2154,7 +2147,8 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
     let s_join = gs("join ");
     let s_newgame = gs("newgame");
     let s_start = gs("start");
-    let s_solo = gs("solostart");
+    let s_solo = gs("solo ");
+    let s_save_dir = gs("save/");
     let s_slot = gs("slot");
     let s_backup = gs("backup ");
     let s_give = gs("give ");
@@ -2176,6 +2170,7 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
     let s_learn = gs("learn ");
     let s_equip = gs("equip ");
     let s_tutorial = gs("tutorial");
+    let s_intro = gs("intro");
     let s_lpstop = gs("lpstop");
     let s_tile = gs("tile");
     let s_sdrag = gs("sdrag");
@@ -2357,6 +2352,7 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
     let unit2 = r.r(c.unit_t);
     let jcb = r.r(c.ujob.cb_t);
     let tw = r.r(c.tutorial.0);
+    let intro = r.r(c.intro.0);
     let lpw = r.r(c.lpstop.0);
     let (npw, sl, sl_e, o3) = (
         r.r(c.np.t),
@@ -2641,8 +2637,77 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
     a.go("ack");
     a.label("not_savelist");
 
+    // Exact file, normal save filters and vanilla validation. Never convert a
+    // solo campaign or dispatch a multiplayer save to the lobby.
+    verb(&mut a, s_solo, "not_solo", Some(k5));
+    a.gg(res, s_nosave);
+    a.gg(s2, s_save_dir);
+    a.call(aid, c.add, &[s2, s]);
+    a.gg(lmode, c.load_solo_mode);
+    a.call(list, c.load_games, &[lmode]);
+    a.if_null(list, "ack");
+    a.fld(n, list, c.arr_len);
+    a.fld(arr, list, c.arr_arr.0);
+    a.int(ix, k0);
+    a.loop_head("solo_find");
+    a.jmp(
+        Opcode::JSGte {
+            a: ix,
+            b: n,
+            offset: 0,
+        },
+        "ack",
+    );
+    a.op(Opcode::GetArray {
+        dst: d,
+        array: arr,
+        index: ix,
+    });
+    a.op(Opcode::Incr { dst: ix });
+    a.op(Opcode::ToVirtual { dst: cur, src: d });
+    a.if_null(cur, "solo_find");
+    a.fld(s, cur, c.save_file);
+    a.if_null(s, "solo_find");
+    a.fld(i, s, c.str_len);
+    a.fld(kk, aid, c.str_len);
+    a.jmp(
+        Opcode::JNotEq {
+            a: i,
+            b: kk,
+            offset: 0,
+        },
+        "solo_find",
+    );
+    a.call(i, c.index_of, &[s, aid, ni]);
+    a.int(kk, k0);
+    a.jmp(
+        Opcode::JNotEq {
+            a: i,
+            b: kk,
+            offset: 0,
+        },
+        "solo_find",
+    );
+    a.fld(hdr, cur, c.save_header.0);
+    a.if_null(hdr, "ack");
+    a.fld(multi, hdr, c.header_multi.0);
+    a.if_set(multi, "ack");
+    a.op(Opcode::New { dst: lw });
+    a.call(void, c.load_ctor, &[lw, lmode]);
+    a.setf(lw, c.load_current.0, cur);
+    a.call(void, c.load_game, &[lw]);
+    a.gg(res, s_ok);
+    a.go("ack");
+    a.label("not_solo");
+
+    let reject_bench = |a: &mut Asm| {
+        a.gg(s2, s_bench);
+        a.call(aid, c.get_env, &[s2]);
+        a.if_set(aid, "ack");
+    };
     // verb: host  (title: lobby from the newest save; game: in-game reload)
     verb(&mut a, s_host, "not_host", None);
+    reject_bench(&mut a);
     a.gg(res, s_nosave);
     a.gg(lmode, c.load_solo_mode);
     a.gg(gcls, c.game_g);
@@ -2777,6 +2842,7 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
 
     // verb: join <code>  (title screen)
     verb(&mut a, s_join, "not_join", Some(k5));
+    reject_bench(&mut a);
     a.call(void, c.title_join, &[s]);
     a.gg(res, s_ok);
     a.go("ack");
@@ -2818,16 +2884,9 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
     a.go("ack");
     a.label("not_newgame");
 
-    // A saved co-op roster can have absent players. Start the local fixture
-    // without attempting to connect to them or editing their slots.
-    verb(&mut a, s_solo, "normal_start", None);
-    a.gg(s, s_bench);
-    a.call(s2, c.get_env, &[s]);
-    a.if_null(s2, "ack");
-    a.go("find_load");
-    a.label("normal_start");
+    // verb: start  (host, lobby window)
     verb(&mut a, s_start, "not_start", None);
-    a.label("find_load");
+    reject_bench(&mut a);
     a.gg(res, s_nowindow);
     a.op(Opcode::Type {
         dst: ty,
@@ -2836,39 +2895,6 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
     a.call(win, find, &[ty]);
     a.if_null(win, "ack");
     a.op(Opcode::SafeCast { dst: lmg, src: win });
-    verb(&mut a, s_solo, "start_lobby", None);
-    a.gg(tcls, c.title.0);
-    a.fld(ts, tcls, c.title.2);
-    a.if_null(ts, "ack");
-    a.fld(cur, lmg, c.lmg_current);
-    a.if_null(cur, "ack");
-    a.op(Opcode::New { dst: dobj });
-    for (key, field) in [(k_file, c.save_file), (k_local, c.local_file)] {
-        a.fld(s, cur, field);
-        a.op(Opcode::DynSet {
-            obj: dobj,
-            field: key,
-            src: s,
-        });
-    }
-    a.op(Opcode::Bool {
-        dst: b,
-        value: ValBool(true),
-    });
-    a.op(Opcode::DynSet {
-        obj: dobj,
-        field: k_friendly,
-        src: b,
-    });
-    a.op(Opcode::ToVirtual {
-        dst: ng_opts,
-        src: dobj,
-    });
-    a.op(Opcode::Ref { dst: ng_rb, src: b });
-    a.call(void, c.title_start.0, &[ts, ng_opts, ng_rb]);
-    a.gg(res, s_ok);
-    a.go("ack");
-    a.label("start_lobby");
     a.call(void, c.start_game, &[lmg]);
     a.gg(res, s_ok);
     a.go("ack");
@@ -3490,21 +3516,22 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
     a.go("ack");
     a.label("not_choose");
 
-    // verb: tutorial  (the open ui.win.Tutorial: its close, the Continue button:
-    // runs the tutorial's callback, e.g. a mini-game's window closure)
-    verb(&mut a, s_tutorial, "not_tutorial", None);
-    a.gg(res, s_nowindow);
-    a.op(Opcode::Type {
-        dst: ty,
-        ty: c.tutorial.0,
-    });
-    a.call(win, find, &[ty]);
-    a.if_null(win, "ack");
-    a.op(Opcode::SafeCast { dst: tw, src: win });
-    a.call(void, c.tutorial.1, &[tw]);
-    a.gg(res, s_ok);
-    a.go("ack");
-    a.label("not_tutorial");
+    // Run each window's own close callback, including new-game initialization.
+    for (cmd, (t, close), dst, next) in [
+        (s_tutorial, c.tutorial, tw, "not_tutorial"),
+        (s_intro, c.intro, intro, "not_intro"),
+    ] {
+        verb(&mut a, cmd, next, None);
+        a.gg(res, s_nowindow);
+        a.op(Opcode::Type { dst: ty, ty: t });
+        a.call(win, find, &[ty]);
+        a.if_null(win, "ack");
+        a.op(Opcode::SafeCast { dst, src: win });
+        a.call(void, close, &[dst]);
+        a.gg(res, s_ok);
+        a.go("ack");
+        a.label(next);
+    }
 
     // verb: song  (the open ui.win.SongRepertoire: onSongChoose, its Play button)
     verb(&mut a, s_song, "not_song", None);

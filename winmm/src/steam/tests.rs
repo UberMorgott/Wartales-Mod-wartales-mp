@@ -21,6 +21,14 @@ use crate::Log;
 
 type Lines = Arc<Mutex<Vec<String>>>;
 
+#[cfg(any(feature = "harness", feature = "profiler"))]
+#[test]
+fn test_builds_reject_real_lobby_publication() {
+    use crate::sdrbridge::Wire;
+    assert!(!super::Sdr.set_lobby_invite("TEST"));
+    assert!(super::Sdr.set_lobby_invite(""));
+}
+
 struct T {
     t: Box<Transport>,
     lines: Lines,

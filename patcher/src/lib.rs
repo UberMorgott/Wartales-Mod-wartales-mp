@@ -68,10 +68,10 @@ mod npc_inspect;
 mod own_top;
 mod party_inventory;
 mod patch_queue;
-#[cfg(feature = "profiler")]
-pub mod profiler;
 mod ping_cell;
 mod prepared_skill;
+#[cfg(feature = "profiler")]
+pub mod profiler;
 mod ready_start;
 mod rest_report;
 mod returning_units;
@@ -267,6 +267,8 @@ pub fn patch_image(image: &[u8]) -> Result<Vec<u8>> {
     patch_queue::patch_patch_queue(&mut code);
     jit_names::patch_jit_names(&mut code);
     }
+    #[cfg(any(feature = "harness", feature = "profiler"))]
+    disable_steam_lobbies(&mut code)?;
     #[cfg(feature = "harness")]
     {
         let before = skipped_count();
@@ -281,6 +283,49 @@ pub fn patch_image(image: &[u8]) -> Result<Vec<u8>> {
     }
     jit_globals::patch_jit_globals(&mut code);
     finish(&code, image.len())
+}
+
+// The game can also invite directly through steam.hdll, independently of MP's
+// automatic friends lobby. Test binaries must never dispatch either path.
+#[cfg(any(feature = "harness", feature = "profiler"))]
+fn disable_steam_lobbies(code: &mut Bytecode) -> Result<()> {
+    for name in ["lobby_invite_friends", "lobby_invite_user", "create_lobby"] {
+        let native = code
+            .natives
+            .iter()
+            .find(|n| s(code, n.lib) == "steam" && s(code, n.name) == name)
+            .with_context(|| format!("missing steam.{name}"))?
+            .findex;
+        let mut replaced = 0;
+        for f in &mut code.functions {
+            for op in &mut f.ops {
+                let dst = match *op {
+                    Opcode::Call1 { fun, dst, .. }
+                    | Opcode::Call2 { fun, dst, .. }
+                    | Opcode::Call3 { fun, dst, .. }
+                        if fun == native =>
+                    {
+                        dst
+                    }
+                    _ => continue,
+                };
+                *op = match (name, &code.types[f.regs[dst.0 as usize].0]) {
+                    ("lobby_invite_friends", Type::Void) => Opcode::Nop,
+                    ("lobby_invite_user", Type::Bool) => Opcode::Bool {
+                        dst,
+                        value: hlbc::types::ValBool(false),
+                    },
+                    ("create_lobby", Type::Abstract { .. }) => Opcode::Null { dst },
+                    _ => bail!("unexpected steam.{name} result"),
+                };
+                replaced += 1;
+            }
+        }
+        if replaced != 1 || code.functions.iter().any(|f| calls(f, native)) {
+            bail!("unexpected call sites for steam.{name}");
+        }
+    }
+    Ok(())
 }
 
 /// Only the weapon-set pass (the standalone weapon-swap DLL, winmm feature
@@ -1436,6 +1481,31 @@ mod tests {
                 let hdr_size = i32::from_le_bytes(grown[4..8].try_into().unwrap()) as usize;
                 assert_eq!(hdr_size, grown.len(), "{path}: v7 file_size not updated");
                 Bytecode::deserialize(&mut grown.as_slice()).expect("re-deserialize grown");
+            }
+        }
+    }
+
+    #[cfg(any(feature = "harness", feature = "profiler"))]
+    #[test]
+    fn test_images_cannot_create_or_invite_to_steam_lobbies() {
+        for path in [
+            crate::asm::testutil::HLBOOT,
+            r"D:\Steam\steamapps\common\Wartales\sdlboot.dat",
+        ] {
+            let Ok(image) = std::fs::read(path) else {
+                continue;
+            };
+            let mut code = read(&image);
+            disable_steam_lobbies(&mut code).unwrap();
+            for n in &code.natives {
+                if s(&code, n.lib) == "steam"
+                    && matches!(
+                        s(&code, n.name),
+                        "lobby_invite_friends" | "lobby_invite_user" | "create_lobby"
+                    )
+                {
+                    assert!(!code.functions.iter().any(|f| calls(f, n.findex)));
+                }
             }
         }
     }

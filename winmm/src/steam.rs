@@ -218,7 +218,9 @@ extern "C" fn detour_run_callbacks() {
         if let Some(t) = SDR.get() {
             t.on_run_callbacks();
         }
-        lobby().pump();
+        if !cfg!(any(feature = "harness", feature = "profiler")) {
+            lobby().pump();
+        }
     });
 }
 
@@ -331,6 +333,9 @@ fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
 
 /// Called once from the dll worker: polls for steam.hdll and brings SDR up.
 pub fn start() {
+    if cfg!(any(feature = "harness", feature = "profiler")) {
+        shim_log("bench: automatic Steam lobby publication disabled");
+    }
     spawn("wartales-mp steam", || {
         // P2P natives are first called only once a lobby starts a game, so
         // the poll wins the race comfortably.
@@ -378,6 +383,9 @@ impl Wire for Sdr {
     }
 
     fn set_lobby_invite(&self, invite: &str) -> bool {
+        if cfg!(any(feature = "harness", feature = "profiler")) {
+            return invite.is_empty();
+        }
         lobby().set_invite(invite.as_bytes())
     }
 }

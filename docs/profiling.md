@@ -17,7 +17,7 @@ cargo build --locked --release --manifest-path tools/summarize/Cargo.toml
 - Use the resulting cargo\release\winmm.dll only in the isolated test tree. The ordinary build script deliberately rejects profiler binaries. Build with only profiler for real solo measurements without harness changes. Omit both features for the control. Keep the DLL identical on both co-op peers.
 - Use the harness feature alone for the command-driven control. WARTALES_MP_BENCH enables the file channel while preserving the display mode and save identity. Leave WARTALES_MP_TEST_INSTANCE unset. Give each instance private saves, prefs, console, app data and caches including shadercache.dx and refshaders.cache2. Keep the data packs identical. The stock setup script links some top-level caches.
 - Use an isolated, game-validated prefs.sav with globalVol=0 and noSound=false. A text edit invalidates the game's checksum and can reset the sound level. The launcher checks the zero field, not the checksum. Never use an unverified file. Launch only through bench-desktop on its own Win32 desktop. Never switch desktops or send real input.
-- Verify WMP_PROFILER, bytecode success and both GC hooks in shim.log. Capture only after loading settles. Use a unique tag per interval. A new mark closes the previous one. Stop the interval while the game is still running, allow several seconds for pending queries, then summarize.
+- Use only verified solo copies compatible with the installed packs. Never mix multiplayer saves into the active fixture. The bench rejects host, join and start. Both harness and profiler builds disable automatic Steam lobby advertising, lobby creation and invites. Verify the publication guard, WMP_PROFILER and successful patching in shim.log and both GC hooks in the trace. Capture only after loading settles. Use a unique tag per interval. A new mark closes the previous one.
 
 ~~~powershell
 $root = "$bench\harness" # private fixture in $root\A
@@ -45,23 +45,24 @@ while (!(Test-Path $log) -or !(Select-String $log -Pattern 'game: harness: WMP_T
 }
 Start-Sleep -Seconds 6
 # Use only cmd.txt and sidecar marks.
-& $c cmd -Root $root -Inst A -Line 'host save162'
-Start-Sleep -Seconds 4
-& $c cmd -Root $root -Inst A -Line solostart
-& $c wait -Root $root -Inst A -Until '$s.hasGameplayStarted -and $s.mode -eq "world.World"'
+if (!(Select-String -Path $log -Pattern 'bench: automatic Steam lobby publication disabled' -Quiet)) { throw 'missing lobby guard' }
+# For a fixed fixture use 'solo <filename.dat>' instead of newgame and intro.
+& $c cmd -Root $root -Inst A -Line newgame
+& $c wait -Root $root -Inst A -Until '$s.hasGameplayStarted -and !$s.isMulti -and !$s.lobby -and $s.mode -eq "world.World"'
+& $c cmd -Root $root -Inst A -Line intro
 Start-Sleep -Seconds 10
 & $c mark -Root $root -Inst A -Tag S02
 Start-Sleep -Seconds 45
 & $c mark -Root $root -Inst A -Tag stop
-& .\tools\harness\scenarios\perf.ps1 -Root $root -Inst A -Tag S03
+# For S03 pass verified integer FromX, ToX and Y coordinates to scenarios\perf.ps1.
 Start-Sleep -Seconds 3
 New-Item -ItemType File "$la\bench-close" | Out-Null
 $launcher.WaitForExit()
 $run = (Get-Content "$root\runs\current.txt" -Raw).Trim()
 $id = (Get-Content "$run\run.json" -Raw | ConvertFrom-Json).A.pid
 $trace = "$run\A\wartales-mp\profile-$id.jsonl"
-& "$bin\summarize.exe" $trace --scene S03 > "$run\S03.jsonl"
-Get-Content "$run\S03.jsonl" -Tail 1
+& "$bin\summarize.exe" $trace --scene S02 > "$run\S02.jsonl"
+Get-Content "$run\S02.jsonl" -Tail 1
 ~~~
 
 - Repeat from identical save, camera, resolution, AA, FPS cap and cache state. Verify the scene and endpoints with dump. Discard runs with unexpected modes or dropped events. Capture savelist, world static and walking, town/camp, battle and reload loops for 30–60 seconds first.
