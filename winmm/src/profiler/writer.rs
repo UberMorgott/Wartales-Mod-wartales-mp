@@ -14,22 +14,46 @@ use windows_sys::Win32::System::ProcessStatus::{
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
 
+type Counters = Option<[u64; 2]>;
+
+fn delta(before: Counters, after: Counters) -> Counters {
+    let [bytes, count] = before?;
+    let [end_bytes, end_count] = after?;
+    Some([end_bytes.checked_sub(bytes)?, end_count.checked_sub(count)?])
+}
+
 #[derive(Default)]
 struct Timeline {
     frame: u64,
     start: i64,
     last: i64,
-    stats: Option<[u64; 3]>,
+    stats: Counters,
+    last_stats: Counters,
     lost: usize,
     incomplete: bool,
-    stack: Vec<(usize, i64)>,
+    stack: Vec<(usize, i64, Counters)>,
     // Calls, inclusive and exclusive wall time in QPC ticks.
-    zones: [[i64; 3]; ZONES.len()],
+    zones: Vec<[i64; 3]>,
+    // Process-wide HL counters, attributed to main-thread intervals.
+    allocations: Vec<[u64; 4]>,
+    gpu_frame: u64,
+    passes: Vec<(usize, u64, u32)>,
 }
 
 fn line(out: &mut impl Write, row: &impl Serialize) -> io::Result<()> {
     serde_json::to_writer(&mut *out, row)?;
     out.write_all(b"\n")
+}
+
+struct ZoneAlloc<'a>(&'a [[u64; 4]]);
+
+impl Serialize for ZoneAlloc<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().enumerate().filter_map(|(index, &values)| {
+            let [bytes, count, self_bytes, self_count] = values;
+            (values != [0; 4]).then_some((index, bytes, count, self_bytes, self_count))
+        }))
+    }
 }
 
 #[derive(Serialize)]
@@ -40,17 +64,47 @@ struct Sample<'a> {
     end: i64,
     valid: bool,
     dropped: usize,
-    alloc: Option<[u64; 2]>,
+    alloc: Counters,
     heap_bytes: Option<u64>,
     zones: &'a [[i64; 3]],
+    zone_alloc: Option<ZoneAlloc<'a>>,
 }
 
 impl Timeline {
-    fn advance(&mut self, at: i64) {
-        if let Some(&(i, _)) = self.stack.last() {
+    fn zone(&mut self, at: i64, index: usize, exit: bool, stats: Counters) {
+        if self.frame == 0 {
+            return;
+        }
+        let change = delta(self.last_stats, stats);
+        // A missing or regressing snapshot invalidates this frame's attribution.
+        self.last_stats = change.and(stats);
+        if let Some(&(i, _, _)) = self.stack.last() {
             self.zones[i][2] += at - self.last;
+            if let Some([bytes, count]) = change {
+                self.allocations[i][2] += bytes;
+                self.allocations[i][3] += count;
+            }
         }
         self.last = at;
+        if !exit {
+            self.zones[index][0] += 1;
+            self.stack.push((index, at, stats));
+            return;
+        }
+        let Some(pos) = self.stack.iter().rposition(|&(i, ..)| i == index) else {
+            self.incomplete = true;
+            return;
+        };
+        self.incomplete |= pos + 1 != self.stack.len();
+        if !self.stack[..pos].iter().any(|&(i, ..)| i == index) {
+            let (_, start, before) = self.stack[pos];
+            self.zones[index][1] += at - start;
+            if let Some([bytes, count]) = delta(before, self.last_stats) {
+                self.allocations[index][0] += bytes;
+                self.allocations[index][1] += count;
+            }
+        }
+        self.stack.truncate(pos);
     }
 
     fn event(&mut self, out: &mut impl Write, event: Event) -> io::Result<()> {
@@ -66,11 +120,9 @@ impl Timeline {
                 draws,
                 lost,
             } => {
+                let current = stats.map(|[bytes, count, _]| [bytes, count]);
                 if self.frame != 0 {
                     self.zones[DRAW][0] = i64::from(draws);
-                    let alloc = self.stats.zip(stats).and_then(|(a, b)| {
-                        Some([b[0].checked_sub(a[0])?, b[1].checked_sub(a[1])?])
-                    });
                     let valid = !self.incomplete
                         && self.stack.is_empty()
                         && self.lost == lost
@@ -84,40 +136,35 @@ impl Timeline {
                             end: at,
                             valid,
                             dropped: lost - self.lost,
-                            alloc,
+                            alloc: delta(self.stats, current),
                             heap_bytes: stats.map(|s| s[2]),
                             zones: &self.zones,
+                            zone_alloc: (valid && delta(self.last_stats, current).is_some())
+                                .then_some(ZoneAlloc(&self.allocations)),
                         },
                     )?;
                 }
                 self.frame = frame;
                 self.last = at;
                 self.start = at;
-                self.stats = stats;
+                self.stats = current;
+                self.last_stats = current;
                 self.lost = lost;
                 self.incomplete = false;
                 self.stack.clear();
-                self.stack.push((0, at));
-                self.zones.fill([0; 3]);
+                self.stack.push((0, at, current));
+                self.zones.clear();
+                self.zones.resize(ZONES.len(), [0; 3]);
+                self.allocations.clear();
+                self.allocations.resize(ZONES.len(), [0; 4]);
                 self.zones[0][0] = 1;
             }
-            Event::Zone { at, index, exit } => {
-                self.advance(at);
-                if exit {
-                    if let Some(pos) = self.stack.iter().rposition(|&(i, _)| i == index) {
-                        self.incomplete |= pos + 1 != self.stack.len();
-                        if !self.stack[..pos].iter().any(|&(i, _)| i == index) {
-                            self.zones[index][1] += at - self.stack[pos].1;
-                        }
-                        self.stack.truncate(pos);
-                    } else {
-                        self.incomplete = true;
-                    }
-                } else {
-                    self.zones[index][0] += 1;
-                    self.stack.push((index, at));
-                }
-            }
+            Event::Zone {
+                at,
+                index,
+                exit,
+                stats,
+            } => self.zone(at, index, exit, stats),
             Event::Gc {
                 start,
                 end,
@@ -126,7 +173,29 @@ impl Timeline {
                 out,
                 &serde_json::json!({"gc":start,"end":end,"stw_lower":stopped}),
             )?,
-            Event::Gpu { frame, ns } => line(out, &serde_json::json!({"gpu":frame,"ns":ns}))?,
+            Event::GpuPass {
+                frame,
+                index,
+                ns,
+                calls,
+            } => {
+                if frame != self.gpu_frame {
+                    self.passes.clear();
+                    self.gpu_frame = frame;
+                }
+                self.passes.push((index, ns, calls));
+            }
+            Event::Gpu { frame, ns } => {
+                // A lost total must not attach one frame's passes to another.
+                if frame != self.gpu_frame {
+                    self.passes.clear();
+                }
+                line(
+                    out,
+                    &serde_json::json!({"gpu":frame,"ns":ns,"passes":self.passes}),
+                )?;
+                self.passes.clear();
+            }
         }
         Ok(())
     }
@@ -176,6 +245,8 @@ pub(super) fn run(file: File) -> io::Result<()> {
     line(
         &mut out,
         &serde_json::json!({"qpc_hz":hz,"pid":std::process::id(),"zones":ZONES,
+        "zone_alloc_fields":["index","bytes","count","self_bytes","self_count"],
+        "gpu_pass_fields":["index","self_ns","calls"],
         "build":option_env!("WARTALES_MP_BUILD"),"harness":cfg!(feature="harness")}),
     )?;
     let q = EVENTS.get().expect("queue initialized before spawn");
@@ -194,7 +265,8 @@ pub(super) fn run(file: File) -> io::Result<()> {
             next = Instant::now() + Duration::from_secs(1);
         }
         out.flush()?;
-        std::thread::sleep(Duration::from_millis(25));
+        // Deep probes can fill the ring in a few frames.
+        std::thread::sleep(Duration::from_millis(4));
     }
 }
 
@@ -210,11 +282,16 @@ mod tests {
             at: i64::try_from(frame * 100).unwrap(),
             frame,
             tid: 1,
-            stats: Some([frame * 50, frame * 2, 512]),
+            stats: Some([frame * 1000, frame * 100, 512]),
             draws: 7,
             lost: 0,
         };
-        let zone = |at, index, exit| Event::Zone { at, index, exit };
+        let zone = |at: u64, index, exit| Event::Zone {
+            at: i64::try_from(at).unwrap(),
+            index,
+            exit,
+            stats: Some([at * 10, at]),
+        };
         for e in [
             boundary(1),
             zone(110, 1, false),
@@ -230,6 +307,15 @@ mod tests {
             boundary(3),
             zone(350, 0, true),
             boundary(4),
+            zone(420, 1, false),
+            Event::Zone {
+                at: 430,
+                index: 1,
+                exit: true,
+                stats: Some([4000, 420]),
+            },
+            zone(460, 0, true),
+            boundary(5),
         ] {
             t.event(&mut out, e).unwrap();
         }
@@ -240,11 +326,55 @@ mod tests {
         assert_eq!(rows[0]["zones"][1], serde_json::json!([2, 50, 43]));
         assert_eq!(rows[0]["zones"][2], serde_json::json!([1, 10, 7]));
         assert_eq!(rows[0]["zones"][DRAW][0], 7);
-        assert_eq!(rows[0]["alloc"], serde_json::json!([50, 2]));
+        assert_eq!(rows[0]["alloc"], serde_json::json!([1000, 100]));
+        assert_eq!(
+            rows[0]["zone_alloc"],
+            serde_json::json!([
+                [0, 800, 80, 300, 30],
+                [1, 500, 50, 430, 43],
+                [2, 100, 10, 70, 7],
+            ])
+        );
         assert_eq!(rows[0]["valid"], true);
         assert_eq!(rows[1]["valid"], false);
+        assert!(rows[1]["zone_alloc"].is_null());
         assert_eq!(rows[2]["valid"], true);
+        assert_eq!(
+            rows[2]["zone_alloc"],
+            serde_json::json!([[0, 500, 50, 500, 50]])
+        );
+        assert_eq!(rows[3]["valid"], true);
+        assert!(rows[3]["zone_alloc"].is_null());
         let os = process();
         assert!(os["threads"].as_u64().unwrap() > 0 && os["private_bytes"].as_u64().unwrap() > 0);
+    }
+
+    #[test]
+    fn delayed_passes_stay_with_their_gpu_frame() {
+        let mut t = Timeline::default();
+        let mut out = Vec::new();
+        let pass = |frame| Event::GpuPass {
+            frame,
+            index: 17,
+            ns: 80,
+            calls: 2,
+        };
+        for event in [
+            pass(2),
+            Event::Gpu { frame: 3, ns: 300 },
+            pass(4),
+            Event::Gpu { frame: 4, ns: 400 },
+        ] {
+            t.event(&mut out, event).unwrap();
+        }
+        let rows: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&out)
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(rows[0]["passes"], serde_json::json!([]));
+        assert_eq!(
+            rows[1],
+            serde_json::json!({"gpu":4, "ns":400, "passes":[[17,80,2]]})
+        );
     }
 }

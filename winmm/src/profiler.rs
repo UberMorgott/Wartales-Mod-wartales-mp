@@ -32,6 +32,7 @@ enum Event {
         at: i64,
         index: usize,
         exit: bool,
+        stats: Option<[u64; 2]>,
     },
     Gc {
         start: i64,
@@ -41,6 +42,12 @@ enum Event {
     Gpu {
         frame: u64,
         ns: u64,
+    },
+    GpuPass {
+        frame: u64,
+        index: usize,
+        ns: u64,
+        calls: u32,
     },
 }
 
@@ -192,11 +199,14 @@ unsafe extern "C" fn profile_event(id: i32, data: *const u8, len: i32) {
             gpu::begin(FRAME.get());
         } else if index == PRESENT && !exit {
             gpu::end();
+        } else {
+            gpu::pass(index, exit);
         }
         q.push(Event::Zone {
             at: now(),
             index,
             exit,
+            stats: gc::stats().map(|[bytes, count, _]| [bytes, count]),
         });
     }
 }

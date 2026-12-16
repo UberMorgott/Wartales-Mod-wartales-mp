@@ -5,6 +5,7 @@ use std::mem::ManuallyDrop;
 use std::ptr::null_mut;
 use std::sync::{Once, OnceLock};
 
+use wartales_tips::profiler::{GPU_PASSES, ZONES};
 use windows_sys::Win32::System::LibraryLoader::{
     GetModuleHandleExW, GetProcAddress, GET_MODULE_HANDLE_EX_FLAG_PIN,
 };
@@ -14,6 +15,19 @@ use crate::steam::fn_ptr;
 
 type Ptr = *mut c_void;
 const DEPTH: usize = 8;
+// An odd stride samples both phases of passes that run on alternate frames.
+const PASS_STRIDE: u64 = 9;
+const MAX_INTERVALS: usize = 64;
+const PASS_INDEX: [Option<usize>; ZONES.len()] = {
+    let mut indices = [None; ZONES.len()];
+    let mut i = 0;
+    while i < GPU_PASSES.len() {
+        assert!(indices[GPU_PASSES[i]].is_none());
+        indices[GPU_PASSES[i]] = Some(i);
+        i += 1;
+    }
+    indices
+};
 const TIMESTAMP: u32 = 2;
 const TIMESTAMP_DISJOINT: u32 = 3;
 const DONOTFLUSH: u32 = 1;
@@ -156,22 +170,129 @@ impl Disjoint {
     }
 }
 
+struct Mark {
+    pass: usize,
+    exit: bool,
+    tick: u64,
+}
+
+// Attribute each interval only to its innermost pass. Reject the whole sample
+// on missing markers, overflow or inconsistent timestamps.
+fn pass_totals(marks: &[Mark], start: u64, stop: u64) -> Option<[(u64, u32); GPU_PASSES.len()]> {
+    if marks.len() > MAX_INTERVALS * 2 {
+        return None;
+    }
+    let mut totals = [(0_u64, 0_u32); GPU_PASSES.len()];
+    let mut stack = [0_usize; MAX_INTERVALS];
+    let mut depth = 0_usize;
+    let mut last = start;
+    for &Mark { pass, exit, tick } in marks {
+        let delta = tick.checked_sub(last)?;
+        if depth > 0 {
+            totals[stack[depth - 1]].0 += delta;
+        }
+        if exit {
+            depth = depth.checked_sub(1)?;
+            if stack[depth] != pass {
+                return None;
+            }
+        } else {
+            *stack.get_mut(depth)? = pass;
+            depth += 1;
+            totals[pass].1 += 1;
+        }
+        last = tick;
+    }
+    (depth == 0 && last <= stop).then_some(totals)
+}
+
+// A single preallocated pool travels with the sampled frame until its
+// disjoint query completes. No query reuse while that frame is in flight.
+struct PassSample {
+    queries: Vec<Query>,
+    marks: Vec<Mark>,
+}
+
+impl PassSample {
+    fn create(device: Ptr) -> Result<Self, i32> {
+        Ok(Self {
+            queries: (0..MAX_INTERVALS * 2)
+                .map(|_| Query::create(device, TIMESTAMP))
+                .collect::<Result<_, _>>()?,
+            marks: Vec::with_capacity(MAX_INTERVALS * 2 + 1),
+        })
+    }
+
+    fn stamp(&mut self, ctx: Ptr, pass: usize, exit: bool) {
+        let pos = self.marks.len();
+        if pos > self.queries.len() {
+            return;
+        }
+        // Keep one extra marker to detect overflow instead of publishing a prefix.
+        self.marks.push(Mark {
+            pass,
+            exit,
+            tick: 0,
+        });
+        if let Some(query) = self.queries.get(pos) {
+            query.end(ctx);
+        }
+    }
+
+    fn publish(&mut self, ctx: Ptr, frame: u64, clock: &Disjoint, start: u64, stop: u64) {
+        let Some(events) = super::EVENTS.get() else {
+            return;
+        };
+        for (mark, query) in self.marks.iter_mut().zip(&self.queries) {
+            // Never stall the whole-frame queue for an unavailable subquery.
+            let Ok(Some(tick)) = query.read(ctx) else {
+                return;
+            };
+            mark.tick = tick;
+        }
+        let Some(totals) = pass_totals(&self.marks, start, stop) else {
+            return;
+        };
+        for (&index, (ticks, calls)) in GPU_PASSES.iter().zip(totals) {
+            let ns = clock.nanos(0, ticks);
+            if ns > 0 {
+                events.push(super::Event::GpuPass {
+                    frame,
+                    index,
+                    ns,
+                    calls,
+                });
+            }
+        }
+    }
+}
+
 struct Slot {
     clock: Query,
     start: Query,
     stop: Query,
     frame: Option<u64>,
+    passes: Option<PassSample>,
 }
 
 impl Slot {
-    fn poll(&self, ctx: Ptr) -> Result<Option<u64>, i32> {
+    fn poll(&mut self, ctx: Ptr) -> Result<Option<u64>, i32> {
         let Some(clock) = self.clock.read::<Disjoint>(ctx)? else {
             return Ok(None);
         };
         let Some(start) = self.start.read(ctx)? else {
             return Ok(None);
         };
-        Ok(self.stop.read(ctx)?.map(|stop| clock.nanos(start, stop)))
+        let Some(stop) = self.stop.read(ctx)? else {
+            return Ok(None);
+        };
+        let ns = clock.nanos(start, stop);
+        if ns != 0 {
+            if let (Some(frame), Some(sample)) = (self.frame, &mut self.passes) {
+                sample.publish(ctx, frame, &clock, start, stop);
+            }
+        }
+        Ok(Some(ns))
     }
 }
 
@@ -182,6 +303,7 @@ struct Ring {
     head: usize,
     pending: usize,
     open: Option<u64>,
+    available: Option<PassSample>,
 }
 
 impl Ring {
@@ -208,7 +330,14 @@ impl Ring {
                 start: Query::create(device, TIMESTAMP)?,
                 stop: Query::create(device, TIMESTAMP)?,
                 frame: None,
+                passes: None,
             });
+        }
+        match PassSample::create(device) {
+            Ok(sample) => self.available = Some(sample),
+            Err(hr) => shim_log(&format!(
+                "profiler: GPU pass queries unavailable ({hr:#010x})"
+            )),
         }
         Ok(())
     }
@@ -240,8 +369,12 @@ impl Ring {
         self.close(false); // No Present marker in the previous iteration.
         let ctx = current.context;
         while self.pending > 0 {
-            let slot = &self.slots[self.head];
+            let slot = &mut self.slots[self.head];
             let Some(ns) = slot.poll(ctx)? else { break };
+            if let Some(mut sample) = slot.passes.take() {
+                sample.marks.clear();
+                self.available = Some(sample);
+            }
             if let Some(id) = slot.frame {
                 super::gpu_result(id, ns);
             }
@@ -249,7 +382,10 @@ impl Ring {
             self.pending -= 1;
         }
         if self.pending < DEPTH {
-            let slot = &self.slots[(self.head + self.pending) % DEPTH];
+            let slot = &mut self.slots[(self.head + self.pending) % DEPTH];
+            if frame.is_multiple_of(PASS_STRIDE) {
+                slot.passes = self.available.take();
+            }
             // SAFETY: ID3D11DeviceContext::Begin on an idle TIMESTAMP_DISJOINT query.
             unsafe { method::<unsafe extern "system" fn(Ptr, Ptr)>(ctx, 27)(ctx, slot.clock.0) };
             slot.start.end(ctx);
@@ -268,7 +404,28 @@ pub(super) fn begin(frame: u64) {
     RING.with_borrow_mut(|ring| {
         if let Err(hr) = ring.begin(frame) {
             ring.slots.clear(); // Retry only for a new device or context.
+            ring.available = None;
             warn_once("D3D11 query or immediate context", hr);
+        }
+    });
+}
+
+pub(super) fn pass(index: usize, exit: bool) {
+    let Some(pass) = PASS_INDEX[index] else {
+        return;
+    };
+    RING.with_borrow_mut(|ring| {
+        if ring.open.is_none() {
+            return;
+        }
+        let slot = (ring.head + ring.pending) % DEPTH;
+        let current = ring.driver;
+        if let Some(sample) = &mut ring.slots[slot].passes {
+            if current == driver() {
+                sample.stamp(current.context, pass, exit);
+            } else {
+                **ring = Ring::default();
+            }
         }
     });
 }
@@ -287,7 +444,38 @@ pub(super) fn end() {
 
 #[cfg(test)]
 mod tests {
-    use super::{Disjoint, GET, GET_RVA, PRESENT, PRESENT_RVA};
+    use super::{pass_totals, Disjoint, Mark, GET, GET_RVA, MAX_INTERVALS, PRESENT, PRESENT_RVA};
+
+    #[test]
+    fn nested_and_repeated_passes_charge_each_tick_once() {
+        let event = |pass, exit, tick| Mark { pass, exit, tick };
+        let marks = [
+            event(0, false, 5),
+            event(1, false, 7),
+            event(1, true, 10),
+            event(0, true, 15),
+            event(1, false, 20),
+            event(1, true, 24),
+        ];
+        let totals = pass_totals(&marks, 1, 25).unwrap();
+        assert_eq!(totals[0], (7, 1));
+        assert_eq!(totals[1], (7, 2));
+        let recursive = [
+            event(1, false, 1),
+            event(1, false, 2),
+            event(1, true, 3),
+            event(1, true, 4),
+        ];
+        assert_eq!(pass_totals(&recursive, 1, 4).unwrap()[1], (3, 2));
+        assert!(pass_totals(&marks[..3], 1, 25).is_none());
+        assert!(pass_totals(&marks[1..], 1, 25).is_none());
+        assert!(pass_totals(&marks, 6, 25).is_none());
+        assert!(pass_totals(&marks, 1, 23).is_none());
+        let too_many: Vec<_> = (0..=MAX_INTERVALS)
+            .flat_map(|_| [event(0, false, 2), event(0, true, 2)])
+            .collect();
+        assert!(pass_totals(&too_many, 1, 25).is_none());
+    }
 
     #[test]
     fn gpu_tls_has_no_destructor() {

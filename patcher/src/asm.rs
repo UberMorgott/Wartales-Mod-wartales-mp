@@ -48,6 +48,31 @@ impl Asm {
         self.ops.push(o);
     }
 
+    pub(crate) fn call(&mut self, dst: Reg, fun: RefFun, args: &[Reg]) {
+        self.op(match *args {
+            [] => Opcode::Call0 { dst, fun },
+            [arg0] => Opcode::Call1 { dst, fun, arg0 },
+            [arg0, arg1] => Opcode::Call2 {
+                dst,
+                fun,
+                arg0,
+                arg1,
+            },
+            [arg0, arg1, arg2] => Opcode::Call3 {
+                dst,
+                fun,
+                arg0,
+                arg1,
+                arg2,
+            },
+            _ => Opcode::CallN {
+                dst,
+                fun,
+                args: args.to_vec(),
+            },
+        });
+    }
+
     /// A jump op (offset placeholder) to `label`.
     pub(crate) fn jmp(&mut self, o: Opcode, label: &'static str) {
         self.fix.push((self.ops.len(), label));

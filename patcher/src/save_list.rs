@@ -9,7 +9,7 @@
 // list keeps the header and that flag; the data is thrown away. So opening
 // the window costs a full decode of every save.
 //
-// Two edits:
+// Two linked edits and an independent bounded I/O pass:
 //   1. readSaveHeader: a copy of readSave without the inflate and the
 //      signature check (corrupted stays false; header.compressed is still set
 //      to false as vanilla does). processFiles' list read calls it; its catch
@@ -20,9 +20,11 @@
 //      fails), into current.corrupted; failing both counts as corrupted. So the vanilla
 //      "save file corrupted" refusal still fires, for the one save loaded.
 //
-// Validated before editing; a mismatch skips the pass (logged).
+//   3. Replace the list's Storage.read with a bounded WTA5 reader when
+//      the runtime exposes all required file operations.
+// Validated before editing. A mismatch skips the affected pass (logged).
 
-use super::asm::{push_fn, Asm, Regs, Snap};
+use super::asm::{push_fn, Asm, Regs};
 use super::*;
 
 struct Plan {
@@ -34,6 +36,7 @@ struct Plan {
     /// processFiles: its function index and the list read call.
     pf_fi: usize,
     pf_call: usize,
+    pf_read: usize,
     /// What checkSave reuses from processFiles / loadGames.
     read: RefFun,
     loc_g: RefGlobal,
@@ -187,7 +190,7 @@ fn plan(code: &Bytecode) -> Result<Plan> {
         bail!("processFiles: readSave argument fields");
     }
     // `GetGlobal loc; Call2 bytes = Storage.read(path, loc)`.
-    let reads: Vec<(RefFun, RefGlobal, Reg, Reg)> = (1..pf_call)
+    let reads: Vec<_> = (1..pf_call)
         .filter_map(|i| match (&pf.ops[i - 1], &pf.ops[i]) {
             (
                 &Opcode::GetGlobal { dst: l, global },
@@ -198,12 +201,12 @@ fn plan(code: &Bytecode) -> Result<Plan> {
                     arg1,
                 },
             ) if dst == bytes && arg1 == l && fname(code, fun) == "read" => {
-                Some((fun, global, arg0, l))
+                Some((i, fun, global, arg0, l))
             }
             _ => None,
         })
         .collect();
-    let [(read, loc_g, path, loc)] = reads[..] else {
+    let [(pf_read, read, loc_g, path, loc)] = reads[..] else {
         bail!(
             "processFiles: expected one Storage.read, found {}",
             reads.len()
@@ -296,6 +299,7 @@ fn plan(code: &Bytecode) -> Result<Plan> {
         ret_new,
         pf_fi,
         pf_call,
+        pf_read,
         read,
         loc_g,
         add,
@@ -437,6 +441,251 @@ fn add_check(code: &mut Bytecode, p: &Plan, void_t: RefType) -> Result<RefFun> {
     push_fn(code, vec![p.info_t], void_t, r.0, a.finish(), dbg)
 }
 
+/// Storage.readInput uses the same filename normalization and location as
+/// Storage.read. Only the listing closure calls this helper. Preserve the
+/// vanilla chunk decoder by feeding it the real header and two empty chunks
+/// (signature and data). Never pass that buffer to a load or integrity check.
+fn bounded(code: &mut Bytecode, p: &Plan) -> Result<()> {
+    use crate::mirror::int;
+    use hlbc::types::RefEnumConstruct;
+
+    let void = code.functions[p.lg_fi].regs[p.lg_void.0 as usize];
+    let i = RefType(
+        code.types
+            .iter()
+            .position(|t| matches!(t, Type::I32))
+            .context("missing I32")?,
+    );
+    let bytes = p.bytes_t;
+    let input = obj_type(code, "haxe.io.Input")?;
+    let file = obj_type(code, "sys.io.FileInput")?;
+    let storage = "mpman.$Storage";
+    let args = [p.str_t, p.loc_t];
+    let resolve = |class: &str, name: &str, args: &[RefType], ret: RefType| -> Result<RefFun> {
+        let f = crate::diag::static_fn(code, class, name)?.findex;
+        let (params, result) = sig(code, f)?;
+        if params != args || result != ret {
+            bail!("unexpected {class}.{name} signature");
+        }
+        Ok(f)
+    };
+    if resolve(storage, "read", &args, bytes)? != p.read || !is_sub(code, file, input) {
+        bail!("unexpected storage or input type");
+    }
+    let open = resolve(storage, "readInput", &args, input)?;
+    let read = resolve("haxe.io.Input", "readInt32", &[input], i)?;
+    let fill = resolve(
+        "haxe.io.Input",
+        "readFullBytes",
+        &[input, bytes, i, i],
+        void,
+    )?;
+    let alloc = resolve("haxe.io.$Bytes", "alloc", &[i], bytes)?;
+    let get = resolve("haxe.io.Bytes", "get", &[bytes, i], i)?;
+    let set = resolve("haxe.io.Bytes", "setInt32", &[bytes, i, i], void)?;
+    let tell = resolve("sys.io.FileInput", "tell", &[file], i)?;
+    let seek_t = *fun_args(
+        code,
+        crate::diag::static_fn(code, "sys.io.FileInput", "seek")?,
+    )
+    .get(2)
+    .context("missing FileSeek")?;
+    let seek = resolve("sys.io.FileInput", "seek", &[file, i, seek_t], void)?;
+    let Type::Enum { constructs, .. } = &code.types[seek_t.0] else {
+        bail!("invalid FileSeek")
+    };
+    let variant = |name: &str| {
+        constructs
+            .iter()
+            .position(|v| s(code, v.name) == name && v.params.is_empty())
+            .map(RefEnumConstruct)
+            .with_context(|| format!("missing FileSeek.{name}"))
+    };
+    let (cur, end) = (variant("SeekCur")?, variant("SeekEnd")?);
+    let close = resolve("haxe.io.Input", "close", &[input], void)?;
+    let close = obj(code, input)?
+        .protos
+        .iter()
+        .find(|p| p.findex == close && p.pindex >= 0)
+        .context("Input.close is not virtual")?
+        .pindex;
+    let mut r = Regs(args.to_vec());
+    let (v, exc, stream, f, mode, out, buf) = (
+        r.r(void),
+        r.r(p.exc_t),
+        r.r(input),
+        r.r(file),
+        r.r(seek_t),
+        r.r(bytes),
+        r.r(bytes),
+    );
+    let (zero, four, eight, magic, n, k, tmp, size) = (
+        r.r(i),
+        r.r(i),
+        r.r(i),
+        r.r(i),
+        r.r(i),
+        r.r(i),
+        r.r(i),
+        r.r(i),
+    );
+    let mut a = Asm::new();
+    a.op(Opcode::Null { dst: stream });
+    a.op(Opcode::Null { dst: out });
+    a.jmp(Opcode::Trap { exc, offset: 0 }, "close");
+    a.call(stream, open, &[Reg(0), Reg(1)]);
+    a.jmp(
+        Opcode::JNull {
+            reg: stream,
+            offset: 0,
+        },
+        "done",
+    );
+    a.op(Opcode::SafeCast {
+        dst: f,
+        src: stream,
+    });
+    int(&mut a, code, zero, 0);
+    int(&mut a, code, four, 4);
+    int(&mut a, code, eight, 8);
+    int(&mut a, code, k, i32::from_le_bytes(*b"WTA5"));
+    a.call(magic, read, &[stream]);
+    a.jmp(
+        Opcode::JNotEq {
+            a: magic,
+            b: k,
+            offset: 0,
+        },
+        "done",
+    );
+    a.call(n, read, &[stream]);
+    a.jmp(
+        Opcode::JSLte {
+            a: n,
+            b: zero,
+            offset: 0,
+        },
+        "done",
+    );
+    int(&mut a, code, k, 64 * 1024);
+    a.jmp(
+        Opcode::JSGt {
+            a: n,
+            b: k,
+            offset: 0,
+        },
+        "done",
+    );
+    // Bytes.alloc zero-fills the two trailing 32-bit chunk lengths.
+    int(&mut a, code, k, 16);
+    a.op(Opcode::Add {
+        dst: tmp,
+        a: n,
+        b: k,
+    });
+    a.call(buf, alloc, &[tmp]);
+    a.call(v, set, &[buf, zero, magic]);
+    a.call(v, set, &[buf, four, n]);
+    a.call(v, fill, &[stream, buf, eight, n]);
+    // Match readSave's plain ('o') vs XOR + SHA1 distinction. Validate
+    // the real chunk extents without reading the signature or payload.
+    a.call(tmp, get, &[buf, eight]);
+    int(&mut a, code, k, i32::from(b'o'));
+    a.jmp(
+        Opcode::JEq {
+            a: tmp,
+            b: k,
+            offset: 0,
+        },
+        "payload",
+    );
+    a.call(tmp, read, &[stream]);
+    int(&mut a, code, k, 20);
+    a.jmp(
+        Opcode::JNotEq {
+            a: tmp,
+            b: k,
+            offset: 0,
+        },
+        "done",
+    );
+    a.op(Opcode::MakeEnum {
+        dst: mode,
+        construct: cur,
+        args: vec![],
+    });
+    a.call(v, seek, &[f, k, mode]);
+    a.label("payload");
+    a.call(size, read, &[stream]);
+    a.jmp(
+        Opcode::JSLte {
+            a: size,
+            b: zero,
+            offset: 0,
+        },
+        "done",
+    );
+    a.call(tmp, tell, &[f]);
+    a.op(Opcode::MakeEnum {
+        dst: mode,
+        construct: end,
+        args: vec![],
+    });
+    a.call(v, seek, &[f, zero, mode]);
+    a.call(k, tell, &[f]);
+    a.op(Opcode::Sub {
+        dst: k,
+        a: k,
+        b: tmp,
+    });
+    a.jmp(
+        Opcode::JNotEq {
+            a: k,
+            b: size,
+            offset: 0,
+        },
+        "done",
+    );
+    a.op(Opcode::Mov { dst: out, src: buf });
+    a.label("done");
+    a.op(Opcode::EndTrap { exc });
+    a.jmp(Opcode::JAlways { offset: 0 }, "close");
+    a.label("close");
+    a.jmp(
+        Opcode::JNull {
+            reg: stream,
+            offset: 0,
+        },
+        "fallback",
+    );
+    a.op(Opcode::CallMethod {
+        dst: v,
+        field: RefField(close as usize),
+        args: vec![stream],
+    });
+    a.jmp(
+        Opcode::JNull {
+            reg: out,
+            offset: 0,
+        },
+        "fallback",
+    );
+    a.op(Opcode::Ret { ret: out });
+    a.label("fallback");
+    a.call(out, p.read, &[Reg(0), Reg(1)]);
+    a.op(Opcode::Ret { ret: out });
+    let helper = push_fn(code, args.to_vec(), bytes, r.0, a.finish(), 0)?;
+    let Opcode::Call2 { fun, .. } = &mut code.functions[p.pf_fi].ops[p.pf_read] else {
+        bail!("missing list read")
+    };
+    *fun = helper;
+    eprintln!(
+        "patched bounded save list: Storage.readInput via fn@{}",
+        helper.0
+    );
+    Ok(())
+}
+
 fn apply(code: &mut Bytecode, p: &Plan) -> Result<(RefFun, RefFun)> {
     // 1. readSaveHeader: readSave minus inflate and signature.
     let header_fn = next_findex(code)?;
@@ -451,13 +700,13 @@ fn apply(code: &mut Bytecode, p: &Plan) -> Result<(RefFun, RefFun)> {
         offset: (p.ret_new - p.sign_jnull - 1) as i32,
     };
     code.functions.push(f);
-    match &mut code.functions[p.pf_fi].ops[p.pf_call] {
-        Opcode::Call1 { fun, .. } => *fun = header_fn,
-        _ => unreachable!(),
-    }
     // 2. loadGame: checkSave(current) before the corrupted test.
     let void_t = code.functions[p.lg_fi].regs[p.lg_void.0 as usize];
     let check = add_check(code, p, void_t)?;
+    let Opcode::Call1 { fun, .. } = &mut code.functions[p.pf_fi].ops[p.pf_call] else {
+        bail!("missing readSave")
+    };
+    *fun = header_fn;
     insert_ops(
         &mut code.functions[p.lg_fi],
         p.lg_at,
@@ -470,34 +719,19 @@ fn apply(code: &mut Bytecode, p: &Plan) -> Result<(RefFun, RefFun)> {
     Ok((header_fn, check))
 }
 
-/// Lists saves from their headers only and checks the chosen save on load, or
-/// leaves `code` untouched and logs why.
-pub(crate) fn patch_save_list(code: &mut Bytecode) {
-    let p = match plan(code) {
-        Ok(p) => p,
-        Err(e) => {
-            crate::skipped(format!("save list skipped: {e:#}"));
-            return;
-        }
-    };
-    let snap = Snap::take(code);
-    let saved = [
-        code.functions[p.pf_fi].clone(),
-        code.functions[p.lg_fi].clone(),
-    ];
-    match apply(code, &p) {
-        Ok((h, c)) => eprintln!(
-            "patched save list: processFiles fn@{} reads headers via fn@{}, loadGame fn@{} checks the chosen save via fn@{}",
-            code.functions[p.pf_fi].findex.0, h.0, code.functions[p.lg_fi].findex.0, c.0
-        ),
-        Err(e) => {
-            snap.restore(code);
-            let [a, b] = saved;
-            code.functions[p.pf_fi] = a;
-            code.functions[p.lg_fi] = b;
-            crate::skipped(format!("save list skipped: {e:#}"));
-        }
+/// Register through optional_perf so a mismatch leaves the core image usable.
+pub(crate) fn patch_save_list(code: &mut Bytecode) -> Result<()> {
+    let p = plan(code)?;
+    let (h, c) = apply(code, &p)?;
+    eprintln!("patched save list: processFiles fn@{} reads headers via fn@{}, loadGame fn@{} checks the chosen save via fn@{}",
+        code.functions[p.pf_fi].findex.0,h.0,code.functions[p.lg_fi].findex.0,c.0);
+    #[cfg(feature = "harness")]
+    if std::env::var_os("WARTALES_MP_BENCH_FULL_READ").is_some() {
+        eprintln!("bench: full-file save list control");
+        return Ok(());
     }
+    optional_perf(code, "bounded save read", |code| bounded(code, &p));
+    Ok(())
 }
 
 #[cfg(test)]
@@ -505,8 +739,53 @@ mod tests {
     use super::super::asm::testutil::*;
     use super::*;
 
+    #[test]
+    fn changed_save_decoder_does_not_reject_core_image() {
+        let Some(image) = game() else { return };
+        let mut code = read(&image);
+        let p = plan(&code).unwrap();
+        // A harmless extra instruction moves the decoder's expected sign read.
+        insert_ops(&mut code.functions[p.rs_fi], 3, vec![Opcode::Nop]);
+        assert!(plan(&code).is_err());
+        let patched = read(&patch_image(&write(&code)).expect("core patches still apply"));
+        assert!(patched.functions.len() > code.functions.len());
+        assert!(same(&code.functions[p.lg_fi], &patched.functions[p.lg_fi]));
+        assert!(calls(&patched.functions[p.pf_fi], p.read));
+    }
+
+    #[test]
+    fn both_renderers_apply_and_missing_target_keeps_core() {
+        for path in [HLBOOT, r"D:\Steam\steamapps\common\Wartales\sdlboot.dat"] {
+            let Ok(image) = std::fs::read(path) else {
+                continue;
+            };
+            let mut code = read(&image);
+            let p = plan(&code).unwrap();
+            let start = code.functions.len();
+            let input = crate::diag::static_fn(&code, "mpman.$Storage", "readInput")
+                .unwrap()
+                .findex;
+            let fi = fun_index(&code, input).unwrap();
+            let name = code.functions[fi].name;
+            code.functions[fi].name = RefString(0);
+            let before = skipped_count();
+            optional_perf(&mut code, "save list", patch_save_list);
+            assert_eq!(skipped_count(), before);
+            assert_eq!(code.functions.len(), start + 2);
+            assert!(calls(&code.functions[p.pf_fi], p.read));
+            code.functions[fi].name = name;
+            bounded(&mut code, &p).unwrap();
+            let reader = &code.functions[start + 2];
+            assert!(calls(reader, input));
+            assert!(calls(&code.functions[p.pf_fi], reader.findex));
+            check_types(&code, reader, 0..reader.ops.len());
+            check_flow(reader);
+            assert_eq!(traps_ok(reader), 1);
+        }
+    }
+
     /// readSave copy differs by the inflate Nops and the sign jump; processFiles
-    /// changes one call; loadGame gains one op; the rest is untouched; a second
+    /// changes two calls; loadGame gains one op; the rest is untouched; a second
     /// pass is a no-op.
     #[test]
     fn patches_installed_game() {
@@ -514,11 +793,11 @@ mod tests {
         let orig = read(&image);
         let p = plan(&orig).expect("plan");
         let mut code = read(&image);
-        patch_save_list(&mut code);
+        patch_save_list(&mut code).unwrap();
         let patched = write(&code);
         let back = read(&patched);
         let n = orig.functions.len();
-        assert_eq!(back.functions.len(), n + 2);
+        assert_eq!(back.functions.len(), n + 3);
         for (i, (a, b)) in orig.functions.iter().zip(&back.functions).enumerate() {
             if i == p.lg_fi {
                 shifted(a, b, p.lg_at, 1);
@@ -527,7 +806,7 @@ mod tests {
             } else if i == p.pf_fi {
                 for (k, (x, y)) in a.ops.iter().zip(&b.ops).enumerate() {
                     assert_eq!(
-                        k == p.pf_call,
+                        k == p.pf_call || k == p.pf_read,
                         format!("{x:?}") != format!("{y:?}"),
                         "op {k}"
                     );
@@ -551,9 +830,15 @@ mod tests {
         check_flow(chk);
         check_types(&back, chk, 0..chk.ops.len());
         assert_eq!(traps_ok(chk), 2);
+        let reader = &back.functions[n + 2];
+        check_flow(reader);
+        check_types(&back, reader, 0..reader.ops.len());
+        assert_eq!(traps_ok(reader), 1);
+        assert!(calls(reader, p.read) && calls(chk, p.read));
+        assert!(!calls(chk, reader.findex));
         let mut again = read(&patched);
         assert!(plan(&again).is_err());
-        patch_save_list(&mut again);
+        optional_perf(&mut again, "save list", patch_save_list);
         assert!(write(&again) == patched);
     }
 }

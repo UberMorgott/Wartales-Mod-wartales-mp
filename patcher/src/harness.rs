@@ -24,6 +24,7 @@
 //                       get_isAdmin() && canCheat()), restored and the command
 //                       set rebuilt after (also when it throws). Ack "dispatched".
 //       dump            JSON of the game state -> dir+"state.json"
+//       listdigest      fingerprint ordered save metadata, without logging it.
 //       savelist        run the title screen's LoadGame.loadGames without loading
 //       host            the newest save (LoadGame.loadGames) through a real
 //                       LoadGame window in a Pause.doLoad mode: on the title
@@ -150,7 +151,6 @@ trait Ops {
     fn fld(&mut self, dst: Reg, obj: Reg, field: RefField);
     fn setf(&mut self, obj: Reg, field: RefField, src: Reg);
     fn gg(&mut self, dst: Reg, global: RefGlobal);
-    fn call(&mut self, dst: Reg, fun: RefFun, args: &[Reg]);
     fn int(&mut self, dst: Reg, ptr: RefInt);
     fn if_null(&mut self, reg: Reg, l: &'static str);
     fn if_set(&mut self, reg: Reg, l: &'static str);
@@ -167,30 +167,6 @@ impl Ops for Asm {
     }
     fn gg(&mut self, dst: Reg, global: RefGlobal) {
         self.op(Opcode::GetGlobal { dst, global });
-    }
-    fn call(&mut self, dst: Reg, fun: RefFun, args: &[Reg]) {
-        self.op(match *args {
-            [] => Opcode::Call0 { dst, fun },
-            [arg0] => Opcode::Call1 { dst, fun, arg0 },
-            [arg0, arg1] => Opcode::Call2 {
-                dst,
-                fun,
-                arg0,
-                arg1,
-            },
-            [arg0, arg1, arg2] => Opcode::Call3 {
-                dst,
-                fun,
-                arg0,
-                arg1,
-                arg2,
-            },
-            _ => Opcode::CallN {
-                dst,
-                fun,
-                args: args.to_vec(),
-            },
-        });
     }
     fn int(&mut self, dst: Reg, ptr: RefInt) {
         self.op(Opcode::Int { dst, ptr });
@@ -2063,6 +2039,13 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
     // frames left to trace the battle camera (`camtrace <n>`)
     let cam_g = add_global(code, c.i32_t);
     let cam_fn = build_cam(code, c)?;
+    let serialize = static_fn(code, "haxe.$Serializer", "run")?.findex;
+    let digest = static_fn(code, "haxe.crypto.$Sha1", "encode")?.findex;
+    if sig(code, serialize)? != (vec![c.dyn_t], c.str_t)
+        || sig(code, digest)? != (vec![c.str_t], c.str_t)
+    {
+        bail!("unexpected list digest signatures");
+    }
     // `play`'s activity callback: nothing to do
     let play_cb = {
         let mut r = Regs(vec![c.dyn_t]);
@@ -2134,6 +2117,8 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
     let s_inst = gs("WARTALES_MP_TEST_INSTANCE");
     let s_bench = gs("WARTALES_MP_BENCH");
     let s_list = gs("savelist");
+    let s_digest = gs("listdigest");
+    let s_fingerprint = gs("bench: ordered list digest ");
     let s_la = gs("LOCALAPPDATA");
     let s_sub = gs("\\wartales-mp\\harness\\");
     let s_on = gs("harness: WMP_TEST_SEAM instance ");
@@ -2636,6 +2621,21 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
     a.gg(res, s_ok);
     a.go("ack");
     a.label("not_savelist");
+
+    // Keep serialization and hashing outside the timed savelist interval.
+    verb(&mut a, s_digest, "not_digest", None);
+    a.gg(lmode, c.load_solo_mode);
+    a.call(list, c.load_games, &[lmode]);
+    a.op(Opcode::Mov { dst: d, src: list });
+    a.call(s, serialize, &[d]);
+    a.call(s, digest, &[s]);
+    a.gg(s2, s_fingerprint);
+    a.call(s, c.add, &[s2, s]);
+    a.op(Opcode::Mov { dst: d, src: s });
+    a.call(void, c.println, &[d]);
+    a.gg(res, s_ok);
+    a.go("ack");
+    a.label("not_digest");
 
     // Exact file, normal save filters and vanilla validation. Never convert a
     // solo campaign or dispatch a multiplayer save to the lobby.

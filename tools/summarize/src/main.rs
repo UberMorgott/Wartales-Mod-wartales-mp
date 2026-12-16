@@ -14,6 +14,9 @@ struct Header {
     zones: Vec<String>,
 }
 
+// Sparse tuples follow zone_alloc_fields in the trace header.
+type ZoneAllocation = (usize, u64, u64, u64, u64);
+
 #[derive(Deserialize)]
 struct Frame {
     frame: u64,
@@ -24,6 +27,7 @@ struct Frame {
     alloc: Option<[u64; 2]>,
     heap_bytes: Option<u64>,
     zones: Vec<[i64; 3]>,
+    zone_alloc: Option<Vec<ZoneAllocation>>,
 }
 
 #[derive(Deserialize)]
@@ -40,6 +44,8 @@ enum Row {
     Gpu {
         gpu: u64,
         ns: u64,
+        #[serde(default)]
+        passes: Vec<(usize, u64, u32)>,
     },
     Gc(Pause),
     Hooks {
@@ -153,8 +159,12 @@ fn summarize(
                 gc_hook: collect,
                 stw_hook: mark,
             } => (gc_hook, stw_hook) = (collect, mark),
-            Row::Gpu { gpu: id, ns } if ns != 0 => {
-                gpu.insert(id, ns as f64 / 1e6);
+            Row::Gpu {
+                gpu: id,
+                ns,
+                passes,
+            } if ns != 0 => {
+                gpu.insert(id, (ns as f64 / 1e6, passes));
             }
             Row::Gc(p) if p.end > start && p.gc < stop => pauses.push(p),
             Row::Process {
@@ -205,6 +215,11 @@ fn summarize(
     let cutoff = (1000.0_f64 / 30.0).min(frame_stats["p99"].as_f64().unwrap());
     let mut worst = times.last().copied();
     let mut totals = vec![[0_i64; 3]; names.len()];
+    let mut by_zone = vec![[0_u64; 4]; names.len()];
+    let mut pass_ns = vec![0_u64; names.len()];
+    let mut alloc_frames = 0;
+    let mut pass_frames = 0;
+    let mut sampled_gpu_ms = 0.0;
     let mut gpu_ms = Vec::new();
     let (mut invalid, mut dropped) = (0_usize, 0);
     let (mut allocated, mut allocs, mut ticks) = (0, 0, 0);
@@ -218,6 +233,15 @@ fn summarize(
         }
         // Keep invalid frames in the histogram but omit their CPU attribution.
         if f.valid {
+            if let Some(rows) = &f.zone_alloc {
+                alloc_frames += 1;
+                for &(i, bytes, count, own_bytes, own_count) in rows {
+                    let sum = by_zone.get_mut(i).context("bad allocation zone")?;
+                    for (n, value) in sum.iter_mut().zip([bytes, count, own_bytes, own_count]) {
+                        *n += value;
+                    }
+                }
+            }
             for (a, b) in totals.iter_mut().zip(&f.zones) {
                 for i in 0..3 {
                     a[i] += b[i];
@@ -226,7 +250,18 @@ fn summarize(
         } else {
             invalid += 1;
         }
-        let sample = gpu.remove(&f.frame);
+        let sample = if let Some((ms, passes)) = gpu.remove(&f.frame) {
+            if !passes.is_empty() && f.valid {
+                pass_frames += 1;
+                sampled_gpu_ms += ms;
+                for (i, ns, _) in passes {
+                    *pass_ns.get_mut(i).context("bad GPU zone")? += ns;
+                }
+            }
+            Some(ms)
+        } else {
+            None
+        };
         gpu_ms.extend(sample);
         let dt = elapsed(f);
         if dt <= cutoff && Some(dt) != worst {
@@ -261,11 +296,27 @@ fn summarize(
                 "gpu_ms": sample, "alloc": f.alloc,
                 "gap_ms": f.valid.then(|| dt - f.zones[root][1] as f64 * scale),
                 "calls_and_self_ms": calls,
+                "zone_self_alloc": f.zone_alloc.as_ref().filter(|_| f.valid).map(|rows| {
+                    rows.iter().filter(|x| x.3!=0 || x.4!=0)
+                        .map(|x| (&names[x.0],[x.3,x.4])).collect::<HashMap<_,_>>()
+                }),
             })
         )?;
     }
     let good = (frames.len() - invalid) as f64;
     let mut per_frame = json!({});
+    let mut per_alloc = json!({});
+    let mut per_pass = json!({});
+    for (i, name) in names.iter().enumerate() {
+        if by_zone[i] != [0; 4] {
+            let [bytes, count, own_bytes, own_count] =
+                by_zone[i].map(|x| x as f64 / alloc_frames as f64);
+            per_alloc[name] = json!({"bytes":bytes, "count":count, "self_bytes":own_bytes, "self_count":own_count});
+        }
+        if pass_ns[i] > 0 {
+            per_pass[name] = json!(pass_ns[i] as f64 / 1e6 / pass_frames as f64);
+        }
+    }
     for (name, [count, inclusive, own]) in names.iter().zip(totals) {
         if count != 0 && good > 0.0 {
             per_frame[name] = json!({"calls": count as f64 / good,
@@ -309,6 +360,9 @@ fn summarize(
             "allocs_s": (ticks > 0).then(|| allocs as f64 / alloc_s),
             "heap_bytes": span(frames.iter().filter_map(|f| f.heap_bytes)),
             "process": process, "per_valid_frame": per_frame,
+            "alloc_frames":alloc_frames, "per_alloc_frame":per_alloc,
+            "pass_frames":pass_frames,"gpu_self_ms":per_pass,
+            "sampled_gpu_ms":(pass_frames>0).then(||sampled_gpu_ms/pass_frames as f64),
         })
     )?;
     Ok(())
@@ -371,7 +425,8 @@ mod tests {
             trace.push_str(
                 &json!({"frame":frame,"start":start,"end":end,
                 "zones":[[1,dt-1,1],[3,dt-2,dt-2]],"valid":frame!=4,
-                "dropped":0,"alloc":[128,2],"heap_bytes":4096})
+                "dropped":0,"alloc":[128,2],"heap_bytes":4096,
+                "zone_alloc":[[1,128,2,64,1]]})
                 .to_string(),
             );
             trace.push('\n');
@@ -382,7 +437,7 @@ mod tests {
 {"gc":155,"end":175,"stw_lower":15}
 {"gc":190,"end":210,"stw_lower":16}
 {"gc":210,"end":230,"stw_lower":20}
-{"gpu":3,"ns":8000000}
+{"gpu":3,"ns":8000000,"passes":[[1,3200000,3]]}
 {"gpu":4,"ns":0}
 "#,
         );
@@ -399,6 +454,10 @@ mod tests {
         assert!(b["gpu_ms"].is_null() && b["calls_and_self_ms"].is_null());
         assert_eq!(s["frames"], 3);
         assert_eq!(s["invalid"], 1);
+        assert_eq!(s["alloc_frames"], 2);
+        assert_eq!(s["per_alloc_frame"]["update"]["self_bytes"], 64.0);
+        assert_eq!(s["pass_frames"], 1);
+        assert_eq!(s["gpu_self_ms"]["update"], 3.2);
         assert_eq!(s["fps"], json!({"avg":30.0,"1%low":20.0,"0.1%low":20.0}));
         assert_eq!(s["frame_ms"]["p50"], 40.0);
         assert_eq!(s["allocs_s"], 60.0);

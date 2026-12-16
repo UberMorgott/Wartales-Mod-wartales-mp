@@ -5,7 +5,8 @@
 // order by `patch_image`. Each pass validates the shapes it edits; on a mismatch it
 // leaves the image untouched and reports it (`skipped`), and `patch_image` then refuses
 // the whole image: a game build the co-op set does not fully match runs unpatched,
-// never half-patched. Only the print-only diagnostic diag is skipped alone. What each pass does: patcher/README.md.
+// never half-patched. Diagnostics and explicitly optional performance passes
+// may skip independently. What each pass does: patcher/README.md.
 
 mod activity_injury;
 mod activity_join;
@@ -126,6 +127,16 @@ pub(crate) fn skipped(why: String) {
     SKIPPED.with(|s| s.borrow_mut().push(why));
 }
 
+/// Optional passes validate first, append helpers, then commit edits to existing
+/// functions only after the last fallible operation. Never add to SKIPPED here.
+fn optional_perf(code: &mut Bytecode, name: &str, pass: impl FnOnce(&mut Bytecode) -> Result<()>) {
+    let snap = asm::Snap::take(code);
+    if let Err(e) = pass(code) {
+        snap.restore(code);
+        eprintln!("optional perf {name} skipped: {e:#}");
+    }
+}
+
 // Progress of the running `patch_image`, read by the start-up window from
 // another thread (`progress`). Approximate telemetry only: the
 // outcome is `patch_image`'s result, never these counters.
@@ -169,7 +180,7 @@ macro_rules! passes {
 }
 
 /// Applies every patch to a bytecode image held in memory and returns the new
-/// image; fails when any behaviour-changing pass does not match the image.
+/// image; fails when any required pass does not match the image.
 pub fn patch_image(image: &[u8]) -> Result<Vec<u8>> {
     SKIPPED.with(|s| s.borrow_mut().clear());
     progress_begin(0);
@@ -263,7 +274,7 @@ pub fn patch_image(image: &[u8]) -> Result<Vec<u8>> {
     scroll_hit::patch_scroll_hit(&mut code);
     save_kind::patch_save_kind(&mut code);
     save_order::patch_save_order(&mut code);
-    save_list::patch_save_list(&mut code);
+    optional_perf(&mut code, "save list", save_list::patch_save_list);
     patch_queue::patch_patch_queue(&mut code);
     jit_names::patch_jit_names(&mut code);
     }

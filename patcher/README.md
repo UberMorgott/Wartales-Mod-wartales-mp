@@ -14,12 +14,23 @@ tooltip system onto the preview's `ItemIcon` and `TextFixed` children and adds t
 small functions (`ItemTip(icon.item)`, a vertical `Flow` of `SkillTip` per
 `unitClass.baseSkills` entry) to the game's HashLink bytecode (`hlboot.dat`).
 
-**All or nothing.** Every pass checks the exact shapes it edits first. A pass
+**Required patches are atomic.** Every pass checks the exact shapes it edits first. A required pass
 (or a part of one) that does not match the game build leaves the bytecode
 untouched and logs `<pass> skipped: <why>`; `wartales_tips_patch` then refuses
 the whole image, naming every mismatching pass, and the shim serves the game
 unpatched: a build the co-op set does not fully fit never runs half-patched.
-Only the print-only diagnostics (`diag`) are skipped alone. "Skipped (logged)" below means exactly that.
+Diagnostics (`diag`) and performance passes registered through `optional_perf`
+can skip independently. Optional passes must finish all fallible work before
+editing existing functions. The wrapper restores appended pools on failure and
+logs the reason without rejecting the core image.
+
+**Save listing** (`save_list`). The listing decoder omits decompression and
+signature verification. Selecting a save still runs the full vanilla reader
+before the corruption check. A second, independently validated pass opens
+the same storage location through `Storage.readInput`. It reads the WTA5
+header (1–65536 bytes), checks chunk lengths against EOF, and skips the
+signature and payload. It closes the stream on success, short reads and
+exceptions. Other formats or layouts fall back to the full storage read.
 
 It also carries one gameplay patch, **enemy friendly fire**: an area attack
 cast by a non-player unit also hits that unit's own allies (never the caster),
