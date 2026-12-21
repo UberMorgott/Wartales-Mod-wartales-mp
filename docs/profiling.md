@@ -16,7 +16,7 @@ cargo build --locked --release --manifest-path tools/summarize/Cargo.toml
 
 - Use the resulting cargo\release\winmm.dll only in the isolated test tree. The ordinary build script deliberately rejects profiler binaries. Build with only profiler for real solo measurements without harness changes. Omit both features for the control. Keep the DLL identical on both co-op peers.
 - Use the harness feature alone for the command-driven control. WARTALES_MP_BENCH enables the file channel while preserving the display mode and save identity. Leave WARTALES_MP_TEST_INSTANCE unset. Give each instance private saves, prefs, console, app data and caches including shadercache.dx and refshaders.cache2. Keep the data packs identical. The stock setup script links some top-level caches.
-- Use an isolated, game-validated prefs.sav with globalVol=0 and noSound=false. A text edit invalidates the game's checksum and can reset the sound level. The launcher checks the zero field, not the checksum. Never use an unverified file. Launch only through bench-desktop on its own Win32 desktop. Never switch desktops or send real input.
+- Use an isolated, game-validated prefs.sav with globalVol=0 and noSound=false. A text edit invalidates the game's checksum and can reset the sound level. The launcher checks the zero field, not the checksum. Never use an unverified file. Launch only through `bench-desktop.exe GAME_DIR TIMEOUT [--opengl]` on its own Win32 desktop (`--opengl` launches `Wartales.exe sdlboot.dat` and requires `sdlboot.dat` in `GAME_DIR`). Never switch desktops or send real input.
 - Use only verified solo copies compatible with the installed packs. Never mix multiplayer saves into the active fixture. The bench rejects host, join and start. Both harness and profiler builds disable automatic Steam lobby advertising, lobby creation and invites. Verify the publication guard, WMP_PROFILER and successful patching in shim.log and both GC hooks in the trace. Capture only after loading settles. Use a unique tag per interval. A new mark closes the previous one.
 
 ~~~powershell
@@ -30,6 +30,7 @@ $vars = @{ LOCALAPPDATA=$la; APPDATA=$la; TEMP=$la; TMP=$la; WARTALES_MP_BENCH='
            WARTALES_MP_TEST_INSTANCE=$null; SteamAppId='1527950'; SteamGameId='1527950' }
 $bin = "$env:CARGO_TARGET_DIR\release"
 $launcher = Start-Process "$bin\bench-desktop.exe" -ArgumentList @($dir,900) -Environment $vars -WindowStyle Hidden -PassThru -RedirectStandardOutput "$run\bench.log" -RedirectStandardError "$run\bench.err"
+# Pass @($dir,900,'--opengl') above to benchmark the OpenGL image (sdlboot.dat).
 Start-Sleep -Seconds 2
 if ((Get-Content "$run\bench.log" -First 1) -notmatch '^pid=(\d+)$') { throw "see $run\bench.err" }
 $p = Get-Process -Id $Matches[1] -ErrorAction Stop

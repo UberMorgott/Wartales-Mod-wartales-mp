@@ -7,35 +7,42 @@ and then carries the session over a Steam relay. Both hops are the part that
 fails for players in Russia: the rendezvous never completes, or the relay does,
 and the session is unusable. The game itself is fine — the meeting place is not.
 
-wartales-mp replaces the rendezvous with a local one. The game talks to a master
-server running on `127.0.0.1` instead of Shiro's, and that master tells the game
-how to connect. There are two transports:
+wartales-mp replaces the rendezvous with an in-process local master inside
+`winmm.dll`. The game talks plain WebSocket to `127.0.0.1` instead of Shiro's
+servers, and that master selects the transport along the **direct / UDP hole
+punch → SDR** ladder:
 
-1. **Direct** — straight to the host's machine, when the host's public port
-   has actually been reached from the internet. Neither Shiro's infrastructure
-   nor any relay is in the path, and it is the faster of the two.
+1. **Direct (and UDP hole punch)** — straight to the host's machine, when the
+   host's public port is reachable or NAT hole punching opens a UDP path.
+   Neither Shiro's infrastructure nor any relay is in the path.
 2. **SDR** — Valve's modern relay network (Steam Datagram Relay) through
-   `ISteamNetworkingMessages`, for everything: the lobby and the game. The host
-   needs no open port and no public address at all — behind any number of
-   NATs, Steam invitations carry the host's connection details automatically.
+   `ISteamNetworkingMessages`, for both the lobby link (channel 100) and game
+   traffic (channels 0..7). The host needs no open port or public address —
+   Steam invitations and friends-list "Join Game" carry the host's details
+   automatically.
 
-There are two ways to join. A manually entered code contains only the host's
-IPv4 address and port: 8 symbols with the default port, 11 with a custom port.
-It connects to the host's master directly. If that address is unreachable, use
-Steam's "Join Game" or a friend invitation; manual codes do not retry over SDR.
-The lobby's game transport is still chosen separately, as described below.
+There are two ways to join. A manually entered code carries the host's IPv4
+endpoint (8 symbols on default port `14250`, 11 on a custom port, or 16 when
+carrying hole-punch data) and connects to the host's master directly. If no
+direct/punched path is reachable, use Steam's "Join Game" or a friend
+invitation (SDR); manual codes do not silently fall back to SDR. At game start,
+`start_transport.rs` always queries `instance/get` and `master::start_answer`
+selects the game transport from how the guests actually joined.
 
 The game's own legacy Steam P2P path (`ISteamNetworking`, the old relay that
-is the one that fails) has been removed: the mod diverts those calls for good
-and never lets them carry traffic, not even as a fallback. If SDR is not
-available either, hosting fails with the reasons instead of quietly running on
-the old relay.
+fails) has been removed: the mod diverts those six calls for good and never
+lets them carry traffic, not even as a fallback. If SDR is not available
+either, hosting fails with the reasons instead of quietly running on the old
+relay.
 
-## Status
+## Status & Supported Build
 
-This is an early release. Read the verification section below before you rely on
-it: a first two-machine session has gone through (v0.1.3, 2026-09-18), but
-not every path has been exercised yet.
+Current single-DLL architecture (`winmm.dll`, `VERSION` `0.3.6+`), verified on
+**Wartales `v1.0.49997`** (Steam BuildID `27409922`, HashLink v7 bytecode &
+SSA JIT), for both **DirectX 11 (`hlboot.dat`)** and **OpenGL/SDL
+(`sdlboot.dat`)**. Both Steam SDR sessions and direct join-by-code sessions
+(including cross-PC loads, reloads, mid-battle rejoins, and drop-in) are in
+active use and covered by unit tests and the local two-instance harness.
 
 ## Install
 
@@ -71,12 +78,12 @@ Nothing in the game folder is renamed, replaced or edited. `winmm.dll` is a new
 file that Windows loads because it searches the application directory before
 `System32` for this name.
 
-The game's bytecode (`hlboot.dat`) is not modified either. Seven bytes in it have
-to change (see "How it works"), so the mod keeps a patched **copy** under
-`%LOCALAPPDATA%\wartales-mp\hlboot.dat` and hands the game that copy when it
-opens the file. The original on disk is only ever read. If a game update moves
-the code the patch targets, the mod detects it and gives the game its own
-unmodified file instead.
+The game's bytecode (`hlboot.dat` for DX11, `sdlboot.dat` for OpenGL) is not
+modified either. The mod keeps a patched **copy** under
+`%LOCALAPPDATA%\wartales-mp\` (`hlboot.dat` / `sdlboot.dat`) and hands the game
+that copy when `kernelbase!CreateFileW`/`CreateFileA` opens the file. The
+original on disk is only ever read. If a game update breaks any required patch,
+the mod refuses the whole image and hands the game its unmodified file instead.
 
 A Steam update will not remove the mod (it is a new file, not a replacement of
 one of theirs), and it will not break the game if it does not fit any more.
@@ -159,65 +166,31 @@ The previous run of `wartales-mp.log` is kept as `wartales-mp.log.1`. Nothing is
 sampled and nothing leaves the machine — this is a debugging aid, not telemetry.
 Attach both files to any bug report.
 
-## What is verified, and what is not
+## Verification
 
-Verified — a single-machine run:
-
-- the shim loads,
-- both hooks install,
-- the bytecode patch applies,
-- the game talks to the local master (TLS then; plain WebSocket on loopback
-  since the single-DLL build, harness run 2026-11-03),
-- a lobby is created,
-- a join code is issued and decodes to the host's public endpoint,
-- the stock 60 s lobby crash no longer fires.
-
-Verified without Steam — `cargo test --release` in `winmm/`, against a
-stand-in Steam flat API (`winmm/src/steam/fake.rs`):
-
-- the SDR transport behind the six legacy P2P natives (that the hooks are
-  installed is checked in every harness run: `shim.log` `hook ...: installed`),
-- packet semantics over the loopback `ISteamNetworkingMessages`: reliability
-  flags per send type, packet boundaries, truncation, per-channel queues, the
-  sender's Steam id, automatic session acceptance, close dropping a peer's
-  queue,
-- the master-to-master SDR link relays on its own channel (100) and never
-  touches the game's channels,
-- with no Steam flat API at all the transport fails closed and says why.
-
-Verified in the master tests (`winmm/src/master/tests.rs`): two masters behind a fake SDR switch, a host with no
-address issuing a Steam join code, the guest resolving it, joining and chatting
-through the bridge, a tampered key refused, a join attempted before SDR is up
-answered with the retry error; and the cascade — direct wins when the port
-answers, a refused port falls through to SDR at once, a silent port falls
-through after the bounded wait, a stranger behind a reused address is refused
-by key and SDR reaches the real host, and a combined code round-trips and
-rejects every corrupted symbol.
-
-Verified — first two-machine session (v0.1.3, 2026-09-18):
-
-- host (Steam friend, no UPnP, unverified public endpoint) created a lobby
-  and pressed "Invite friends"; guest joined via the Steam friends-list
-  "Join Game",
-- lobby handshake, DLC list exchange, lobby chat, PrepareStart / StartClients
-  all completed through the local masters linked over Steam relay
-  (`SteamAPI_RegisterCallback` accepted the SDR session request),
-- in-game traffic ran over `ISteamNetworkingMessages` with an ICE (direct)
-  route: the host shim counters read sent 2286 / received 1263 packets,
-  0 failed, 0 dropped,
-- the session closed cleanly (guest left, host received lobby/leave,
-  reconnect lobby created).
-
-Not yet verified:
-
-- **joining by typing the code.** The patched 5..32 field accepted a
-  25-symbol code in an earlier run, and `resolveShortCode` resolved it, but
-  the full join-by-code flow was not exercised in the successful session.
-- **the direct TCP relay route between two machines.** Worked once
-  (2026-09-18 19:26) for the lobby phase only, before the packet
-  re-addressing fix.
-
-Reports with both log files are still useful.
+- **Unit & integration tests (`winmm/`):** `cargo test --release` in `winmm/`
+  loads the built `winmm.dll` (verifying the full `System32\winmm.dll` export
+  table and forwarding), hooks real `kernelbase!CreateFileW`, verifies byte-for-byte
+  bytecode patching against `hlboot.dat` / `sdlboot.dat` (when installed), exercises
+  the six SDR P2P natives and channel-100 master bridge against `steam/fake.rs`,
+  and tests master lobby transport selection, mod-version verification, hole-punch
+  flows, and direct→SDR cascades (`winmm/src/master/tests.rs`).
+- **Patcher tests (`patcher/`):** `cargo test --locked --manifest-path patcher/Cargo.toml`
+  validates all required and `optional_perf` passes, HashLink v7 SSA JIT invariants
+  (`asm::check_flow`, `jit_globals`, `jit_names`), and `dlc_untouched` byte-identity
+  on both DX11 and OpenGL images.
+- **Local two-instance co-op harness (`tools/harness/`):** verifies real host/guest
+  sessions over loopback direct transport — join by code, reload, battle rejoin,
+  host takeover, skill sync, loot, camp/confession, shared chests, spectating,
+  and regressions (see [coop-harness-plan.md](coop-harness-plan.md)).
+- **Live two-machine & multi-player sessions:** verified end-to-end over both
+  Steam SDR (friends-list "Join Game" and invites) and direct join-by-code
+  (including cross-PC save loads, battle restarts, drop-in, and 3+ player co-op).
+- **Isolated performance profiling (`tools/bench-desktop/`, `tools/summarize/`):**
+  private-desktop benchmarks on DX11 and OpenGL (`--opengl`) with opt-in
+  `--features profiler,harness` builds (see [profiling.md](profiling.md)).
+- **Remaining network caveat:** UDP NAT hole punching depends on router NAT
+  behaviour (symmetric NAT blocks it; Steam SDR remains the fallback).
 
 ## How it works
 
@@ -253,45 +226,22 @@ needs no patch for it.
 
    The same copy is then run through **wartales-tips**, the Rust bytecode
    patcher compiled into `winmm.dll` (source: `patcher/` in this repository, a
-   plain Rust dependency of the `winmm` crate). Unlike the seven
-   byte patches it is structural: it inserts opcodes and appends a function and
-   a type, so the copy grows, and the result gives the items in the new-game
-   starting-troop preview hover tooltips. It also adds enemy friendly fire: in
-   the area loop of `Skill.gatherTargets`, for a skill whose `allowedTargets` is
-   Enemies cast by a non-player-side unit, `SkillEval.addTarget` gets
-   `checkValid = false` for every unit other than the caster that passes
-   `canBeTarget`, so the area also hits the caster's allies; primary-target and
-   AI checks (`Unit.isValidTarget`) are unchanged.
-   It also fixes the co-op Career Plan extra attribute point
-   (`src/career_plan.rs`): the client sends
-   `count = -1 - (n + (usedAptitudePoints << 2))` instead of its own possibly
-   stale `offer + n`, and the host closure (`onBonusAttributeApply` confirm
-   closure `call`) requires `aptitudePoints > 0` and the encoded
-   `usedAptitudePoints` to be the unit's current one (else a stale second
-   confirm: nothing granted or spent), then rebuilds a negative count from its
-   own `getAttributeUpCounts(unit).get(attr) ?? 0` read before
-   `usedAptitudePoints++` (Career Plan may pick an attribute outside the offer:
-   base 0). `count >= 0` keeps the old behaviour; every
-   player must run the same build. On an op mismatch only this fix is skipped.
-   It also lets a starting troop be larger than the new-game customize scene
-   (`src/customize_slots.rs`), which has five spots (`Model0N`/`Camera0N`; the
-   count is read from the `characterIndex` allocation in the `CustomizeScreen`
-   constructor) and threw "Missing prefab Camera06" for a sixth unit. With
-   `excess = units.length - 5`, a unit is hidden when all spots are taken or it
-   is an animal and fewer than `excess` animals are hidden yet, so humans keep
-   the spots. `CustomizeScreen.initS3d` creates no Character for a hidden unit
-   and numbers the shown ones 1..5; `LobbyState.initAssignments` (host, new
-   game) creates a hidden unit's lobby entry with `p = getUser().id`, so
-   `allUnitsAssigned` and `makeGroups` see the host as owner. Both walk the
-   same createTroop order, so host and clients hide the same units; troops of
-   five or fewer are unchanged. Host and client load the same
-   `winmm.dll`, so both sides compute the same targets. It locates everything by name; if it
-   cannot (another game build), it reports why in `shim.log`
-   (`tips: not applied: …`). The stages are all-or-nothing
-   (`winmm/src/bytecode.rs`): if the byte patches or this stage do not match,
-   none of the patches is applied and the game loads its original bytecode,
-   master config included: it then talks to Shiro's own master, so the mod's
-   co-op fixes and join by code are off until the mod is updated.
+   plain Rust dependency of the `winmm` crate; full pass catalogue in
+   [patcher/README.md](../patcher/README.md)). It handles HashLink v7 bytecode
+   and SSA JIT requirements (including `jit_globals.rs` boxing primitive globals
+   into `$WmpGlobals` and `jit_names.rs` guarding `NullCheck` before
+   patch-added calls) across both DX11 (`hlboot.dat`) and OpenGL
+   (`sdlboot.dat`). Every lookup is by name, never hard-coded index, and DLC
+   ownership checks are never touched (`dlc_untouched`).
+
+   **Pass atomicity:** required passes validate all bytecode shapes before
+   mutating anything; if any required pass does not match a game update,
+   `patch_image` refuses the entire image (`shim.log`: `tips: refused the image,
+   nothing patched: ...`) and the game runs its unmodified bytecode (including
+   Shiro's original master config) rather than running half-patched. Diagnostic
+   (`diag`) and performance passes registered through `optional_perf` validate
+   before editing and roll back appended pools via `asm::Snap` on mismatch,
+   skipping independently without rejecting the core image.
 4. **Moves the game's Steam transport onto SDR.** The game's Steam path is
    built on the deprecated `ISteamNetworking` P2P calls in `steam.hdll`. The
    mod hooks those six calls and re-implements them on
@@ -341,31 +291,41 @@ The full design is in [DESIGN.md](../DESIGN.md) (Russian).
 
 Project layout:
 
-- `winmm/` -- the whole `winmm.dll` (Rust `cdylib`, msvc target): export
+- `winmm/` — the whole `winmm.dll` (Rust `cdylib`, msvc target): export
   forwarding (`build.rs` generates the thunks from `System32\winmm.dll`),
-  hooks (MinHook via the `minhook` crate), the bytecode copy, Steam/SDR, and
-  the network side (master, relay, proxy-link, punch, NAT).
-- `patcher/` -- the Rust bytecode patcher (crate `wartales-tips`, vendored
-  `hlbc`), a plain dependency of `winmm`; see
+  hooks (MinHook via the `minhook` crate), the bytecode copy (`hlboot.dat` &
+  `sdlboot.dat`), Steam/SDR, optional profiler runtime (`profiler`), and the
+  network side (master, relay, proxy-link, punch, NAT).
+- `patcher/` — the Rust bytecode patcher (crate `wartales-tips`, vendored
+  `hlbc` 0.7.0 with HashLink v7 support), a plain dependency of `winmm`; see
   [patcher/README.md](../patcher/README.md).
-- `tools/` -- `build.ps1`, `lint.ps1` and the local co-op test harness.
+- `tools/` — `build.ps1`, `lint.ps1`, the local co-op harness (`harness/`),
+  private-desktop benchmark launcher (`bench-desktop/`), and profiler trace
+  summarizer (`summarize/`).
 
 Windows with the Rust msvc toolchain (`cargo`, MSVC build tools):
 
 ```powershell
-.\tools\build.ps1          # dist\winmm.dll: the release asset (stripped, not packed)
-.\tools\build.ps1 -Test    # dist-test\winmm.dll: local co-op harness build, never ship
-pwsh tools\lint.ps1        # fmt, clippy pedantic -D warnings, cargo-deny
-cargo test --release       # in winmm\ and patcher\
+.\tools\build.ps1              # dist\winmm.dll: release asset (stripped, not packed)
+.\tools\build.ps1 -Test        # dist-test\winmm.dll: local co-op harness build, never ship
+.\tools\build.ps1 -WeaponSwap  # dist-weaponswap\winmm.dll: standalone weapon-swap build
+pwsh .\tools\lint.ps1          # winmm/ ONLY: fmt, clippy -D warnings (all features), cargo-deny
+cargo test --locked --manifest-path patcher/Cargo.toml
+cargo clippy --locked --manifest-path patcher/Cargo.toml --all-targets -- -D warnings
+cargo test --release --manifest-path winmm/Cargo.toml
 ```
 
+For isolated performance profiling (`--features profiler,harness`,
+`bench-desktop --opengl`, and `summarize`), see [profiling.md](profiling.md).
+
 `build.ps1` takes the version from `VERSION`, refuses a release file that
-carries the harness seam (`WMP_TEST_SEAM` / `WARTALES_MP_TEST_INSTANCE`) and
-prints the size and SHA256. The tests load the built DLL as the game does
-(same export table as `System32\winmm.dll`, working forwarding), hook the real
-`kernelbase!CreateFileW`, check the bytecode copy against the real
-`hlboot.dat` (skipped without the game) and drive the SDR transport and the
-masters against stand-ins. The game folder is only ever read.
+carries harness or profiler markers (`WMP_TEST_SEAM`, `WARTALES_MP_TEST_INSTANCE`,
+`WMP_PROFILER`), and prints the size and SHA256. The tests load the built DLL
+as the game does (same export table as `System32\winmm.dll`, working
+forwarding), hook the real `kernelbase!CreateFileW`, check the bytecode copy
+against real `hlboot.dat` / `sdlboot.dat` (skipped without the game), and drive
+the SDR transport and masters against stand-ins. The game folder is only ever
+read.
 
 ## Licence
 

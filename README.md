@@ -1,6 +1,6 @@
 # wartales-mp
 
-A mod for **Wartales co-op through Steam on Windows**.
+A mod for **Wartales co-op through Steam on Windows** (tested on **Wartales `v1.0.49997`**, Steam BuildID `27409922`, both **DX11 (`hlboot.dat`)** and **OpenGL/SDL (`sdlboot.dat`)**).
 
 The mod replaces Wartales' old connection system, which prevented players in different countries from playing together. It removes the dependency on the developers' servers and adds direct connections between players.
 
@@ -8,7 +8,7 @@ The mod replaces Wartales' old connection system, which prevented players in dif
 
 ## What it does
 
-Everything below is in the one **winmm.dll**. The game patches are applied in memory when the game starts; the game files on disk are not changed. Each patch first checks that the game code looks as expected: if any patch does not match (a different game build), none of them is applied and the game runs its original code: vanilla online play, without the co-op fixes, join by code or the mod's Steam transport.
+Everything below is in the one **winmm.dll**. The game patches are applied in memory to a cached copy of `hlboot.dat` (DX11) or `sdlboot.dat` (OpenGL) when the game starts; the game files on disk are not changed. Each required patch first checks that the game code looks as expected: if any required patch does not match (a different game build), none of them is applied and the game runs its original code (vanilla online play, without the co-op fixes, join by code or the mod's Steam transport). Optional performance and diagnostic passes validate before applying and can skip independently without disabling the co-op mod.
 
 ### Network and lobby
 
@@ -51,7 +51,15 @@ Everything below is in the one **winmm.dll**. The game patches are applied in me
 - A battle skill request that the host cancels no longer leaves the client's battle locked (clicks, **End Turn** and damage previews dead): the client handles the cancel as a refused request.
 - A client watching another player's fishing, gathering, lock picking or singing no longer gets a stuck camera, cursor or inventory: only the host builds that mini-game window, so the watching client no longer hits an error that left its controls locked.
 - Watching forging, archery and work now reaches the other players: the marker values of these events were changed by the network's float precision, so they used to see an idle worker and a far-away ping.
-- A guest joining or rejoining while a camp confession scene runs no longer loads forever: the joining guest now rebuilds the confession character from the synced confession instead of hitting an error, and an error while a guest's game starts is no longer ignored (it used to leave a half-loaded world on an endless loading screen).
+- A guest joining or rejoining while a camp confession scene runs no longer loads forever: the joining guest now rebuilds the confession character from the synced confession instead of hitting an error, and an error while a guest's game starts is no longer ignored (it used to leave a half-loaded world on an endless loading screen). (#16)
+- 3+ player scene action lockup, client-initiated open-world fishing self-deadlock, and `ChooseUnit` rebuild fixes: pending network broadcasts now flush before per-client loops and restore `targetClient`, client open-world fishing no longer deadlocks itself, and removed mini-game windows no longer block leaves or mode switches. (#13)
+- Owned tavern staff dragging is preserved alongside any-player camp unit dragging.
+
+### Performance
+
+- **Bounded save-list reader**: listing saves reads only the WTA5 header instead of decompressing and verifying every save file (loading a selected save still runs the full vanilla reader).
+- **Mode transitions**: BaseUI caches parsed CSS and font definitions across reloads, and mode fade callbacks respect the engine's GC cooldown instead of forcing an unconditional major collection.
+- **Frame, rendering & UI allocation reductions**: skips hidden empty HUD layers and reuses HUD/MRT target buffers, caches formatted food/gold resource labels, fixes hardware VSync software wait and SDL Win32 VSync sleep guard, binds OpenGL sampler units once per program, reuses shadow/ocean/battle/place-camera scratch objects, caches world roads/colliders/systemic definitions, throttles inventory weight/chest and ruins light polling, and reduces battle skill-bar, HUD status, and timeline allocations.
 
 ### Co-op play
 
@@ -135,6 +143,8 @@ Install the mod on every player's machine. **All players need the same version**
 
 **Steam Deck, SteamOS or Linux (Proton):** copy **winmm.dll** next to **Wartales.exe** the same way, then in Steam right-click Wartales → **Properties** → **General** → **Launch options** and enter `WINEDLLOVERRIDES="winmm=n,b" %command%`. Without it Proton loads its own winmm.dll and the mod does not start. Proton players can play with Windows players.
 
+**Standalone Weapon Swap only:** if you want only the mixed weapon-set fix without the co-op mod, see [winmm/README-weaponswap.md](winmm/README-weaponswap.md) (built with `.\tools\build.ps1 -WeaponSwap`). Do not install both DLLs at once — `wartales-mp` already includes it.
+
 ## Play with a friend
 
 **Through Steam:** the host creates a co-op game. Once Steam is ready, friends can select **Join Game** in the Steam friends list without waiting for an invitation. Normal invitations still work. Try this first; it usually needs no router configuration.
@@ -156,19 +166,18 @@ To update, close the game and replace **winmm.dll** with the new version. To uni
 
 ## Known issues
 
-- Joining **by code** needs the host's port to be reachable from the internet (an open / forwarded port or UPnP on the host's router), unless NAT hole punching gets through; hole punching is experimental and will not work behind some routers (symmetric NAT). Joining through a Steam invite or the friends list is not affected.
-- Not yet confirmed in a live co-op session: the guest's exit when the host vanished, any unit in the camp, the other players' inventories, and watching forging, work and mini-games. If one of them misbehaves, send **shim.log** from every player.
-- The post-battle loot fix (dead loot items / **Take all** with a damaged squad) is defensive: it removes the rebuild cause found in the game code but has not yet been confirmed in a live co-op session. If loot still does not react, send **shim.log** from every player (the loot-window diagnostics above are included).
+- Joining **by code** needs the host's port to be reachable from the internet (an open / forwarded port or UPnP on the host's router), unless NAT hole punching gets through; hole punching will not work behind some routers (symmetric NAT). Joining through a Steam invite or the friends list (SDR) is not affected.
+- If a co-op edge case still hangs or misbehaves, send **wartales-mp.log** and **shim.log** from every player.
 
 ## If it does not work
 
-The mod is still being tested and is not guaranteed to work on every network. If the problem remains after everyone updates, [report it here](https://github.com/UberMorgott/Wartales-Mod-wartales-mp/issues). Say whether you joined through Steam or a code, and include the error message.
+If a problem remains after everyone updates to the same version, [report it here](https://github.com/UberMorgott/Wartales-Mod-wartales-mp/issues). Say whether you joined through Steam or a code, and include the error message.
 
 The logs, **wartales-mp.log** and **shim.log**, are in `%LOCALAPPDATA%\wartales-mp`. You can paste that path into File Explorer's address bar.
 
 The mod is this one DLL: it starts no separate program, is not packed and installs no certificates. Antivirus software may still flag it. If that happens, include the antivirus name and detection name in your report.
 
-[Technical notes and build instructions](docs/TECHNICAL.md) · [CC BY-NC 4.0 licence](LICENSE)
+[Technical notes and build instructions](docs/TECHNICAL.md) · [Local profiling guide](docs/profiling.md) · [CC BY-NC 4.0 licence](LICENSE)
 
 Project code and documentation: Copyright (c) 2026 UberMorgott, CC BY-NC 4.0. Third-party components retain their own licences, including [MinHook](https://github.com/TsudaKageyu/minhook) (through the [minhook](https://crates.io/crates/minhook) crate) and [hlbc](patcher/vendor/NOTICE.md).
 

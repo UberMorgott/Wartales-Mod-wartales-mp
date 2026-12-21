@@ -648,7 +648,7 @@ running fade's onEnd is wrapped to run first, then start the new fade with the
 same arguments. Skipped (logged) on mismatch.
 
 **Start transport** (`src/start_transport.rs`): lobby members are named by
-their games' own ids on both transports (internal/master `idOf`), so
+their games' own ids on both transports (`winmm/src/master/lobby.rs` `id_of`), so
 `Lobby.isSteamOnly` says nothing about how the guests joined. Its test at the
 top of `setupPlatform` becomes a `JAlways`: the host always asks
 `instance/get`, and our master answers from the guests' links (relay, the
@@ -916,15 +916,49 @@ replicated, but a client spectator's SingAction never registers, so
 hxbit uid and the worker `refs.get(y).unitView` (the bard on the stage; a coop
 activity never calls addUnitToElement), "Sing" looped until the end; the host
 skips it (its hidden SingAction gets the startSing RPC). All players need this build (an older one shows a far-away
-ping with its sound). Skipped (logged) on mismatch.## Install
+ping with its sound). Skipped (logged) on mismatch.
+
+**Network flush & `targetClient` restore** (`src/net_flush.rs`, issue #13):
+`hxbit.NetworkHost.onNewObject` and `unregister` iterate `for (c in clients)`
+setting `this.targetClient = c` without flushing `ctx.out` first, so pending
+broadcast bytes were sent only to the first non-excluded client, and the loop
+unconditionally cleared `targetClient` to `null`. The pass flushes `ctx.out`
+before each loop (retargeting incoming jumps), saves `prev = targetClient`, and
+restores `prev` instead of `null`.
+
+**Co-op battle timeline HUD** (`src/timeline_hud.rs`, `src/timeline_list.rs`):
+during a player unit's turn, the first timeline diamond shows that unit's
+portrait and the controlling player's coloured nickname (`timeline_hud`);
+above and left of the diamond, `timeline_list` renders one compact status row
+per player with living units (`» acting`, green check done, red cross waiting),
+rebuilt only when round/slots/unit state change.
+
+**HashLink v7 SSA JIT compatibility** (`src/jit_globals.rs`, `src/jit_names.rs`):
+`jit_globals` boxes all primitive-typed globals referenced by `GetGlobal`/
+`SetGlobal` into fields of a single `$WmpGlobals` object allocated at
+`entrypoint` op 0 (HashLink v7's SSA JIT hardcodes pointer-typed `OGetGlobal`).
+`jit_names` inserts a `Nop` between a `NullCheck` and a call to a patch-added
+function whose first argument was checked, preventing a JIT NULL-name hash crash.
+
+**Opt-in profiler hooks** (`src/profiler.rs`, cargo feature `profiler` only):
+instruments main-loop frame/zone boundaries, HashLink GC hooks, and bounded
+DX11 render passes via `std.sys_profile_event` using a reserved positive ID
+range (`MAGIC = 0x4000_0000`). Never compiled into release builds; see
+[docs/profiling.md](../docs/profiling.md).
+
+## Install
 
 Two ways, pick one:
 
 1. **Bundled in wartales-mp** (recommended, see the [top-level README](../README.md)):
    the co-op mod's `winmm.dll` links this patcher and applies it
-   to the copy of the bytecode it already hands the game. Nothing in the game
-   folder is modified. If the game build differs, the tooltips are silently
-   skipped and everything else keeps working (`shim.log`: `tips: not applied`).
+   to the copy of the bytecode (`hlboot.dat` or `sdlboot.dat`) it already hands
+   the game. Nothing in the game folder is modified. Required passes are atomic:
+   if any required pass does not match the game build, the entire patched image
+   is refused (`shim.log`: `tips: refused the image, nothing patched: ...`) and
+   the game runs its unmodified bytecode. Diagnostics (`diag`) and performance
+   passes registered through `optional_perf` may skip independently (logged to
+   `shim.log`) without rejecting the core image.
 2. **Standalone** (`patcher\dist\`, next to a built `wartales-tips.exe`): run
    `install.cmd`. It finds the Steam install, keeps `hlboot.dat.orig` / `sdlboot.dat.orig` backups and writes the patched files.
    `uninstall.cmd` restores the backups. Re-run `install.cmd` after a game update.

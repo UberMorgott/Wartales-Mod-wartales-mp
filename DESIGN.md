@@ -2,14 +2,17 @@
 
 Цель: коннект между игроками идёт напрямую, минуя инфраструктуру Shiro, а если у хоста нет
 доступного извне порта — через современный релей Valve (Steam Datagram Relay). Лестница
-транспортов ровно из двух ступеней: **direct → SDR**. Легаси-путь Steam P2P
+транспортов: **direct (вкл. UDP hole punch) → SDR**. Легаси-путь Steam P2P
 (`ISteamNetworking`, тот самый релей, который и ломается) убран по построению.
-Игра не патчится. Паки и `steam.hdll` не трогаем; байткод (`hlboot.dat`) на диске тоже, но
-в его копии под `%LOCALAPPDATA%` правятся семь байт (`winmm/src/hlpatch.rs`): два выключают
-фатальный таймаут клиента, четыре пускают коды от 5 до 32 символов через «join by code»,
-один разрешает игрокам без своего бойца; поверх них идут структурные проходы `patcher/`.
+Игра на диске не патчится. Паки и `steam.hdll` не трогаем; байткод (`hlboot.dat` для DX11 и
+`sdlboot.dat` для OpenGL) на диске тоже, но в его копии под `%LOCALAPPDATA%` правятся семь
+байт (`winmm/src/hlpatch.rs`): два выключают фатальный таймаут клиента, четыре пускают коды от
+5 до 32 символов через «join by code», один разрешает игрокам без своего бойца; поверх них идут
+структурные проходы `patcher/` (обязательные атомарные кооп/QoL-проходы, плюс независимые
+`optional_perf` и `diag`-проходы, а также совместимость с HashLink v7 SSA JIT: `jit_globals`,
+`jit_names` и инвариант достижимости `asm::check_flow`).
 
-## Как игра соединяется сейчас (установлено реверсом, см. ../decomp)
+## Как игра соединяется сейчас (установлено реверсом байткода)
 
 1. `Main.initMpman@22323` жёстко задаёт мастер: `master.shirogames.com` / `master2.shirogames.com`,
    порт `60442`, `ssl:true`, game `"wartales"` (`getMPManConfig@14965`).
@@ -83,7 +86,7 @@ Crockford base32, как `UnifiedCode.cs` в PhoenixPoint\Multiplayer2. Direct:
 
 ### Лестница транспортов: direct → SDR
 
-> 2026-11-02: тест `isSteamOnly` в `setupPlatform` обойдён (`patcher/src/start_transport.rs`): хост всегда спрашивает `instance/get`, транспорт игры выбирает мастер при старте (`startAnswer`, `internal/master/starttransport.go`); `direct_lobby.rs` удалён. Ниже — история.
+> Актуально: тест `isSteamOnly` в `setupPlatform` обойдён (`patcher/src/start_transport.rs`): хост всегда спрашивает `instance/get`, а транспорт игры выбирает мастер при старте (`winmm/src/master.rs` `start_answer`, на основе фактических соединений гостей). Ниже — историческое описание схемы с `X`-id.
 
 Переключатель — uid участников лобби. `Lobby.isSteamOnly@24596` возвращает true, если uid
 КАЖДОГО участника начинается с `S` (платформенный символ Steam). Тогда
@@ -354,7 +357,7 @@ Windows ищет неизвестную (не-KnownDLL) библиотеку в 
 | шесть P2P-нативов `steam.hdll` | переведены на `ISteamNetworkingMessages` (SDR), см. выше; оригиналы не вызываются никогда |
 | SDR-мост | прямые вызовы транспорта на канале 100 (`sdrbridge::Wire`), без сокета и файла |
 | сеть | master, relay, proxy-link, punch, NAT (UPnP/STUN) — потоки процесса игры (`net::start`), каждый под `catch_unwind`: паника пишется в лог и не роняет игру |
-| `CreateFileW`/`CreateFileA` (`kernelbase.dll`) | открытие `hlboot.dat` на чтение подменяется на `%LOCALAPPDATA%\wartales-mp\hlboot.dat` — копию оригинала с байтовыми патчами и проходами `patcher/` (файл в папке игры не трогаем). Копия при каждом открытии сверяется побайтно с «оригинал + патч» и перегенерируется, если отличается или отсутствует; если сигнатура в оригинале не нашлась ровно один раз (обновление игры) — игре отдаётся её собственный файл. Таблица — `winmm/src/hlpatch.rs`. Первые две сигнатуры — проверка таймаута клиента в `hxbit.NetworkHost.flush@3969`; после патча сравнение `clientTimeout !< clientTimeout` всегда истинно, и `c.timeout()` не вызывается никогда. Без этого игра падает `Null access` (`mpman/net/Client.hx:13`) примерно через минуту простоя в лобби: путь таймаута в этой сборке фатален для любой роли (см. `decomp/SERVER-CONTRACT.md` §7.3–7.4) |
+| `CreateFileW`/`CreateFileA` (`kernelbase.dll`) | открытие `hlboot.dat` (DX11) или `sdlboot.dat` (OpenGL) на чтение подменяется на `%LOCALAPPDATA%\wartales-mp\<имя>` — копию оригинала с байтовыми патчами и проходами `patcher/` (файл в папке игры не трогаем). Копия при каждом открытии сверяется побайтно с «оригинал + патч» и перегенерируется, если отличается или отсутствует; если сигнатура или любой обязательный проход не совпал (обновление игры) — игре отдаётся её собственный файл. Необязательные проходы производительности (`optional_perf`) и диагностики (`diag`) валидируются до правок, откатывают пулы через `asm::Snap` и пропускаются независимо. Таблица байтовых патчей — `winmm/src/hlpatch.rs`. Первые две сигнатуры — проверка таймаута клиента в `hxbit.NetworkHost.flush@3969`; после патча сравнение `clientTimeout !< clientTimeout` всегда истинно, и `c.timeout()` не вызывается никогда. Без этого игра падает `Null access` (`mpman/net/Client.hx:13`) примерно через минуту простоя в лобби |
 | лог | `%LOCALAPPDATA%\wartales-mp\shim.log`: attach, каждый хук (адрес или причина отказа), каждое открытие байткода (путь, размер, fnv1a, смещения патчей, копия reused/written/fallback), старт сети, состояние SDR (READY / причина отказа, первый пакет, сессии, счётчики при close). Каждая строка — свой open/append/close |
 | лог сети | `%LOCALAPPDATA%\wartales-mp\wartales-mp.log` (прошлый — `.1`): мастер, линки, маршруты, NAT, выбор транспорта |
 
@@ -691,6 +694,29 @@ MinHook (BSD-2) через крейт `minhook` (`winmm/src/hook.rs`): трам�
 моста не виден каналу 0 игры, отказ Steam приходит ошибкой с EResult; без flat API — fail closed
 (send false, available false, read null, причина в `shim.log`).
 
+### Поддержка OpenGL (`sdlboot.dat`), HashLink v7 и `optional_perf`
+
+- **Два образа байткода:** `winmm/src/bytecode.rs` (`BYTECODE_NAMES`) перехватывает и
+  `hlboot.dat` (DirectX 11), и `sdlboot.dat` (OpenGL/SDL). Все проходы патчера и тесты
+  проверяются на обоих образах.
+- **HashLink v7 SSA JIT** (Wartales `v1.0.49727` → `v1.0.49997`):
+  - `jit_globals.rs` упаковывает все примитивные глобалы (`i32`/`f64`/`bool` и т. д.),
+    используемые через `GetGlobal`/`SetGlobal`, в поля единственного объекта `$WmpGlobals`
+    (SSA JIT жёстко требует указательного типа у `OGetGlobal`).
+  - `jit_names.rs` вставляет `Nop` между `NullCheck` и вызовом добавленной патчем функции,
+    чтобы JIT не хэшировал `NULL`-имя.
+  - После терминаторов (`JAlways`, `Ret`, `Throw`, `Rethrow`, `Switch`) запрещено оставлять
+    недостижимые не-`Nop` инструкции: `asm::check_flow` проверяет достижимость, иначе
+    SSA JIT падает на компиляции функции.
+- **Необязательные проходы производительности (`optional_perf`):** `patcher/src/lib.rs`
+  оборачивает проходы оптимизации (bounded `save_list`, `css_cache`, `transition_gc`,
+  `hud_render`, `push_targets`, `resource_bar`, `frame_pacing`, `gl_samplers`,
+  `shadow_scratch`, `world_ocean_trails`, `battle_move_tex`, `world_load_and_switch`,
+  `systemic_def`, `idle_allocs`, `inventory_update_perf`, `ruins_update_perf`,
+  `place_camera_scratch`, `battle_skillbar_keys`, `battle_hud_allocs`, `battle_timeline`)
+  в `asm::Snap`: проход обязан завершить всю валидацию и создание хелперов до первой правки
+  существующей функции; при ошибке пулы откатываются, а базовый кооп-образ остаётся валидным.
+
 ### Сборка
 
 `.\tools\build.ps1` — один `cargo build --release` крейта `winmm/` (цель msvc), без gcc, Go,
@@ -700,14 +726,18 @@ MinHook (BSD-2) через крейт `minhook` (`winmm/src/hook.rs`): трам�
 | --- | --- |
 | `winmm/build.rs` читает `System32\winmm.dll` | thunk'и форвардинга + `.def` (те же имена и NONAME-ординал) |
 | `cargo build --release` (`patcher/` — обычная зависимость, `strip = true`, thin LTO) | `winmm\target\release\winmm.dll` |
-| проверка шва харнесса | в релизе нет ни `WMP_TEST_SEAM`, ни `WARTALES_MP_TEST_INSTANCE` (ASCII и UTF-16) |
+| проверка маркеров | в релизе нет `WMP_TEST_SEAM`, `WARTALES_MP_TEST_INSTANCE` и `WMP_PROFILER` (ASCII и UTF-16) |
 | копия + размер + SHA256 | `dist\winmm.dll` |
 
 `-Test` собирает то же с cargo-фичей `harness` в `dist-test\winmm.dll` (только для
 `D:\WartalesTest`, `tools\harness\setup.ps1` проверяет наличие шва; не выкладывать никогда).
+`-WeaponSwap` собирает автономный `dist-weaponswap\winmm.dll` (`winmm/README-weaponswap.md`).
+Для локального профилирования используется `--features profiler,harness` + `tools/bench-desktop/`
+и `tools/summarize/` (см. [docs/profiling.md](docs/profiling.md)).
 Версию для заставки и лога берёт из `VERSION` (`WMP_VERSION`), коммит — из git
-(`WARTALES_MP_BUILD`). Линт-гейт — `pwsh tools\lint.ps1` (fmt, clippy pedantic `-D warnings`
-с фичей и без, cargo-deny); тесты — `cargo test --release` в `winmm/` и `patcher/`.
+(`WARTALES_MP_BUILD`). Линт-гейт `pwsh tools\lint.ps1` проверяет крейт `winmm/` (fmt, clippy
+`-D warnings` для всех наборов фич, cargo-deny); для `patcher/` и `tools/` отдельно гоняются
+`cargo test` и `cargo clippy --all-targets -- -D warnings`.
 
 Единственный файл для папки игры — `dist\winmm.dll`. Обновление игры в Steam его не тронет
 (это новый файл, а не подмена); чтобы выключить мод, файл просто удаляют — игра возвращается
@@ -720,22 +750,20 @@ DLL в процессе игры — ровно то, на что срабаты
 
 Для игрока: копирует `winmm.dll` в папку игры, жмёт «Играть» в Steam как обычно, создаёт лобби
 в ванильном интерфейсе, игра показывает код, код кидается другу — тот вводит его в игре и
-подключается. Запасного пути на старом Steam-релее нет: либо direct, либо SDR.
+подключается. Запасного пути на старом Steam-релее нет: либо direct / punch, либо SDR.
 
 ## Границы применимости
 
-Транспорт игры на direct — TCP, поэтому UDP hole punch неприменим. Пока на порт хоста не
-приходило соединение из интернета (нет правила файрвола, маппинг не сработал, CGNAT), лобби
-идёт на SDR целиком: код несёт endpoint-подсказку и SteamID, гость пробует direct 3 с и
-переходит на SDR, лобби-фаза идёт через SDR-мост, игровая — через SDR-транспорт шима; хосту
-не нужен ни порт, ни адрес. Первый гость, дошедший по TCP, подтверждает endpoint — следующее
-лобби уже direct. Гостю проброс не нужен ни на одной ступени. Что остаётся условием SDR: у обоих запущен
-Steam-клиент с работающим `SteamNetworkingMessages002` и доступом к релеям Valve (если релеи
-Valve недоступны из сети игрока, SDR не поможет — тогда нужен direct). Сквозной SDR-сеанс двух
-игроков со Steam ещё не прогонялся: проверены семантика нативов и мост на loopback-подделке,
-два мастера через поддельный коммутатор и выбор транспорта, а не живой релей Valve.
+Прямой маршрут по TCP требует доступного порта хоста (открытый порт, UPnP или правило
+брандмауэра); для закрытых портов реализована пробивка UDP NAT (`winmm/src/punch/`), которая
+однако не работает за симметричным NAT. Если прямой путь недоступен, игра идёт через Steam SDR
+целиком (приглашение / «Присоединиться к игре» в Steam): лобби-фаза идёт через SDR-мост
+(канал 100), игровая — через SDR-транспорт шима; хосту и гостю не нужны ни открытый порт, ни
+публичный адрес. Обязательное условие SDR — работающий Steam-клиент с
+`SteamNetworkingMessages002` и доступом к релеям Valve. Сквозные многопользовательские сессии
+проверены и по Steam SDR, и по прямому коду.
 
-## Контракт мастера
+## Внешние заметки по реверсу
 
-Полная схема команд и ответов, снятая из байткода: `../decomp/SERVER-CONTRACT.md`.
-Декомпилированные исходники mpman: `../decomp/mpman/`.
+Полная схема команд мастера и декомпиляция байткода (`hlboot.dat` / `sdlboot.dat`) ведутся вне
+этого репозитория (локальный каталог анализа `E:\DEV\Wartales\decomp`).
