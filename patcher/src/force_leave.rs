@@ -3113,6 +3113,13 @@ fn add_minigame(code: &mut Bytecode, p: &Plan, dyn_t: RefType, mine: RefFun) -> 
             out,
         );
         top_down(&mut a, p, lst, i, zero, raw, d, w, head, out);
+        // dispatchRemove can precede removal from the window list.
+        a.op(Opcode::Field {
+            dst: b,
+            obj: w,
+            field: p.w_removed,
+        });
+        a.jmp(Opcode::JTrue { cond: b, offset: 0 }, head);
         a.op(Opcode::GetGlobal {
             dst: acr,
             global: p.act_win_cls.0,
@@ -3125,13 +3132,6 @@ fn add_minigame(code: &mut Bytecode, p: &Plan, dyn_t: RefType, mine: RefFun) -> 
         });
         let aw: &'static str = Box::leak(format!("{head}_aw").into_boxed_str());
         a.jmp(Opcode::JFalse { cond: b, offset: 0 }, aw);
-        // dispatchRemove can precede removal from the window list.
-        a.op(Opcode::Field {
-            dst: b,
-            obj: w,
-            field: p.w_removed,
-        });
-        a.jmp(Opcode::JTrue { cond: b, offset: 0 }, head);
         // a spectator's minigame window is kept hidden (coop_spectate): no minigame here
         a.op(Opcode::Field {
             dst: b,
@@ -3303,6 +3303,12 @@ fn add_activity(code: &mut Bytecode, p: &Plan, dyn_t: RefType) -> Result<RefFun>
             out,
         );
         top_down(&mut a, p, lst, i, zero, raw, d, w, head, out);
+        a.op(Opcode::Field {
+            dst: b,
+            obj: w,
+            field: p.w_removed,
+        });
+        a.jmp(Opcode::JTrue { cond: b, offset: 0 }, head);
         a.op(Opcode::GetGlobal {
             dst: acr,
             global: p.act_win_cls.0,
@@ -8226,7 +8232,7 @@ mod tests {
         let act = c.obj(&[(p.act_started, V::B(true)), (p.act_unit, unit.clone())]);
         let win = c.obj(&[(craft.act.unwrap(), act.clone())]);
         c.key_set(&win, "cls".into(), V::S("Craft".into()));
-        let mode_list = c.arr(p.a_len, p.a_raw.0, vec![win]);
+        let mode_list = c.arr(p.a_len, p.a_raw.0, vec![win.clone()]);
         let ui_list = c.arr(p.a_len, p.a_raw.0, vec![]);
         let mode = c.obj(&[(p.m_windows.0, mode_list)]);
         let gui = c.obj(&[(p.u_windows.0, ui_list)]);
@@ -8258,6 +8264,9 @@ mod tests {
         assert_eq!(s.run(added.defer, vec![w2]), V::B(true));
         assert!(s.c.take("println").is_empty());
         s.c.take("push");
+        s.c.set(&win, p.w_removed, V::B(true));
+        assert_eq!(s.run(added.minigame, vec![game.clone()]), V::B(false));
+        s.c.set(&win, p.w_removed, V::B(false));
         // not started yet: nothing waits
         s.c.set(&act, p.act_started, V::B(false));
         assert_eq!(s.run(added.minigame, vec![game.clone()]), V::B(false));
@@ -8291,7 +8300,9 @@ mod tests {
             s.c.take("println");
         }
         // A visible, locally owned activity is still listed after dispatchRemove.
+        assert_eq!(s.run(added.activity, vec![game.clone()]), V::B(true));
         s.c.set(&aw, p.w_removed, V::B(true));
+        assert_eq!(s.run(added.activity, vec![game.clone()]), V::B(false));
         assert_eq!(s.run(added.minigame, vec![game]), V::B(false));
         assert_eq!(s.run(added.defer, vec![dialog]), V::B(false));
         assert!(s.c.take("push").is_empty());
