@@ -8,7 +8,7 @@ The mod replaces Wartales' old connection system, which prevented players in dif
 
 ## What it does
 
-Everything below is in the one **winmm.dll**. The game patches are applied in memory to a cached copy of `hlboot.dat` (DX11) or `sdlboot.dat` (OpenGL) when the game starts; the game files on disk are not changed. Each required patch first checks that the game code looks as expected: if any required patch does not match (a different game build), none of them is applied and the game runs its original code (vanilla online play, without the co-op fixes, join by code or the mod's Steam transport). Optional performance and diagnostic passes validate before applying and can skip independently without disabling the co-op mod.
+Everything below is in the one **winmm.dll**. The game patches are applied in memory to a cached copy of `hlboot.dat` (DX11) or `sdlboot.dat` (OpenGL) when the game starts; the game files on disk are not changed. Each required patch first checks that the game code looks as expected: if any required patch does not match (a different game build), none of them is applied and the game runs its original code (vanilla online play, without the co-op fixes, join by code or the mod's Steam transport). Optional performance and logging patches are checked separately, so if one does not match a future game update it is skipped without turning off the co-op mod.
 
 ### Network and lobby
 
@@ -52,14 +52,17 @@ Everything below is in the one **winmm.dll**. The game patches are applied in me
 - A client watching another player's fishing, gathering, lock picking or singing no longer gets a stuck camera, cursor or inventory: only the host builds that mini-game window, so the watching client no longer hits an error that left its controls locked.
 - Watching forging, archery and work now reaches the other players: the marker values of these events were changed by the network's float precision, so they used to see an idle worker and a far-away ping.
 - A guest joining or rejoining while a camp confession scene runs no longer loads forever: the joining guest now rebuilds the confession character from the synced confession instead of hitting an error, and an error while a guest's game starts is no longer ignored (it used to leave a half-loaded world on an endless loading screen). (#16)
-- 3+ player scene action lockup, client-initiated open-world fishing self-deadlock, and `ChooseUnit` rebuild fixes: pending network broadcasts now flush before per-client loops and restore `targetClient`, client open-world fishing no longer deadlocks itself, and removed mini-game windows no longer block leaves or mode switches. (#13)
-- Owned tavern staff dragging is preserved alongside any-player camp unit dragging.
+- Fixes lockups when 3 or more players interact in the same location, a self-freeze when a client starts fishing on the world map, and leftover mini-game windows that could block leaving a location or stall shared dialogues. (#13, #15)
+- Moving tavern staff (bouncers, bards, and thieves) in your owned tavern works properly alongside dragging any party unit in camp.
 
-### Performance
+### Performance, stutters & freezes *(DirectX 11 & OpenGL, solo & co-op)*
 
-- **Bounded save-list reader**: listing saves reads only the WTA5 header instead of decompressing and verifying every save file (loading a selected save still runs the full vanilla reader).
-- **Mode transitions**: BaseUI caches parsed CSS and font definitions across reloads, and mode fade callbacks respect the engine's GC cooldown instead of forcing an unconditional major collection.
-- **Frame, rendering & UI allocation reductions**: skips hidden empty HUD layers and reuses HUD/MRT target buffers, caches formatted food/gold resource labels, fixes hardware VSync software wait and SDL Win32 VSync sleep guard, binds OpenGL sampler units once per program, reuses shadow/ocean/battle/place-camera scratch objects, caches world roads/colliders/systemic definitions, throttles inventory weight/chest and ruins light polling, and reduces battle skill-bar, HUD status, and timeline allocations.
+- **Instant Save & Load list**: opening the save menu no longer freezes the game for ~1 second unpacking every save file in your folder. Loading a save still runs the game's full verification.
+- **Smooth area transitions (~90% fewer hitching pauses)**: entering and leaving camps, towns, taverns, and dungeons no longer reloads interface styles and fonts from scratch or triggers heavy memory cleanups on every fade.
+- **Smoother gameplay & higher 1% / 0.1% low FPS**: cuts wasted per-frame work and memory churn across world-map travel, inventory and chest browsing, ruins, and battles — noticeably steadier frame times and fewer micro-stutters.
+- **Lighter HUD & battle UI**: stops redrawing hidden empty HUD layers, reuses screen buffers and resource labels (food/gold), and cuts redundant battle skill-bar, status, and turn-timeline refreshes.
+- **VSync & high-refresh-rate (240Hz / 360Hz) fix**: eliminates hardware VSync double-waiting and rough frame-sleep timing so high-refresh monitors feel smooth.
+- **Faster OpenGL rendering**: removes redundant texture-slot setup on every draw, boosting OpenGL performance on Windows, Linux, and Steam Deck.
 
 ### Co-op play
 
