@@ -319,9 +319,9 @@ mod tests {
 
         // Removing the incoming jump to unregister's loop must fail planning.
         let mut bad2 = read(&image);
-        for i in 0..p.unreg.loop_start {
-            if matches!(bad2.functions[p.unreg.fi].ops[i], Opcode::JNotNull { .. }) {
-                bad2.functions[p.unreg.fi].ops[i] = Opcode::Nop;
+        for op in &mut bad2.functions[p.unreg.fi].ops[..p.unreg.loop_start] {
+            if matches!(op, Opcode::JNotNull { .. }) {
+                *op = Opcode::Nop;
             }
         }
         assert!(plan(&bad2).is_err());

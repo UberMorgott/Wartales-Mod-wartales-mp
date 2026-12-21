@@ -207,6 +207,8 @@ impl Snap {
 pub(crate) mod testutil {
     use super::*;
 
+    pub(crate) type Breaker = (&'static str, Box<dyn Fn(&mut Bytecode)>);
+
     pub(crate) const HLBOOT: &str = r"D:\Steam\steamapps\common\Wartales\hlboot.dat";
 
     /// The installed game's bytecode image; None (the test is skipped) when absent.

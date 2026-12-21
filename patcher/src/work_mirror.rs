@@ -1156,7 +1156,7 @@ mod tests {
             method(&orig, p.act_t, "setUnit__impl").unwrap().findex,
         )
         .unwrap();
-        let breakers: Vec<(&str, Box<dyn Fn(&mut Bytecode)>)> = vec![
+        let breakers: Vec<Breaker> = vec![
             (
                 "work anim literal",
                 Box::new(move |c: &mut Bytecode| {

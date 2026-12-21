@@ -227,8 +227,8 @@ mod tests {
         assert!(matches!(b.ops[ti], Opcode::Call1 { fun, arg0: Reg(0), .. } if fun == p.try_init));
         assert!(matches!(b.ops[ti - 1], Opcode::JNull { .. }));
         assert_eq!(
-            jump_targets(&a, p.init_at - 1),
-            jump_targets(&b, ti - 1)
+            jump_targets(a, p.init_at - 1),
+            jump_targets(b, ti - 1)
                 .iter()
                 .map(|t| t - 2)
                 .collect::<Vec<_>>()

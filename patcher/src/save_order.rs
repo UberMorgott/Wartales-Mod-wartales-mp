@@ -202,8 +202,7 @@ mod tests {
                 Opcode::GetGlobal { global, .. } => Some((i, *global)),
                 _ => None,
             })
-            .filter(|(i, _)| *i > p.at - 20 && *i < p.at)
-            .last()
+            .rfind(|(i, _)| *i > p.at - 20 && *i < p.at)
             .unwrap();
         assert!(matches!(f.ops[i_mode + 1], Opcode::JEq { .. }));
         let flags: Vec<RefFun> = code

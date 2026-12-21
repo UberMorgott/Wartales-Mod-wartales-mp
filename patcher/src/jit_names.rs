@@ -56,7 +56,7 @@ pub(crate) fn nameless(code: &Bytecode) -> Vec<bool> {
     }
     // field.ref: None, or the function index it points at (a method)
     let mut fref: Vec<Option<usize>> = vec![None; n];
-    for i in 0..n {
+    for (i, f) in code.functions.iter().enumerate() {
         let mut real = Some(i);
         let mut guard = 0;
         while let Some(r) = real {
@@ -69,7 +69,7 @@ pub(crate) fn nameless(code: &Bytecode) -> Vec<bool> {
         let Some(real) = real.filter(|&r| has_obj[r]) else {
             continue;
         };
-        for op in &code.functions[i].ops {
+        for op in &f.ops {
             let target = match op {
                 Opcode::Call0 { fun, .. }
                 | Opcode::Call1 { fun, .. }

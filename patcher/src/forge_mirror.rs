@@ -1749,7 +1749,7 @@ mod tests {
             method(&orig, p.fa_t, "feedbackOnAction").unwrap().findex,
         )
         .unwrap();
-        let breakers: Vec<(&str, Box<dyn Fn(&mut Bytecode)>)> = vec![
+        let breakers: Vec<Breaker> = vec![
             (
                 // a build whose EScoreTier order differs: tier 0 sounds Good
                 "tier order",

@@ -558,7 +558,9 @@ mod tests {
                     }
                 }
                 Opcode::JNotLt { a, b, offset } => {
-                    if !(float(&r[a.0 as usize]) < float(&r[b.0 as usize])) {
+                    if float(&r[a.0 as usize]).partial_cmp(&float(&r[b.0 as usize]))
+                        != Some(std::cmp::Ordering::Less)
+                    {
                         pc = at(*offset)
                     }
                 }

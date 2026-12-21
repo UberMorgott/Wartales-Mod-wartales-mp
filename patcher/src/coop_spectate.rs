@@ -2245,7 +2245,7 @@ fn apply(code: &mut Bytecode, p: &Plan) -> Result<[RefFun; 14]> {
         // watcher's view is restored at the end); lockCamera / padCursor.locked:
         // every spectator skips them (input and camera stay free)
         let mut sites = [(p.cam_at, g), (p.pad_at, s), (p.lock_at, s)];
-        sites.sort_by(|x, y| y.0.cmp(&x.0));
+        sites.sort_by_key(|x| std::cmp::Reverse(x.0));
         for (at, cond) in sites {
             insert_ops(f, at, vec![Opcode::JTrue { cond, offset: 1 }]);
         }
@@ -3065,7 +3065,7 @@ mod tests {
     fn refuses_unexpected_shapes() {
         let Some(image) = game() else { return };
         let p = plan(&read(&image)).expect("plan");
-        let breakers: Vec<(&str, Box<dyn Fn(&mut Bytecode)>)> = vec![
+        let breakers: Vec<Breaker> = vec![
             (
                 "no setWindow",
                 Box::new(move |c: &mut Bytecode| {

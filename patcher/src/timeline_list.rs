@@ -1734,9 +1734,7 @@ mod tests {
                     V::B(true)
                 } else if f == p.base_check {
                     V::B(c.key_get(&a[1], "is_tl") == V::B(true))
-                } else if f == name_font {
-                    c.obj(&[])
-                } else if f == p.get_props {
+                } else if f == name_font || f == p.get_props {
                     c.obj(&[])
                 } else if f == p.html_ctor || f == p.set_absolute {
                     V::Null
@@ -1768,9 +1766,7 @@ mod tests {
                     V::I(40)
                 } else if f == p.text_width || f == p.text_height {
                     V::F(20.0)
-                } else if f == p.set_x || f == p.set_y {
-                    a[1].clone()
-                } else if f == lp.set_visible {
+                } else if f == p.set_x || f == p.set_y || f == lp.set_visible {
                     a[1].clone()
                 } else {
                     return None;

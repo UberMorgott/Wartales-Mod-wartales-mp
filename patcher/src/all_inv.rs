@@ -4790,7 +4790,7 @@ pub(crate) fn patch_all_inv(code: &mut Bytecode) {
 mod tests {
     use super::*;
     use crate::asm::testutil::{check_flow, check_types, game, read, shifted, write};
-    use crate::asm::testutil::{same, traps_ok};
+    use crate::asm::testutil::{same, traps_ok, Breaker};
     use std::collections::HashMap;
 
     /// Ops of a gate: call, jump, (Bool false,) Ret.
@@ -4972,7 +4972,7 @@ mod tests {
             p.u.bar_ctor_fi,
             p.u.bar_ret,
         );
-        let breakers: [(&str, Box<dyn Fn(&mut Bytecode)>); 4] = [
+        let breakers: [Breaker; 4] = [
             (
                 "networkAllow",
                 Box::new(move |c: &mut Bytecode| c.functions[nfi].ops[50] = Opcode::Label),
@@ -5753,7 +5753,11 @@ mod tests {
         let ui = sim.obj(&[(u.ui_game.0, game.clone()), (u.ui_gi.0, gi.clone())]);
         sim.set(&b, u.bp_connected.0, V::B(true));
         sim.run(tick, vec![ui.clone()]);
-        assert_eq!(sim.children(&bx), [pb.clone()], "C's panel removed");
+        assert_eq!(
+            sim.children(&bx),
+            std::slice::from_ref(&pb),
+            "C's panel removed"
+        );
         assert_eq!(sim.global(gbox), bx);
         // battle: everything closes
         let battle = sim.obj(&[]);
@@ -5871,12 +5875,11 @@ mod tests {
         // HUD at the left edge: #gameInfo (x 0, 270 wide) and a hidden one;
         // a full-width layer and a flow further right do not count.
         let hud = |sim: &mut Sim, x: i32, w: f64, vis: bool| {
-            let o = sim.obj(&[
+            sim.obj(&[
                 (u.obj_x.0, V::F(x as f64)),
                 (u.flow_calc_w.0, V::F(w)),
                 (u.visible.0, V::B(vis)),
-            ]);
-            o
+            ])
         };
         let left = vec![
             hud(&mut sim, 0, 270.0, true),
@@ -5899,10 +5902,10 @@ mod tests {
         };
         let (k_align, k_scale) = (k_str("align"), k_str("scale"));
         let mut kids = sim.children(&ui_o);
-        assert_eq!(kids.split_off(4), [bx.clone()]);
+        assert_eq!(kids.split_off(4), std::slice::from_ref(&bx));
         sim.set_children(&ui_o, vec![bx.clone()]);
         // on the HUD root (left edge), not inside GameInventory
-        assert_eq!(sim.children(&ui_o), [bx.clone()]);
+        assert_eq!(sim.children(&ui_o), std::slice::from_ref(&bx));
         assert!(sim.children(&gi_o).is_empty());
         let panels = sim.children(&bx);
         assert_eq!(panels.len(), 2);

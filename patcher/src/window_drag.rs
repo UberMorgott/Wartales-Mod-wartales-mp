@@ -858,10 +858,8 @@ fn build(code: &mut Bytecode, c: &Ctx) -> Result<DragApi> {
         c,
         &g,
         report,
-        save,
-        restore_base,
-        event,
-        cancel,
+        (save, restore_base),
+        (event, cancel),
         rs_content,
     )?;
     let clamp = add_clamp(code, c, &g, report, save)?;
@@ -878,9 +876,7 @@ fn build(code: &mut Bytecode, c: &Ctx) -> Result<DragApi> {
         code,
         c,
         report,
-        save_base,
-        restore,
-        save,
+        (save_base, restore, save),
         (rs_install, rs_reflow),
         cap_t,
     )?;
@@ -2834,10 +2830,8 @@ fn add_begin(
     c: &Ctx,
     g: &Globals,
     report: RefFun,
-    save: RefFun,
-    restore_base: RefFun,
-    event: RefFun,
-    cancel: RefFun,
+    (save, restore_base): (RefFun, RefFun),
+    (event, cancel): (RefFun, RefFun),
     content: RefFun,
 ) -> Result<RefFun> {
     let k0 = int_const(code, 0);
@@ -3619,9 +3613,7 @@ fn add_panel_late(
     code: &mut Bytecode,
     c: &Ctx,
     report: RefFun,
-    save_base: RefFun,
-    restore: RefFun,
-    save: RefFun,
+    (save_base, restore, save): (RefFun, RefFun, RefFun),
     (rs_install, rs_reflow): (RefFun, RefFun),
     cap_t: RefType,
 ) -> Result<RefFun> {

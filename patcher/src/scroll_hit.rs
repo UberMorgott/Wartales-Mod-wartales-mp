@@ -84,8 +84,7 @@ fn site(
     inter_t: RefType,
     f64_t: RefType,
     visible: RefField,
-    abs_x: RefField,
-    abs_y: RefField,
+    (abs_x, abs_y): (RefField, RefField),
 ) -> Result<Site> {
     let fi = fun_index(code, findex)?;
     let f = &code.functions[fi];
@@ -202,8 +201,7 @@ fn plan(code: &Bytecode) -> Result<Plan> {
         inter_t,
         f64_t,
         visible,
-        abs_x,
-        abs_y,
+        (abs_x, abs_y),
     )?;
     let get = site(
         code,
@@ -212,8 +210,7 @@ fn plan(code: &Bytecode) -> Result<Plan> {
         inter_t,
         f64_t,
         visible,
-        abs_x,
-        abs_y,
+        (abs_x, abs_y),
     )?;
     let dbg_file = debug_file(code, "h2d/Scene.hx")?;
     Ok(Plan {

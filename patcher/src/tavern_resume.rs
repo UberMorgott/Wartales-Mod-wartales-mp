@@ -135,12 +135,12 @@ fn plan(code: &Bytecode) -> Result<Plan> {
 
     // Between the block and done(): nothing reads history, nothing returns, no jump
     // leaves the stretch past done() + 1 or enters it from outside.
-    for i in end..done {
-        if matches!(o[i], Opcode::GetThis { field, .. } if field == history) {
+    for (i, op) in o.iter().enumerate().take(done).skip(end) {
+        if matches!(op, Opcode::GetThis { field, .. } if *field == history) {
             bail!("Tavern.doService: op {i} reads history before done()");
         }
         if matches!(
-            o[i],
+            op,
             Opcode::Ret { .. } | Opcode::Throw { .. } | Opcode::Rethrow { .. }
         ) {
             bail!("Tavern.doService: op {i} leaves before done()");

@@ -3979,7 +3979,7 @@ mod tests {
                         let (V::F(x), V::F(y)) = (&r[rg(a)], &r[rg(b)]) else {
                             panic!("sim: JNotLt on non-floats")
                         };
-                        if !(x < y) {
+                        if x.partial_cmp(y) != Some(std::cmp::Ordering::Less) {
                             jump(&mut pc, *offset);
                         }
                     }

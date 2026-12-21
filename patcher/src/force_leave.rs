@@ -4592,8 +4592,7 @@ fn add_pump(
 fn add_sync_held(
     code: &mut Bytecode,
     p: &Plan,
-    hold: RefFun,
-    pump: RefFun,
+    (hold, pump): (RefFun, RefFun),
     pumping: RefGlobal,
     held_by: RefGlobal,
     go_once: RefGlobal,
@@ -7365,7 +7364,7 @@ fn apply(code: &mut Bytecode, p: &Plan) -> Result<Added> {
     let go_once = add_global(code, p.t.bool_);
     let free_since = add_global(code, p.t.f64_);
     let pump = add_pump(code, p, hold, pumping, held_by, go_once, free_since)?;
-    let sync_held = add_sync_held(code, p, hold, pump, pumping, held_by, go_once, free_since)?;
+    let sync_held = add_sync_held(code, p, (hold, pump), pumping, held_by, go_once, free_since)?;
     for &(fi, at) in &p.sync_sites {
         let f = &mut code.functions[fi];
         if let Opcode::GetThis { dst, .. } = f.ops[at] {
@@ -8013,7 +8012,7 @@ mod tests {
             .filter(|o| matches!(o, Opcode::Ret { .. }))
             .count();
         assert!(rets >= 3);
-        assert!(WARN_AFTER > 0.0 && WARN_EVERY >= WARN_AFTER);
+        const { assert!(WARN_AFTER > 0.0 && WARN_EVERY >= WARN_AFTER) };
     }
 
     /// `CallMethod` receiver / slot / arguments / result agree with the method the

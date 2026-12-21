@@ -93,12 +93,11 @@ struct Plan {
     block: RefFun,
 }
 
+type FadeInLock = (RefField, (RefField, RefType), RefFun, [RefType; 3], RefFun);
+
 /// fadeIn's `fading = true` field, its `sevents` field, the `startCapture` call
 /// and the static block closure it passes, read from fadeIn itself.
-fn fade_in_lock(
-    code: &Bytecode,
-    game_t: RefType,
-) -> Result<(RefField, (RefField, RefType), RefFun, [RefType; 3], RefFun)> {
+fn fade_in_lock(code: &Bytecode, game_t: RefType) -> Result<FadeInLock> {
     let fi = method(code, game_t, "fadeIn")?;
     let (fading, ft) = field(code, game_t, "fading")?;
     let sevents = field(code, game_t, "sevents")?;

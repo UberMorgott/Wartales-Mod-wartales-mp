@@ -397,7 +397,7 @@ mod tests {
         let orig = read(&image);
         let p = plan(&orig).expect("plan");
         let base = write(&orig);
-        for site in 0..2 {
+        for (site, s) in p.sites.iter().enumerate() {
             let edits: [fn(&mut Function, usize); 3] = [
                 // op after set_text becomes a jump target
                 |f, at| {
@@ -417,7 +417,6 @@ mod tests {
             ];
             for (k, edit) in edits.iter().enumerate() {
                 let mut code = read(&image);
-                let s = &p.sites[site];
                 edit(&mut code.functions[s.fi], s.at);
                 let before = write(&code);
                 assert!(before != base, "site {site} edit {k} was a no-op");
