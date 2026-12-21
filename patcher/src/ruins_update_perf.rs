@@ -57,7 +57,7 @@ pub(crate) fn light(code: &mut Bytecode) -> Result<()> {
     let f = &mut code.functions[fi];
     let elapsed = new_reg(f, dt);
     let limit = new_reg(f, dt);
-    let valid = Reg(14);
+    let valid = new_reg(f, bt);
     // Always recheck an empty counter before allowing the host to flee.
     // The skip lands at the original op 719, before every authority check.
     insert_ops(

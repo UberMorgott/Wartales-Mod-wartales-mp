@@ -87,7 +87,8 @@ pub(crate) fn chest(code: &mut Bytecode) -> Result<()> {
     {
         bail!("expected camp_chest before inventory cadence")
     }
-    let mut guard = o[v..v + 3].to_vec();
+    let inventory = field(code, t, "inventory")?.0;
+    let visible = field(code, f.regs[18], "visible")?.0;
     let [elapsed, init, opened] = append_fields(
         code,
         t,
@@ -97,24 +98,36 @@ pub(crate) fn chest(code: &mut Bytecode) -> Result<()> {
     let slow = float_const(code, 0.25);
     let fast = float_const(code, 0.1);
     let f = &mut code.functions[fi];
+    let panel = new_reg(f, f.regs[18]);
+    let open = new_reg(f, bt);
     let was = new_reg(f, bt);
     let acc = new_reg(f, dt);
     let limit = new_reg(f, dt);
-    guard.extend([
+    let guard = vec![
+        GetThis {
+            dst: panel,
+            field: inventory,
+        },
+        NullCheck { reg: panel },
+        Field {
+            dst: open,
+            obj: panel,
+            field: visible,
+        },
         GetThis {
             dst: was,
             field: opened,
         },
         SetThis {
             field: opened,
-            src: Reg(4),
+            src: open,
         },
         Float {
             dst: limit,
             ptr: slow,
         },
         JFalse {
-            cond: Reg(4),
+            cond: open,
             offset: 2,
         },
         JFalse {
@@ -168,7 +181,7 @@ pub(crate) fn chest(code: &mut Bytecode) -> Result<()> {
             field: init,
             src: was,
         },
-    ]);
+    ];
     insert_ops(f, 5, guard);
     // Re-entering co-op must refresh the button hidden by solo mode.
     insert_ops(
@@ -218,7 +231,9 @@ pub(crate) fn weight(code: &mut Bytecode) -> Result<()> {
         bail!("unexpected inventory weight block")
     }
     // Move the original pure getPickItem lookup. The drop controls still run every frame.
-    let mut guard = o[41..46].to_vec();
+    let game_field = field(code, t, "game")?.0;
+    let ui_field = field(code, f.regs[5], "ui")?.0;
+    let get_pick = getter.findex;
     let [elapsed, opened, last] = append_fields(
         code,
         t,
@@ -231,7 +246,25 @@ pub(crate) fn weight(code: &mut Bytecode) -> Result<()> {
     let acc = new_reg(f, dt);
     let limit = new_reg(f, dt);
     let old = new_reg(f, pick);
-    guard.extend([
+    let game = new_reg(f, f.regs[5]);
+    let view = new_reg(f, ui);
+    let guard = vec![
+        GetThis {
+            dst: game,
+            field: game_field,
+        },
+        NullCheck { reg: game },
+        Field {
+            dst: view,
+            obj: game,
+            field: ui_field,
+        },
+        NullCheck { reg: view },
+        Call1 {
+            dst: Reg(30),
+            arg0: view,
+            fun: get_pick,
+        },
         GetThis {
             dst: was,
             field: opened,
@@ -291,7 +324,7 @@ pub(crate) fn weight(code: &mut Bytecode) -> Result<()> {
             field: last,
             src: Reg(30),
         },
-    ]);
+    ];
     f.ops[start + 41..start + 46].fill(Nop);
     insert_ops(f, start, guard);
     insert_ops(
@@ -390,10 +423,15 @@ mod tests {
                     .put("ui", "pick", if picked { item.clone() } else { V::Null });
                 r[1] = V::F(dt);
                 r[4] = V::B(true);
+                r[18] = inv.clone();
+                r[5] = panel.clone();
+                r[31] = panel.clone();
                 assert_eq!(
                     sim.span(f.findex, &mut r, 4, &[26, v]),
                     if chest_due { 26 } else { v }
                 );
+                assert_eq!(r[4], V::B(true));
+                assert_eq!(r[18], inv);
                 let want = if !open {
                     hidden
                 } else if weight_due {
@@ -402,6 +440,8 @@ mod tests {
                     drop
                 };
                 assert_eq!(sim.span(f.findex, &mut r, v, &[start, drop, hidden]), want);
+                assert_eq!(r[5], panel);
+                assert_eq!(r[31], panel);
                 if open {
                     assert_eq!(r[30], sim.c.map("ui", "pick"));
                 }

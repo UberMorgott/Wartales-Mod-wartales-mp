@@ -39,8 +39,7 @@ pub(crate) fn patch(code: &mut Bytecode) -> Result<()> {
                     | Add { .. }
                     | Sub { .. }
                     | Neg { .. }
-                    | SetField { .. }
-            )
+            ) || matches!(op, SetField { src, .. } if *src != Reg(1))
         })
     {
         bail!("unexpected PlaceView camera rotation")

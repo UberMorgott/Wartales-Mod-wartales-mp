@@ -30,6 +30,7 @@ pub(crate) fn status(code: &mut Bytecode) -> Result<()> {
         || !matches!(o[80],GetThis{dst:Reg(17),field} if field==list)
         || !matches!(o[83],JEq{a:Reg(4),b:Reg(11),offset:8})
         || !matches!(o[85],Bool{dst:Reg(22),value} if value.0)
+        || !matches!(o[100],JFalse{cond:Reg(22),offset:1})
         || !matches!(o[101],Call1{fun,..} if fname(code,fun)=="rebuild")
         || !matches!(b[96],JFalse{cond:Reg(6),offset:106})
         || !matches!(b[107],JTrue{cond:Reg(6),offset:95})
@@ -54,6 +55,8 @@ pub(crate) fn status(code: &mut Bytecode) -> Result<()> {
         if matches!(
             op,
             EnumField {
+                value: Reg(0),
+                dst: Reg(7),
                 field: RefField(2),
                 ..
             }
@@ -87,6 +90,12 @@ pub(crate) fn status(code: &mut Bytecode) -> Result<()> {
             field: dirty,
             src: Reg(6),
         };
+    }
+    if body
+        .iter()
+        .any(|op| matches!(op, EnumField { value: Reg(0), .. }))
+    {
+        bail!("unhandled status closure capture")
     }
     let cb = asm::push_fn(code, args, ret, regs, body, dbg)?;
     let [_, _, cached] = append_fields(
@@ -193,19 +202,27 @@ pub(crate) fn lite(code: &mut Bytecode) -> Result<()> {
         || !matches!(o[214],JTrue{cond:Reg(38),offset:8})
         || !matches!(o[224],ToDyn{src:Reg(38),..})
         || !matches!(o[237],JTrue{cond:Reg(38),offset:7})
-        || !matches!(o[242],InstanceClosure{obj:Reg(17),..})
+        || !matches!(o[242],InstanceClosure{dst:Reg(42),obj:Reg(17),..})
         || !matches!(o[243],Null{dst:Reg(43)})
-        || !matches!(o[244],Call3{fun,arg0:Reg(37),arg2:Reg(43),..} if fun==iter.findex)
+        || !matches!(o[244],Call3{fun,arg0:Reg(37),arg1:Reg(42),arg2:Reg(43),..} if fun==iter.findex)
         || !matches!(o[255],CallMethod{ref args,..} if args==&[Reg(44),Reg(38)])
+        || !matches!(b[4],Null{dst:Reg(4)})
         || !matches!(b[5],GetGlobal{global,..} if job_xp::const_str(code,global)==Some("WarHorse"))
         || !matches!(b[6],Call2{fun,arg0:Reg(0),..} if fname(code,fun)=="isCategory")
         || !matches!(b[18],Call4{fun,arg1:Reg(0),..} if fname(code,fun)=="getRider")
         || !matches!(b[22],Mov{dst:Reg(4),src:Reg(13)})
         || !matches!(b[31],GetThis{field,..} if field_name(code,unit,field)==Some("status"))
+        // Only the two internal null-handling jumps survive removing the loop label.
+        || !(31..42).all(|i| match i {
+            32 => jump_targets(iter,i)==[35],
+            34 => jump_targets(iter,i)==[38],
+            _ => jump_targets(iter,i).is_empty(),
+        })
         || !matches!(b[41],Field{obj:Reg(20),field,..} if field==len)
         || !matches!(b[52],JFalse{cond:Reg(3),offset:36})
         || !matches!(b[107],Call3{fun,arg0:Reg(4),..} if fun==iter.findex)
         || !matches!(o[286],Int{dst:Reg(5),ptr} if code.ints.get(ptr.0)==Some(&24))
+        || !matches!(o[288],SetEnumField{value:Reg(51),field:RefField(0),src:Reg(5)})
         || !matches!(o[289],InstanceClosure{dst:Reg(50),obj:Reg(51),..})
         || ![323,345,373].into_iter().all(|i| matches!(o[i-2],NullCheck{reg:Reg(50)}) && matches!(o[i],CallClosure{dst:Reg(52),fun:Reg(50),ref args} if args==&[Reg(8),Reg(54)]))
         || !matches!(o[225],Int{ptr,..} if code.ints.get(ptr.0)==Some(&0))
@@ -214,6 +231,52 @@ pub(crate) fn lite(code: &mut Bytecode) -> Result<()> {
         || !matches!(b[1],Bool{dst:Reg(3),value} if !value.0)
         || !matches!(b[41],Field{dst:Reg(24),..})
     {bail!("unexpected LiteUnitHud target, rider or clamp")}
+    let closure = |at: usize| -> Result<&[Opcode]> {
+        let InstanceClosure { fun, .. } = o[at] else {
+            bail!("missing HUD closure")
+        };
+        Ok(&code.functions[fun_index(code, fun)?].ops)
+    };
+    // Presence by length is valid only for the unconditional found[0] = true visitor.
+    if !matches!(closure(242)?, [
+        NullCheck{reg:Reg(0)}, Int{dst:Reg(2),ptr}, Bool{dst:Reg(3),value},
+        Field{dst:Reg(4),obj:Reg(0),field:l}, JULt{a:Reg(2),b:Reg(4),offset:1},
+        Call2{fun,arg0:Reg(0),arg1:Reg(2),..}, Field{dst:Reg(6),obj:Reg(0),field:a},
+        ToDyn{dst:Reg(7),src:Reg(3)}, SetArray{array:Reg(6),index:Reg(2),src:Reg(7)}, Ret{..}
+    ] if code.ints.get(ptr.0)==Some(&0) && value.0 && *l==len && *a==array && fname(code,*fun)=="__expand")
+        || !matches!(
+            closure(289)?,
+            [
+                JSGte {
+                    a: Reg(1),
+                    b: Reg(2),
+                    offset: 1
+                },
+                Ret { ret: Reg(2) },
+                EnumField {
+                    dst: Reg(4),
+                    value: Reg(0),
+                    field: RefField(0),
+                    ..
+                },
+                JSGte {
+                    a: Reg(4),
+                    b: Reg(1),
+                    offset: 2
+                },
+                EnumField {
+                    dst: Reg(3),
+                    value: Reg(0),
+                    field: RefField(0),
+                    ..
+                },
+                Ret { ret: Reg(3) },
+                Ret { ret: Reg(1) }
+            ]
+        )
+    {
+        bail!("unexpected HUD status filter or clamp body")
+    }
     let dbg = f.debug_info.as_ref().context("HUD line")?[0].0;
     let (target, bt, dyn_t) = (r[13], r[38], r[16]);
     let mut presence = b[4..23].to_vec();
@@ -391,6 +454,17 @@ mod tests {
                     .unwrap()
                     .findex;
                 let fi = fun_index(&c, id).unwrap();
+                if name == "battle.ui.comp.LiteUnitHud" {
+                    for (site, at) in [(242, 2), (289, 3)] {
+                        let Opcode::InstanceClosure { fun, .. } = c.functions[fi].ops[site] else {
+                            unreachable!()
+                        };
+                        let cb = fun_index(&c, fun).unwrap();
+                        let saved = std::mem::replace(&mut c.functions[cb].ops[at], Opcode::Nop);
+                        assert!(lite(&mut c).is_err());
+                        c.functions[cb].ops[at] = saved;
+                    }
+                }
                 let saved = std::mem::replace(&mut c.functions[fi].ops[at], Opcode::Nop);
                 let before = write(&c);
                 optional_perf(&mut c, name, pass);

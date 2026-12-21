@@ -16,6 +16,7 @@ pub(crate) fn patch(code: &mut Bytecode) -> Result<()> {
     let slot = obj_type(code, "ui.comp.SkillSlot")?;
     let (icon, it) = field(code, slot, "skillIcon")?;
     let (length, int) = field(code, arr, "length")?;
+    let page = typed(code, t, "currentSkillBarIndex", int)?;
     let o = &f.ops;
     if o.len() != 306
         || f.regs.len() <= 32
@@ -79,7 +80,13 @@ pub(crate) fn patch(code: &mut Bytecode) -> Result<()> {
     {
         bail!("unexpected skill key update")
     }
-    let [valid, ld, ls, li] = append_fields(
+    let Int { ptr: zero, .. } = o[63] else {
+        unreachable!()
+    };
+    let Field { field: array, .. } = o[33] else {
+        unreachable!()
+    };
+    let [valid, ld, ls, li, lp] = append_fields(
         code,
         t,
         [
@@ -87,9 +94,19 @@ pub(crate) fn patch(code: &mut Bytecode) -> Result<()> {
             ("mpLastDefSlots", arr),
             ("mpLastSlots", arr),
             ("mpLastSlot0Icon", it),
+            ("mpLastKeyPage", int),
         ],
     )?;
     let f = &mut code.functions[fi];
+    let defs = new_reg(f, arr);
+    let flag = new_reg(f, bt);
+    let index = new_reg(f, int);
+    let size = new_reg(f, int);
+    let raw = new_reg(f, f.regs[14]);
+    let item = new_reg(f, f.regs[4]);
+    let first = new_reg(f, slot);
+    let current = new_reg(f, int);
+    let previous = new_reg(f, int);
     let other = new_reg(f, arr);
     let prev = new_reg(f, arr);
     let now = new_reg(f, it);
@@ -104,65 +121,85 @@ pub(crate) fn patch(code: &mut Bytecode) -> Result<()> {
     );
     // Empty or incomplete layouts must keep vanilla's search for the first key.
     a.op(GetThis {
-        dst: Reg(8),
+        dst: defs,
         field: defaults,
     });
     a.jmp(
         JNull {
-            reg: Reg(8),
+            reg: defs,
             offset: 0,
         },
         "slow",
     );
-    a.op(f.ops[63].clone());
+    a.op(Int {
+        dst: index,
+        ptr: zero,
+    });
     a.op(Field {
-        dst: Reg(9),
-        obj: Reg(8),
+        dst: size,
+        obj: defs,
         field: length,
     });
     a.jmp(
         JSGte {
-            a: Reg(6),
-            b: Reg(9),
+            a: index,
+            b: size,
             offset: 0,
         },
         "slow",
     );
-    a.op(f.ops[33].clone());
-    a.op(GetArray {
-        dst: Reg(4),
-        array: Reg(14),
-        index: Reg(6),
+    a.op(Field {
+        dst: raw,
+        obj: defs,
+        field: array,
     });
-    a.op(f.ops[35].clone());
+    a.op(GetArray {
+        dst: item,
+        array: raw,
+        index,
+    });
+    a.op(UnsafeCast {
+        dst: first,
+        src: item,
+    });
     a.jmp(
         JNull {
-            reg: Reg(13),
+            reg: first,
             offset: 0,
         },
         "slow",
     );
     a.op(Field {
         dst: now,
-        obj: Reg(13),
+        obj: first,
         field: icon,
     });
     a.op(GetThis {
         dst: other,
         field: regular,
     });
+    // switchSkillBar updates slots in place without setting dirtySkills.
     a.op(GetThis {
-        dst: Reg(5),
+        dst: current,
+        field: page,
+    });
+    a.op(GetThis {
+        dst: flag,
         field: valid,
     });
     a.jmp(
         JFalse {
-            cond: Reg(5),
+            cond: flag,
             offset: 0,
         },
         "refresh",
     );
-    for (field, value, tmp) in [(ld, Reg(8), prev), (ls, other, prev), (li, now, old)] {
+    for (field, value, tmp) in [
+        (ld, defs, prev),
+        (ls, other, prev),
+        (li, now, old),
+        (lp, current, previous),
+    ] {
         a.op(GetThis { dst: tmp, field });
         a.jmp(
             JNotEq {
@@ -176,25 +213,28 @@ pub(crate) fn patch(code: &mut Bytecode) -> Result<()> {
     a.jmp(JAlways { offset: 0 }, "done");
     a.label("refresh");
     a.op(f.ops[133].clone());
-    for (field, src) in [(ld, Reg(8)), (ls, other), (li, now)] {
+    for (field, src) in [(ld, defs), (ls, other), (li, now), (lp, current)] {
         a.op(SetThis { field, src });
     }
     a.op(Bool {
-        dst: Reg(5),
+        dst: flag,
         value: ValBool(true),
     });
     a.op(SetThis {
         field: valid,
-        src: Reg(5),
+        src: flag,
     });
     a.jmp(JAlways { offset: 0 }, "done");
     a.label("slow");
     a.op(f.ops[133].clone());
     a.label("drag");
-    a.op(f.ops[57].clone());
+    a.op(Bool {
+        dst: flag,
+        value: ValBool(false),
+    });
     a.op(SetThis {
         field: valid,
-        src: Reg(5),
+        src: flag,
     });
     a.label("done");
     let mut ops = a.finish();
@@ -257,17 +297,19 @@ mod tests {
                 .arr(fld(a, "length"), fld(a, "array"), vec![slot.clone()]);
             let owner = sim.c.obj(&[
                 (fld(bar, "mpKeysValid"), V::B(false)),
+                (fld(bar, "currentSkillBarIndex"), V::I(0)),
                 (fld(bar, "defaultSkillSlots"), defs),
             ]);
             let mut r = vec![V::Null; f.regs.len()];
             r[0] = owner.clone();
-            for step in 0..9 {
+            for step in 0..11 {
                 let item = sim.c.obj(&[]);
                 r[31] = V::Null;
                 match step {
                     2 => sim.c.set(&owner, fld(bar, "skillSlots"), item),
                     3 => sim.c.set(&slot, fld(f.regs[13], "skillIcon"), item),
                     4 => r[31] = item,
+                    9 => sim.c.set(&owner, fld(bar, "currentSkillBarIndex"), V::I(1)),
                     6 => {
                         sim.span(f.findex, &mut r, 57, &[60]);
                     }
@@ -279,10 +321,17 @@ mod tests {
                     }
                     _ => (),
                 }
+                let live = [4, 5, 6, 8, 9, 13, 14];
+                for i in live {
+                    r[i] = V::I(i as i32);
+                }
                 sim.span(f.findex, &mut r, 133, &[end]);
+                for i in live {
+                    assert_eq!(r[i], V::I(i as i32));
+                }
                 assert_eq!(
                     sim.c.take("update").len(),
-                    usize::from(!matches!(step, 1 | 4 | 8)),
+                    usize::from(!matches!(step, 1 | 4 | 8 | 10)),
                     "step {step}"
                 );
             }

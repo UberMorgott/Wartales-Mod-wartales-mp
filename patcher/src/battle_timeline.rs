@@ -11,6 +11,7 @@ pub(crate) fn patch(code: &mut Bytecode) -> Result<()> {
     let tl = obj_type(code, "battle.ui.win.Timeline")?;
     let battle = obj_type(code, "battle.Battle")?;
     let update = method(code, tl, "update")?;
+    let init = method(code, tl, "init")?;
     let fi = fun_index(code, update.findex)?;
     let source = method(code, battle, "getUnitsTimeline")?;
     let generate = method(code, battle, "genTimeline")?.findex;
@@ -18,10 +19,41 @@ pub(crate) fn patch(code: &mut Bytecode) -> Result<()> {
     let o = &source.ops;
     let r = &update.regs;
     let s = &source.regs;
+    let events = typed(code, tl, "eventsElts", obj_type(code, "hl.types.ArrayObj")?)?;
+    let Some(
+        [GetGlobal {
+            global,
+            dst: Reg(8),
+        }, Field {
+            obj: Reg(8),
+            field: prefs,
+            dst: Reg(7),
+        }, NullCheck { reg: Reg(7) }, Field {
+            obj: Reg(7),
+            field: scroll_field,
+            dst: Reg(4),
+        }, JFalse {
+            cond: Reg(4),
+            offset: 2,
+        }, Int { dst: Reg(6), ptr }, JAlways { offset: 1 }, GetThis { dst: Reg(6), .. }, Call2 {
+            arg1: Reg(6), fun, ..
+        }],
+    ) = init.ops.get(9..18)
+    else {
+        bail!("unexpected Timeline.init limit")
+    };
+    let (global, prefs, scroll_field) = (*global, *prefs, *scroll_field);
     if u.len() != 132
         || o.len() != 166
         || r.len() != 30
         || s.len() != 27
+        || init.regs.len() <= 8
+        || init.regs[4] != s[11]
+        || *fun != source.findex
+        || code.ints.get(ptr.0) != Some(&-1)
+        || field_name(code, init.regs[7], scroll_field) != Some("scrollTimeline")
+        || s[3] != r[15]
+        || s[13] != s[3]
         || s[0] != battle
         || r[0] != tl
         || r[5] != battle
@@ -31,10 +63,17 @@ pub(crate) fn patch(code: &mut Bytecode) -> Result<()> {
         || r[13] != s[1]
         || r[14] != s[1]
         || !matches!(u[3], JEq { offset: 5, .. })
+        || !matches!(u[9..15],[
+            Int{dst:Reg(8),ptr:z},Type{dst:Reg(11),ty},
+            Call2{dst:Reg(9),fun,arg0:Reg(11),arg1:Reg(8)},
+            UnsafeCast{dst:Reg(10),src:Reg(9)},Call1{dst:Reg(7),arg0:Reg(10),..},
+            Int{dst:Reg(8),ptr:z2}
+        ] if ty==r[17] && code.ints.get(z.0)==Some(&0) && z==z2
+             && code.natives.iter().any(|n|n.findex==fun && super::s(code,n.name)=="alloc_array"))
         || !matches!(u[15],GetThis{dst:Reg(5),field} if field==typed(code,tl,"battle",battle)?)
         || !matches!(u[17],GetThis{dst:Reg(13),field} if field==typed(code,tl,"count",s[1])?)
         || !matches!(u[18],Call2{fun,arg0:Reg(5),arg1:Reg(13),..} if fun==source.findex)
-        || !matches!(u[55],GetThis{dst:Reg(15),field} if field_name(code,tl,field)==Some("eventsElts"))
+        || !matches!(u[55],GetThis{dst:Reg(15),field} if field==events)
         || !matches!(
             u[63],
             UnsafeCast {
@@ -48,8 +87,30 @@ pub(crate) fn patch(code: &mut Bytecode) -> Result<()> {
         || !matches!(u[108],Field{field,..} if field_name(code,r[20],field)==Some("aiClassKind"))
         || !matches!(u[114],Call1{fun,..} if fname(code,fun)=="getActiveClass")
         || !matches!(u[128],Call1{fun,arg0:Reg(0),..} if fname(code,fun)=="rebuild")
+        || !matches!(
+            u[129..131],
+            [JAlways { offset: 1 }, JAlways { offset: -85 }]
+        )
         || !matches!(u[131], Ret { ret: Reg(2) })
-        || !matches!(o[2],Field{field,..} if field_name(code,s[4],field)==Some("units"))
+        || !matches!(o[2],Field{field,obj:Reg(4),dst:Reg(3)} if field_name(code,s[4],field)==Some("units"))
+        || o[24..71]
+            .iter()
+            .any(|op| coop_spectate::dst_of(op) == Some(Reg(18)))
+        || !matches!(
+            o[44],
+            JNotNull {
+                reg: Reg(13),
+                offset: 5
+            }
+        )
+        || !matches!(
+            o[46],
+            JSGte {
+                a: Reg(15),
+                b: Reg(1),
+                offset: 3
+            }
+        )
         || !matches!(o[5],Int{dst:Reg(5),ptr} if code.ints.get(ptr.0)==Some(&0))
         || !matches!(o[30],Field{field,..} if field_name(code,s[4],field)==Some("timelines"))
         || !matches!(
@@ -131,11 +192,17 @@ pub(crate) fn patch(code: &mut Bytecode) -> Result<()> {
     cmp.label("missing");
     cmp.op(u[126].clone());
     cmp.op(Ret { ret: Reg(4) });
-    let mut regs = s.clone();
-    regs[2] = tl;
-    let page = Reg(27);
-    let group = Reg(28);
-    regs.extend([int, int]);
+    let (game_t, prefs_t) = (init.regs[8], init.regs[7]);
+    let length = typed(code, s[3], "length", int)?;
+    let mut regs = asm::Regs(s.clone());
+    regs.0[2] = tl;
+    let page = regs.r(int);
+    let group = regs.r(int);
+    let seen = regs.r(int);
+    let forecast = regs.r(bt);
+    let scroll = regs.r(bt);
+    let game = regs.r(game_t);
+    let settings = regs.r(prefs_t);
     let mismatch = Reg(11);
     let mut a = asm::Asm::new();
     a.op(Bool {
@@ -143,6 +210,26 @@ pub(crate) fn patch(code: &mut Bytecode) -> Result<()> {
         value: ValBool(false),
     });
     a.op(o[5].clone());
+    a.op(GetGlobal { dst: game, global });
+    a.op(Field {
+        dst: settings,
+        obj: game,
+        field: prefs,
+    });
+    a.op(NullCheck { reg: settings });
+    a.op(Field {
+        dst: scroll,
+        obj: settings,
+        field: scroll_field,
+    });
+    a.op(Mov {
+        dst: forecast,
+        src: mismatch,
+    });
+    a.op(Mov {
+        dst: seen,
+        src: Reg(5),
+    });
     a.op(Mov {
         dst: group,
         src: Reg(5),
@@ -153,7 +240,7 @@ pub(crate) fn patch(code: &mut Bytecode) -> Result<()> {
     a.op(Field {
         dst: Reg(14),
         obj: Reg(3),
-        field: field(code, s[3], "length")?.0,
+        field: length,
     });
     a.jmp(
         JEq {
@@ -173,6 +260,33 @@ pub(crate) fn patch(code: &mut Bytecode) -> Result<()> {
     // Keep the original page fetch, fallback and end-of-page checks.
     for (i, op) in o.iter().enumerate().take(67).skip(24) {
         match i {
+            27 | 49 => a.jmp(op.clone(), "read"),
+            44 | 46 => a.jmp(op.clone(), "available"),
+            47 => {
+                // A scrolling panel displays all stored pages, never predictions.
+                // Keep vanilla's RNG lookahead only up to the first excess group.
+                a.jmp(
+                    JSGt {
+                        a: seen,
+                        b: Reg(1),
+                        offset: 0,
+                    },
+                    "end",
+                );
+                a.op(Mov {
+                    dst: forecast,
+                    src: scroll,
+                });
+                a.op(op.clone());
+            }
+            50 => {
+                a.label("available");
+                a.jmp(op.clone(), "read");
+            }
+            52 => {
+                a.label("read");
+                a.op(op.clone());
+            }
             32 => a.op(Mov {
                 dst: Reg(14),
                 src: page,
@@ -203,17 +317,40 @@ pub(crate) fn patch(code: &mut Bytecode) -> Result<()> {
     a.jmp(JAlways { offset: 0 }, "next");
     a.label("head");
     a.jmp(
-        JSGte {
-            a: group,
+        JSLt {
+            a: seen,
             b: Reg(1),
+            offset: 0,
+        },
+        "accept",
+    );
+    a.jmp(
+        JFalse {
+            cond: scroll,
             offset: 0,
         },
         "end",
     );
+    a.jmp(
+        JTrue {
+            cond: forecast,
+            offset: 0,
+        },
+        "end",
+    );
+    a.label("accept");
+    a.op(Incr { dst: seen });
     a.op(Mov {
         dst: Reg(18),
         src: Reg(16),
     });
+    a.jmp(
+        JTrue {
+            cond: forecast,
+            offset: 0,
+        },
+        "next",
+    );
     a.jmp(
         JTrue {
             cond: mismatch,
@@ -227,10 +364,21 @@ pub(crate) fn patch(code: &mut Bytecode) -> Result<()> {
     a.op(Incr { dst: group });
     a.jmp(JAlways { offset: 0 }, "next");
     a.label("end");
+    a.op(Field {
+        dst: Reg(3),
+        obj: Reg(2),
+        field: events,
+    });
+    a.op(NullCheck { reg: Reg(3) });
+    a.op(Field {
+        dst: Reg(14),
+        obj: Reg(3),
+        field: length,
+    });
     a.jmp(
-        JSGte {
+        JEq {
             a: group,
-            b: Reg(1),
+            b: Reg(14),
             offset: 0,
         },
         "return",
@@ -241,7 +389,7 @@ pub(crate) fn patch(code: &mut Bytecode) -> Result<()> {
     });
     a.label("return");
     a.op(Ret { ret: mismatch });
-    let check = asm::push_fn(code, vec![battle, int, tl], bt, regs, a.finish(), dbg)?;
+    let check = asm::push_fn(code, vec![battle, int, tl], bt, regs.0, a.finish(), dbg)?;
     let f = &mut code.functions[fi];
     let o = &mut f.ops;
     let tail = [
@@ -370,6 +518,16 @@ mod tests {
                 .collect();
             let panel = arr(&mut sim, events.clone());
             let owner = sim.c.obj(&[(fld(tl, "eventsElts"), panel)]);
+            let init = method(&c, tl, "init").unwrap();
+            let Opcode::GetGlobal { global, .. } = init.ops[9] else {
+                unreachable!()
+            };
+            let pref = field_of_virtual(&c, init.regs[7], "scrollTimeline")
+                .unwrap()
+                .0;
+            let settings = sim.c.obj(&[(pref, V::B(false))]);
+            let app = sim.c.obj(&[(fld(init.regs[8], "PREFS"), settings.clone())]);
+            sim.c.globals.insert(global.0, app);
             let first = arr(&mut sim, vec![a]);
             let second = arr(&mut sim, vec![b, d, e, last]);
             let pages = arr(&mut sim, vec![first, second]);
@@ -382,14 +540,29 @@ mod tests {
             let game = sim.c.obj(&[(fld(battle, "state"), st.clone())]);
             let spare = sim.c.enm(0, vec![]);
             let next = arr(&mut sim, vec![spare]);
+            let empty = arr(&mut sim, vec![]);
+            sim.c.put("next", "page", empty.clone());
+            // A short final page already represented by four icons stays stable.
+            assert_eq!(
+                sim.run(check.findex, vec![game.clone(), V::I(6), owner.clone()]),
+                V::B(false)
+            );
+            assert_eq!(sim.c.take("gen").len(), 1);
             sim.c.put("next", "page", next);
-            for (count, change, want, gens) in [
-                (0, false, false, 0),
-                (2, false, false, 0),
-                (4, false, false, 1),
-                (4, true, true, 1),
-                (2, true, true, 0),
+            for (count, icons, scroll, change, want, gens) in [
+                (0, 0, false, false, false, 0),
+                (2, 2, false, false, false, 0),
+                (2, 4, false, false, true, 0),
+                (2, 4, true, false, false, 0),
+                (2, 2, true, false, true, 0),
+                (4, 4, false, false, false, 1),
+                (5, 4, true, false, false, 2),
+                (4, 4, false, true, true, 1),
+                (2, 2, false, true, true, 0),
             ] {
+                sim.c.set(&settings, pref, V::B(scroll));
+                let list = arr(&mut sim, events[..icons].to_vec());
+                sim.c.set(&owner, fld(tl, "eventsElts"), list);
                 if change {
                     sim.c.set(
                         &events[if count == 4 { 3 } else { 0 }],
@@ -405,11 +578,15 @@ mod tests {
                 assert_eq!(sim.c.heap.len(), before);
                 assert_eq!(sim.c.take("gen").len(), gens);
             }
-            let empty = arr(&mut sim, vec![]);
-            sim.c.set(&st, fld(state, "units"), empty);
+            sim.c.set(&st, fld(state, "units"), empty.clone());
+            assert_eq!(
+                sim.run(check.findex, vec![game.clone(), V::I(1), owner.clone()]),
+                V::B(true)
+            );
+            sim.c.set(&owner, fld(tl, "eventsElts"), empty);
             assert_eq!(
                 sim.run(check.findex, vec![game, V::I(1), owner]),
-                V::B(true)
+                V::B(false)
             );
             assert!(sim.c.take("gen").is_empty());
         }
