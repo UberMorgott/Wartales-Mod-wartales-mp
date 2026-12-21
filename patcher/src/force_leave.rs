@@ -3125,6 +3125,13 @@ fn add_minigame(code: &mut Bytecode, p: &Plan, dyn_t: RefType, mine: RefFun) -> 
         });
         let aw: &'static str = Box::leak(format!("{head}_aw").into_boxed_str());
         a.jmp(Opcode::JFalse { cond: b, offset: 0 }, aw);
+        // dispatchRemove can precede removal from the window list.
+        a.op(Opcode::Field {
+            dst: b,
+            obj: w,
+            field: p.w_removed,
+        });
+        a.jmp(Opcode::JTrue { cond: b, offset: 0 }, head);
         // a spectator's minigame window is kept hidden (coop_spectate): no minigame here
         a.op(Opcode::Field {
             dst: b,
@@ -8171,9 +8178,19 @@ mod tests {
     /// dialog waited (flDefer, silently). Only this machine's player's craft counts.
     #[test]
     fn other_players_craft_is_no_minigame() {
+        for path in [
+            crate::asm::testutil::HLBOOT,
+            r"D:\Steam\steamapps\common\Wartales\sdlboot.dat",
+        ] {
+            if let Ok(image) = std::fs::read(path) {
+                check_minigame(&image);
+            }
+        }
+    }
+
+    fn check_minigame(image: &[u8]) {
         use crate::testsim::{Sim, V};
-        let Some(image) = game() else { return };
-        let mut code = read(&image);
+        let mut code = read(image);
         let p = plan(&code).expect("plan");
         let n = code.functions.len();
         let added = apply(&mut code, &p).expect("apply");
@@ -8274,6 +8291,11 @@ mod tests {
             assert_eq!(s.c.take("push").len(), if held { 3 } else { 0 });
             s.c.take("println");
         }
+        // A visible, locally owned activity is still listed after dispatchRemove.
+        s.c.set(&aw, p.w_removed, V::B(true));
+        assert_eq!(s.run(added.minigame, vec![game]), V::B(false));
+        assert_eq!(s.run(added.defer, vec![dialog]), V::B(false));
+        assert!(s.c.take("push").is_empty());
     }
 
     /// Regression: client-initiated ActivityGather (FishOutside / MineOutside /

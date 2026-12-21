@@ -4,7 +4,7 @@
 // (workshop, kitchen, guard, rest slot...) and send it between camp and reserve.
 //
 // Vanilla gates these camp actions on `st.Unit.isControllable()`, which outside
-// battle is `isOwnedBy(game.me)`, i.e. only the unit's owner. The gates are
+// battle is `isOwnedBy(game.me)`, i.e. unowned or owned by me. The gates are
 // client-side UI only:
 //
 //   G1 CampEntryEntity.canDrag (CampEntryEntity.hx:739)
@@ -23,18 +23,17 @@
 // impls test only geometry / flags), so a non-owner's request is already
 // accepted and replicated; only the local gates refuse it.
 //
-// The fix: at exactly those four call sites `isControllable(u)` becomes
-// `isPlayer(u)` (owner != null): any party unit, whoever owns it. Both are
-// `(st.Unit) -> bool`, so it is a one-op swap; registers, op count and jumps are
-// unchanged. In single player `me` owns every party unit, so outside battle
-// isControllable == isPlayer and nothing changes there. isControllable itself
-// is untouched (battle control, item actions, choosers keep owner checks).
+// G1 accepts all units: vanilla permits unowned tavern staff and co-op adds
+// every owned unit. TavernEntryEntity.canDrag still checks edit mode and job
+// after its super call. G2..G4 remain party-only (isPlayer). All four edits
+// keep the original registers and control flow. Battle checks are untouched.
 //
 // Sites are matched structurally (CampEntryEntity.canDrag, CampWindow.syncReserve's
 // tip/click closures, Camp.removeUnit); exactly one call per site and four in all
 // are required, else the pass is skipped (logged).
 
 use super::*;
+use hlbc::types::ValBool;
 
 /// Human labels for the four gated call sites, in order: G1..G4.
 const LABELS: [&str; 4] = [
@@ -89,6 +88,13 @@ fn plan(code: &Bytecode) -> Result<Plan> {
         fun_index(code, can_drag.findex)?,
         only_ctrl_call(can_drag, is_ctrl, LABELS[0])?,
     );
+    if !matches!(can_drag.ops.get(g1.1.saturating_sub(2)..=g1.1 + 1),
+        Some([Opcode::EnumField { dst: unit, .. }, Opcode::NullCheck { reg },
+              Opcode::Call1 { dst, arg0, .. }, Opcode::Ret { ret }])
+            if unit == reg && unit == arg0 && dst == ret)
+    {
+        bail!("unexpected unit branch in CampEntryEntity.canDrag");
+    }
 
     // G2 & G3: CampWindow.syncReserve's reserve thumbnail tip (-> h2d.Object) and click (-> Void) closures
     let sync_res = method(
@@ -162,14 +168,27 @@ fn plan(code: &Bytecode) -> Result<Plan> {
 }
 
 fn apply(code: &mut Bytecode, p: &Plan) {
-    for (&(fi, i), label) in p.sites.iter().zip(LABELS) {
+    for (gate, (&(fi, i), label)) in p.sites.iter().zip(LABELS).enumerate() {
         let f = &mut code.functions[fi];
-        if let Opcode::Call1 { fun, .. } = &mut f.ops[i] {
-            *fun = p.is_player;
-        }
+        let Opcode::Call1 { dst, arg0, .. } = f.ops[i] else {
+            unreachable!()
+        };
+        f.ops[i] = if gate == 0 {
+            Opcode::Bool {
+                dst,
+                value: ValBool(true),
+            }
+        } else {
+            Opcode::Call1 {
+                dst,
+                fun: p.is_player,
+                arg0,
+            }
+        };
         eprintln!(
-            "patched camp any unit fn@{} op {i} ({label}): isControllable -> isPlayer",
-            f.findex.0
+            "patched camp any unit fn@{} op {i} ({label}): isControllable -> {}",
+            f.findex.0,
+            if gate == 0 { "true" } else { "isPlayer" }
         );
     }
 }
@@ -188,8 +207,7 @@ mod tests {
     use super::*;
     use crate::asm::testutil::*;
 
-    /// Exactly four functions change, each in one op (the Call1 target, now
-    /// isPlayer); a second pass finds no site and is a no-op.
+    /// Exactly four single-op changes. A second pass is a no-op.
     #[test]
     fn patches_installed_game() {
         let Some(image) = game() else { return };
@@ -209,7 +227,7 @@ mod tests {
                 && a.debug_info == b.debug_info;
             assert_eq!(same, !fis.contains(&i), "function #{i} (fn@{})", a.findex.0);
         }
-        for &(fi, at) in &p.sites {
+        for (gate, &(fi, at)) in p.sites.iter().enumerate() {
             let (a, b) = (&orig.functions[fi], &back.functions[fi]);
             assert_eq!(a.ops.len(), b.ops.len());
             assert_eq!(a.regs, b.regs);
@@ -219,6 +237,13 @@ mod tests {
             }
             match (&a.ops[at], &b.ops[at]) {
                 (
+                    Opcode::Call1 { dst, .. },
+                    Opcode::Bool {
+                        dst: result,
+                        value: ValBool(true),
+                    },
+                ) if gate == 0 => assert_eq!(dst, result),
+                (
                     Opcode::Call1 {
                         dst: d0, arg0: r0, ..
                     },
@@ -227,7 +252,7 @@ mod tests {
                         fun,
                         arg0: r1,
                     },
-                ) => {
+                ) if gate != 0 => {
                     assert_eq!((d0, r0), (d1, r1));
                     assert_eq!(*fun, p.is_player);
                 }
@@ -239,6 +264,40 @@ mod tests {
         assert!(plan(&again).is_err());
         patch_camp_any_unit(&mut again);
         assert!(write(&again) == patched);
+    }
+
+    #[test]
+    fn drag_accepts_unowned_staff_and_owned_units() {
+        use crate::testsim::{Sim, V};
+        for path in [HLBOOT, r"D:\Steam\steamapps\common\Wartales\sdlboot.dat"] {
+            let Ok(image) = std::fs::read(path) else {
+                continue;
+            };
+            let mut code = read(&image);
+            let p = plan(&code).unwrap();
+            apply(&mut code, &p);
+            let drag = &code.functions[p.sites[0].0];
+            let entry = field(&code, drag.regs[0], "entry").unwrap().0;
+            let Opcode::Field { field: content, .. } = drag.ops[2] else {
+                panic!("expected grid entry content read");
+            };
+            let owner = field(&code, obj_type(&code, "st.Unit").unwrap(), "owner")
+                .unwrap()
+                .0;
+            let mut sim = Sim::new(
+                &code,
+                code.functions.len(),
+                |_, _, _| None,
+                |_, _, _| unreachable!(),
+            );
+            for player in [V::Null, sim.c.obj(&[])] {
+                let unit = sim.c.obj(&[(owner, player)]);
+                let value = sim.c.enm(0, vec![unit]);
+                let grid = sim.c.obj(&[(content, value)]);
+                let entity = sim.c.obj(&[(entry, grid)]);
+                assert_eq!(sim.run(drag.findex, vec![entity]), V::B(true));
+            }
+        }
     }
 
     /// A missing site (here: G2 already gone) refuses the whole pass and leaves

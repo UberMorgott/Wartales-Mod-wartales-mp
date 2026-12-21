@@ -349,6 +349,11 @@ impl<'a> Sim<'a> {
                     let a: Vec<V> = args.iter().map(|x| r[rr(x)].clone()).collect();
                     r[rr(dst)] = (self.method)(&mut self.c, field.0, &a);
                 }
+                Opcode::Switch { reg, offsets, .. } => {
+                    if let Some(&offset) = offsets.get(num(&r[rr(reg)]) as usize) {
+                        next = jump(offset);
+                    }
+                }
                 Opcode::JAlways { offset } => next = jump(*offset),
                 Opcode::JTrue { cond, offset } => {
                     if r[rr(cond)] == V::B(true) {
