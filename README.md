@@ -54,6 +54,7 @@ Everything below is in the one **winmm.dll**. The game patches are applied in me
 - A guest joining or rejoining while a camp confession scene runs no longer loads forever: the joining guest now rebuilds the confession character from the synced confession instead of hitting an error, and an error while a guest's game starts is no longer ignored (it used to leave a half-loaded world on an endless loading screen). (#16)
 - Fixes lockups when 3 or more players interact in the same location, a self-freeze when a client starts fishing on the world map, and leftover mini-game windows that could block leaving a location or stall shared dialogues. (#13, #15)
 - Moving tavern staff (bouncers, bards, and thieves) in your owned tavern works properly alongside dragging any party unit in camp.
+- Fief DLC in co-op: building plots and roads now update properly for everyone after construction and completed goals, and live fief stats (production, happiness, and relations) stay in sync across all players.
 
 ### Performance, stutters & freezes *(DirectX 11 & OpenGL, solo & co-op)*
 
