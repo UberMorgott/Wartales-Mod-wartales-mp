@@ -119,6 +119,14 @@ unit's lobby entry with `p = getUser().id`, so `allUnitsAssigned` and
 and clients; troops of `slots` units or fewer are unchanged. If the ops do not
 match, the fix is skipped (logged).
 
+**Fief co-op** (`src/fief_sync.rs`). Retry empty district lookups after
+replication and refresh plots and roads before the view on construction
+and goal completion. Skip slots without a scene object. Initialize local
+effects on entry, recalculate with current population ratios, invalidate
+the Fief and building caches independently, and mark open windows for a
+local rebuild. Relation changes use the existing effects broadcast. No
+new RPCs, save fields or changes to DLC ownership checks.
+
 **Co-op: nobody waits** (`src/coop_gates.rs`): every co-op consensus in the
 world is decided on the host and already has a vanilla force path (hold the
 button until the bar fills). A plain click now takes it, so the first player

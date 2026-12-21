@@ -42,6 +42,7 @@ mod drag_cancel;
 mod drop_in;
 mod fade_chain;
 mod fake_npc;
+mod fief_sync;
 mod follow;
 mod force_leave;
 mod forge_mirror;
@@ -221,6 +222,7 @@ pub fn patch_image(image: &[u8]) -> Result<Vec<u8>> {
     fake_npc::patch_fake_npc(&mut code);
     activity_join::patch_activity_join(&mut code);
     camp_any_unit::patch_camp_any_unit(&mut code);
+    fief_sync::patch_fief_sync(&mut code);
     hold_speed::patch_hold_speed(&mut code);
     loot_level::patch_loot_level(&mut code);
     loot_level::patch_armor_any(&mut code);

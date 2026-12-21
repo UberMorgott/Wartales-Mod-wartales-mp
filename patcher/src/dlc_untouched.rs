@@ -74,10 +74,32 @@ mod tests {
     #[test]
     fn dlc_untouched() {
         let Some(image) = game() else { return };
+        check_image(image);
+    }
+
+    #[test]
+    fn dlc_untouched_opengl() {
+        let path = std::path::Path::new(crate::asm::testutil::HLBOOT).with_file_name("sdlboot.dat");
+        if let Ok(image) = std::fs::read(path) {
+            check_image(image);
+        }
+    }
+
+    fn check_image(image: Vec<u8>) {
         let mut img = image.clone();
         super::hlpatch::apply(&mut img).expect("hlpatch");
         let orig = read(&image);
         let back = read(&patch_image(&img).expect("patch chain"));
+        for (class, name) in [
+            ("st.player.Fief", "isAvailable"),
+            ("st.player.fief.FiefCity", "checkEnter"),
+        ] {
+            let t = obj_type(&orig, class).unwrap();
+            let a = method(&orig, t, name).unwrap();
+            let b = method(&back, t, name).unwrap();
+            assert_eq!(a.findex, b.findex);
+            assert!(same(a, b), "{class}.{name} changed");
+        }
 
         let bp_t = obj_type(&orig, "ent.BasePlayer").unwrap();
         let lobby_t = obj_type(&orig, "LobbyState").unwrap();
