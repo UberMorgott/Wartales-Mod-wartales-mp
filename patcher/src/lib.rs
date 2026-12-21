@@ -41,10 +41,13 @@ mod fake_npc;
 mod follow;
 mod force_leave;
 mod forge_mirror;
+mod frame_pacing;
 mod friendly_fire;
+mod gl_samplers;
 #[cfg(feature = "harness")]
 mod harness;
 mod hold_speed;
+mod hud_render;
 mod reconnect;
 mod reload_route;
 mod start_transport;
@@ -74,7 +77,9 @@ mod ping_cell;
 mod prepared_skill;
 #[cfg(feature = "profiler")]
 pub mod profiler;
+mod push_targets;
 mod ready_start;
+mod resource_bar;
 mod rest_report;
 mod returning_units;
 mod rpc_cancel;
@@ -281,6 +286,12 @@ pub fn patch_image(image: &[u8]) -> Result<Vec<u8>> {
     optional_perf(&mut code, "save list", save_list::patch_save_list);
     optional_perf(&mut code, "CSS cache", css_cache::patch);
     optional_perf(&mut code, "transition GC", transition_gc::patch);
+    optional_perf(&mut code, "resource bar", resource_bar::patch);
+    optional_perf(&mut code, "soft VSync", frame_pacing::soft);
+    optional_perf(&mut code, "SDL present", frame_pacing::present);
+    optional_perf(&mut code, "GL samplers", gl_samplers::patch);
+    optional_perf(&mut code, "MRT push", push_targets::patch);
+    hud_render::patch(&mut code);
     patch_queue::patch_patch_queue(&mut code);
     jit_names::patch_jit_names(&mut code);
     }

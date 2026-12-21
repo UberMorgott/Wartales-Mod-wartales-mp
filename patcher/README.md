@@ -39,6 +39,21 @@ the resource or disposing the game invalidates the key. Only the enter and
 leave fade callbacks use a copy of `GC.clear` that resets the entity list and
 calls `gc(false)`. The engine's cooldown still permits a major collection.
 
+**Frame rendering** (`hud_render`, `push_targets`). Hidden, empty, unfiltered
+HUD layers skip the draw. Other frames reuse the two-slot target array and
+refresh both textures. Shader reuse is limited to the default output and the
+HUD's immutable output tree when no extra shader text is supplied. Multiple
+targets bind before shader initialization. A single target keeps the original
+path.
+
+**Resource labels** (`resource_bar`). Cache the formatted food and gold text.
+Keep the setters, counters and achievement deltas on the original cadence.
+
+**Frame pacing and OpenGL** (`frame_pacing`, `gl_samplers`). Hardware VSync
+mode skips the renderer's software wait. Other modes keep its framerate cap.
+SDL's Win32 VSync sleep guard uses 1 ms. Newly linked GL programs assign
+sampler units once, retaining vertex and fragment slot numbering.
+
 It also carries one gameplay patch, **enemy friendly fire**: an area attack
 cast by a non-player unit also hits that unit's own allies (never the caster),
 the way player area attacks already work. Only the area loop of
