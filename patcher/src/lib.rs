@@ -16,9 +16,12 @@ mod alt_world;
 mod asm;
 mod barrier;
 mod battle_camera;
+mod battle_hud_allocs;
 mod battle_move_tex;
 mod battle_rejoin;
+mod battle_skillbar_keys;
 mod battle_takeover;
+mod battle_timeline;
 mod camp_any_unit;
 mod camp_chest;
 mod camp_talk;
@@ -50,8 +53,11 @@ mod harness;
 mod hold_speed;
 mod hud_render;
 mod idle_allocs;
+mod inventory_update_perf;
+mod place_camera_scratch;
 mod reconnect;
 mod reload_route;
+mod ruins_update_perf;
 mod start_transport;
 // A call to a patch-added function right after a NullCheck on its first argument makes the
 // HashLink JIT hash a NULL function name and crash at startup; a Nop breaks that (see jit_names.rs).
@@ -311,6 +317,15 @@ pub fn patch_image(image: &[u8]) -> Result<Vec<u8>> {
     optional_perf(&mut code, "event masks", world_load_and_switch::events);
     optional_perf(&mut code, "place locks", world_load_and_switch::place);
     optional_perf(&mut code, "world roads", world_load_and_switch::roads);
+    optional_perf(&mut code, "timeline events", battle_timeline::patch);
+    optional_perf(&mut code, "ruins light", ruins_update_perf::light);
+    optional_perf(&mut code, "ruins collider", ruins_update_perf::collider);
+    optional_perf(&mut code, "place camera", place_camera_scratch::patch);
+    optional_perf(&mut code, "skill keys", battle_skillbar_keys::patch);
+    optional_perf(&mut code, "status sync", battle_hud_allocs::status);
+    optional_perf(&mut code, "lite HUD", battle_hud_allocs::lite);
+    optional_perf(&mut code, "inventory chest", inventory_update_perf::chest);
+    optional_perf(&mut code, "inventory weight", inventory_update_perf::weight);
     patch_queue::patch_patch_queue(&mut code);
     jit_names::patch_jit_names(&mut code);
     }
@@ -626,6 +641,39 @@ fn string_index(code: &Bytecode, value: &str) -> Result<RefString> {
         .position(|v| v.as_str() == value)
         .map(RefString)
         .with_context(|| format!("string {value:?} not in the pool"))
+}
+
+/// Append cache fields only to leaf classes, after all other validation.
+fn append_fields<const N: usize>(
+    code: &mut Bytecode,
+    owner: RefType,
+    fields: [(&str, RefType); N],
+) -> Result<[RefField; N]> {
+    let Type::Obj(o) = &code.types[owner.0] else {
+        bail!("expected object")
+    };
+    if code
+        .types
+        .iter()
+        .any(|t| matches!(t,Type::Obj(c) if c.super_ == Some(owner)))
+        || fields.iter().enumerate().any(|(i, (name, _))| {
+            o.fields.iter().any(|f| s(code, f.name) == *name)
+                || fields[..i].iter().any(|(n, _)| n == name)
+        })
+    {
+        bail!("non-leaf class or duplicate cache field")
+    }
+    let start = o.fields.len();
+    let extra = fields.map(|(name, t)| hlbc::types::ObjField {
+        name: asm::string_ref(code, name),
+        t,
+    });
+    let Type::Obj(o) = &mut code.types[owner.0] else {
+        unreachable!()
+    };
+    o.own_fields.extend_from_slice(&extra);
+    o.fields.extend(extra);
+    Ok(std::array::from_fn(|i| RefField(start + i)))
 }
 
 fn add_global(code: &mut Bytecode, t: RefType) -> RefGlobal {

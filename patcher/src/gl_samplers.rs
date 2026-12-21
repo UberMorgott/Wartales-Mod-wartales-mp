@@ -23,6 +23,7 @@ pub(crate) fn patch(code: &mut Bytecode) -> Result<()> {
         || u.len() != 614
         || select.regs.len() <= 23
         || upload.regs.len() <= 29
+        || (7..o.len()).any(|i| jump_targets(select, i).contains(&311))
         || !matches!(
             o[6],
             JNotNull {
@@ -54,6 +55,8 @@ pub(crate) fn patch(code: &mut Bytecode) -> Result<()> {
     let void = select.regs[6];
     let uniform = native(code, "gl_uniform1i", &[loc, int], void)?;
     if !matches!(code.types[int.0], Type::I32)
+        // SDL declares the native location as Null<Int> on build 27409922.
+        || !matches!(code.types[loc.0],Type::Null(inner) if inner==int)
         || !matches!(code.types[void.0], Type::Void)
         || !matches!(&code.types[ty.0],Type::Enum{constructs,..} if constructs.get(11).is_some_and(|c|s(code,c.name)=="TRWTexture"))
         || !matches!(

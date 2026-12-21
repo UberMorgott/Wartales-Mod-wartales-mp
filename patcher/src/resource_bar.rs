@@ -95,6 +95,9 @@ pub(crate) fn patch(code: &mut Bytecode) -> Result<()> {
         || (f.regs[7], f.regs[12], f.regs[15], f.regs[16], f.regs[31])
             != (int, string, counter, int, fmt)
         || !matches!(o[63],GetThis{dst:Reg(7),field} if field==daily)
+        || o[65..93]
+            .iter()
+            .any(|op| coop_spectate::dst_of(op) == Some(Reg(7)))
         || !matches!(o[64],GetThis{dst:Reg(15),field} if field==food)
         || !matches!(o[74],GetThis{dst:Reg(24),field} if field==food)
         || !matches!(o[76],Field{dst:Reg(16),obj:Reg(24),field} if field==value)

@@ -278,6 +278,7 @@ fn shader(code: &mut Bytecode, outputs: Option<RefGlobal>) -> Result<()> {
         || names.iter().any(|n| field(code, t, n).is_ok())
         || f.ops.len() != 19
         || f.regs.len() != 15
+        || f.regs[4] != arr
         || (f.regs[1], f.regs[2], f.regs[12], f.regs[13])
             != (arr, obj_type(code, "String")?, list, shader)
         || !matches!(
@@ -503,6 +504,7 @@ mod tests {
             let set = method(&code, pass, "setOutput").unwrap();
             check_flow(set);
             check_types(&code, set, 0..13);
+            check_types(&code, set, 13 + 18..set.ops.len());
             let (current, list) = field(&code, pass, "currentOutput").unwrap();
             let slot = field(&code, list, "s").unwrap().0;
             let shaders = sim.c.obj(&[]);

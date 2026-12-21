@@ -67,6 +67,19 @@ the city panel exists. Cache script masks and systemic definitions until game
 disposal. A prefab or resource version change also resets the definition cache.
 Skip null trail loops and empty callback queues, and clear the mount map in place.
 
+**Inventory and ruins** (`inventory_update_perf`, `ruins_update_perf`,
+`place_camera_scratch`). Refresh weight on open, rebuild, pick changes and
+every 100 ms while visible. Poll the co-op chest every 100 ms when open and
+250 ms when closed. Ruins reuse the current mesh collider and refresh positive
+light every 150 ms. Recheck zero immediately and run the host flee check every
+frame. Place views share a rotation matrix reset on game disposal.
+
+**Battle UI** (`battle_skillbar_keys`, `battle_hud_allocs`, `battle_timeline`).
+Refresh skill keys after drag, dirty skills, slot replacement or a first icon
+change. Reuse the status visitor and check the current rider during HUD sync.
+Compare timeline group heads directly, preserving the game's random lookahead
+and AI class comparison.
+
 It also carries one gameplay patch, **enemy friendly fire**: an area attack
 cast by a non-player unit also hits that unit's own allies (never the caster),
 the way player area attacks already work. Only the area loop of
