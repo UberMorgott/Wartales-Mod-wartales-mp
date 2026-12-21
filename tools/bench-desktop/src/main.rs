@@ -1,4 +1,4 @@
-//! bench-desktop GAME_DIR TIMEOUT_SECONDS. Redirect stdout/stderr to capture pid and exit.
+//! bench-desktop GAME_DIR TIMEOUT_SECONDS [--opengl]. Redirect stdout/stderr to capture pid and exit.
 //! Create LOCALAPPDATA\bench-close to request early shutdown. The caller owns this marker.
 #![windows_subsystem = "windows"]
 
@@ -75,8 +75,14 @@ unsafe extern "system" fn close_game(hwnd: HWND, pid: LPARAM) -> i32 {
     1
 }
 
-fn run(dir: &Path, marker: &Path, timeout: Duration) -> Result<u32> {
-    let exe = wide(dir.join("Wartales.exe"));
+fn run(dir: &Path, marker: &Path, timeout: Duration, opengl: bool) -> Result<u32> {
+    let exe_path = dir.join("Wartales.exe");
+    let exe = wide(&exe_path);
+    let mut cmdline = if opengl {
+        Some(wide(format!("\"{}\" sdlboot.dat", exe_path.display())))
+    } else {
+        None
+    };
     let cwd = wide(dir);
     let mut name = wide(format!("WartalesBench-{}", std::process::id()));
     // SAFETY: all buffers and the job handle remain live until CreateProcessW returns.
@@ -137,7 +143,7 @@ fn run(dir: &Path, marker: &Path, timeout: Duration) -> Result<u32> {
         .and_then(|_| {
             check(CreateProcessW(
                 exe.as_ptr(),
-                null_mut(),
+                cmdline.as_mut().map_or(null_mut(), Vec::as_mut_ptr),
                 null(),
                 null(),
                 0,
@@ -197,9 +203,10 @@ fn run(dir: &Path, marker: &Path, timeout: Duration) -> Result<u32> {
 fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     ensure!(
-        args.len() == 2,
-        "usage: bench-desktop GAME_DIR TIMEOUT_SECONDS"
+        args.len() == 2 || (args.len() == 3 && args[2] == "--opengl"),
+        "usage: bench-desktop GAME_DIR TIMEOUT_SECONDS [--opengl]"
     );
+    let opengl = args.len() == 3;
     let seconds = args[1]
         .to_str()
         .context("invalid timeout")?
@@ -215,7 +222,12 @@ fn main() -> Result<()> {
     .context("APPDATA")?;
     let marker = local.join("bench-close");
     ensure!(!marker.try_exists()?, "stale bench-close marker");
-    for file in ["Wartales.exe", "prefs.sav"] {
+    let required: &[&str] = if opengl {
+        &["Wartales.exe", "prefs.sav", "sdlboot.dat"]
+    } else {
+        &["Wartales.exe", "prefs.sav"]
+    };
+    for file in required {
         let path = dir.join(file);
         ensure!(
             path.is_file() && path.canonicalize()? == dir.canonicalize()?.join(file),
@@ -226,7 +238,7 @@ fn main() -> Result<()> {
         muted(&fs::read_to_string(dir.join("prefs.sav"))?),
         "globalVol must be exactly zero"
     );
-    let code = run(dir, &marker, Duration::from_secs(seconds.into()))?;
+    let code = run(dir, &marker, Duration::from_secs(seconds.into()), opengl)?;
     println!("exit={code}");
     io::stdout().flush()?;
     std::process::exit(code as i32)
