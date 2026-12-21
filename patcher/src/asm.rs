@@ -445,6 +445,34 @@ pub(crate) mod testutil {
         }
     }
 
+    /// Switch.end marks the end of the expression, not a dispatch edge.
+    pub(crate) fn unreachable_ops(f: &Function) -> Vec<usize> {
+        let mut seen = vec![false; f.ops.len()];
+        let mut work = vec![0];
+        while let Some(pc) = work.pop() {
+            if std::mem::replace(&mut seen[pc], true) {
+                continue;
+            }
+            let op = &f.ops[pc];
+            let mut edges = crate::jump_targets(f, pc);
+            if matches!(op, Opcode::Switch { .. }) {
+                edges.pop();
+            }
+            work.extend(edges);
+            if !matches!(
+                op,
+                Opcode::JAlways { .. }
+                    | Opcode::Ret { .. }
+                    | Opcode::Throw { .. }
+                    | Opcode::Rethrow { .. }
+            ) && pc + 1 < f.ops.len()
+            {
+                work.push(pc + 1);
+            }
+        }
+        (0..seen.len()).filter(|&i| !seen[i]).collect()
+    }
+
     /// Jumps stay in range, backward jumps land on a Label, the function ends in Ret.
     pub(crate) fn check_flow(f: &Function) {
         let n = f.ops.len();

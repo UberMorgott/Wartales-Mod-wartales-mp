@@ -19,6 +19,12 @@ pub(crate) fn fx_trails_skip(code: &mut Bytecode) -> Result<()> {
              && code.natives.iter().any(|n| n.findex==fun && s(code,n.name)=="alloc_array"))
             || jump_targets(f, at + 12) != [end]
             || jump_targets(f, end - 1) != [at + 9]
+            || (0..o.len()).any(|i| {
+                i != at + 1
+                    && jump_targets(f, i)
+                        .iter()
+                        .any(|j| (at + 2..at + 9).contains(j))
+            })
         {
             bail!("{name}: unexpected trail loop")
         }
@@ -29,9 +35,13 @@ pub(crate) fn fx_trails_skip(code: &mut Bytecode) -> Result<()> {
         site("setTimeInternal", 182, 211)?,
     ];
     for (fi, i, to) in sites {
-        if let JNull { offset, .. } = &mut code.functions[fi].ops[i] {
+        let ops = &mut code.functions[fi].ops;
+        if let JNull { offset, .. } = &mut ops[i] {
             *offset = to
         }
+        // Fall through from Mov to Label. Keeping JAlways would leave an
+        // unreachable second definition of the loop array at the SSA join.
+        ops[i + 2..i + 8].fill(Nop);
     }
     eprintln!("patched FXAnimation null trails");
     Ok(())
@@ -148,20 +158,54 @@ mod tests {
                 &code,
                 code.functions.len(),
                 |c, fun, a| {
-                    assert_eq!(fun, clear);
-                    c.log.push(("clear", a.to_vec()));
+                    if fun == clear {
+                        c.log.push(("clear", a.to_vec()));
+                    } else {
+                        assert_eq!(fname(&code, fun), "update");
+                        c.log.push(("update", a.to_vec()));
+                    }
                     Some(V::Null)
                 },
                 |_, _, _| unreachable!(),
             );
-            let trails = field(&code, fx, "trails").unwrap().0;
+            let (trails, array) = field(&code, fx, "trails").unwrap();
+            let len = field(&code, array, "length").unwrap().0;
+            let raw = field(&code, array, "array").unwrap().0;
             for (name, at, end) in [("syncRec", 261, 286), ("setTimeInternal", 182, 211)] {
                 let f = method(&code, fx, name).unwrap();
                 check_flow(f);
-                for (v, want) in [(V::Null, end), (sim.c.obj(&[]), at + 9)] {
+                assert!(unreachable_ops(f).is_empty());
+                let item = sim.c.obj(&[]);
+                let scale = field(
+                    &code,
+                    obj_type(&code, "hrt.prefab.l3d.TrailObj").unwrap(),
+                    "timeScale",
+                )
+                .unwrap()
+                .0;
+                for (v, live) in [
+                    (V::Null, false),
+                    (sim.c.arr(len, raw, vec![]), false),
+                    (sim.c.arr(len, raw, vec![item.clone()]), true),
+                ] {
                     let mut r = vec![V::Null; f.regs.len()];
                     r[0] = sim.c.obj(&[(trails, v)]);
-                    assert_eq!(sim.span(f.findex, &mut r, at, &[at + 9, end]), want);
+                    r[2] = V::F(0.25);
+                    let before = sim.c.heap.len();
+                    sim.span(f.findex, &mut r, at - 1, &[end]);
+                    assert_eq!(sim.c.heap.len(), before);
+                    if name == "syncRec" {
+                        assert_eq!(
+                            sim.c.get(&item, scale),
+                            if live { V::F(0.0) } else { V::Null }
+                        );
+                    } else {
+                        let calls = sim.c.take("update");
+                        assert_eq!(calls.len(), usize::from(live));
+                        if live {
+                            assert_eq!(calls[0], [item.clone(), V::F(0.25)]);
+                        }
+                    }
                 }
             }
             let ctrl = obj_type(&code, "st.Controller").unwrap();
