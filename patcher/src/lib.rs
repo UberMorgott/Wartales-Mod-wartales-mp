@@ -127,8 +127,10 @@ pub(crate) fn skipped(why: String) {
     SKIPPED.with(|s| s.borrow_mut().push(why));
 }
 
-/// Optional passes validate first, append helpers, then commit edits to existing
-/// functions only after the last fallible operation. Never add to SKIPPED here.
+/// Snap only truncates append-only pools. It cannot undo in-place writes.
+/// Complete validation and all fallible helper creation before mutating any
+/// existing Function. After the first edit the pass must return Ok, including
+/// when a nested optional pass skips. Never add to SKIPPED here.
 fn optional_perf(code: &mut Bytecode, name: &str, pass: impl FnOnce(&mut Bytecode) -> Result<()>) {
     let snap = asm::Snap::take(code);
     if let Err(e) = pass(code) {

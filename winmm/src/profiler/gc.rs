@@ -15,7 +15,7 @@ use windows_sys::Win32::System::LibraryLoader::{
     GetModuleFileNameW, GetModuleHandleW, GetProcAddress,
 };
 
-use super::{gc_result, now};
+use super::{gc_result, now, shutting_down};
 use crate::dll::shim_log;
 
 const MARK: usize = 0x21910;
@@ -36,10 +36,17 @@ thread_local! {
 unsafe extern "C" fn collect() {
     // SAFETY: install publishes this exact trampoline before enabling the hook.
     let original: GcFn = unsafe { std::mem::transmute(REAL_COLLECT.load(Ordering::Acquire)) };
+    if shutting_down() {
+        // SAFETY: preserve the runtime's collection even after profiling stops.
+        return unsafe { original() };
+    }
     let previous = STOPPED.replace(Some(-1));
     let start = now();
     // SAFETY: both verified entries are void(void) on Win64.
     unsafe { original() };
+    if shutting_down() {
+        return;
+    }
     let end = now();
     gc_result(start, end, STOPPED.replace(previous).unwrap_or(-1));
 }
@@ -47,10 +54,17 @@ unsafe extern "C" fn collect() {
 unsafe extern "C" fn mark() {
     // SAFETY: install publishes this exact trampoline before enabling the hook.
     let original: GcFn = unsafe { std::mem::transmute(REAL_MARK.load(Ordering::Acquire)) };
+    if shutting_down() {
+        // SAFETY: the runtime must still mark its live objects.
+        return unsafe { original() };
+    }
     let scope = STOPPED.replace(None);
     let start = now();
     // SAFETY: call the unmodified mark routine on its invoking thread.
     unsafe { original() };
+    if shutting_down() {
+        return;
+    }
     let end = now();
     STOPPED.set(scope.map(|_| end - start));
 }

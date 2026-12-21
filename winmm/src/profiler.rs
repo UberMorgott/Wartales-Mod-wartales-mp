@@ -7,7 +7,7 @@ use std::cell::{Cell, UnsafeCell};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::OnceLock;
-use wartales_tips::profiler::{DRAW, ENGINE, MAGIC, PRESENT, ZONES};
+use wartales_tips::profiler::{DRAW, DRIVER_DISPOSE, ENGINE, MAGIC, PRESENT, SHUTDOWN, ZONES};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Performance::QueryPerformanceCounter;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
@@ -128,6 +128,20 @@ impl Ring {
 static EVENTS: OnceLock<Ring> = OnceLock::new();
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static MAIN: AtomicU32 = AtomicU32::new(0);
+static EXITING: AtomicBool = AtomicBool::new(false);
+
+// Native process exits can bypass HashLink's sys_exit. DLL_PROCESS_DETACH
+// would be too late to protect callbacks from other DLLs' detach routines.
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn RtlDllShutdownInProgress() -> u8;
+}
+
+fn shutting_down() -> bool {
+    // SAFETY: ntdll's parameterless BOOLEAN query takes no loader lock.
+    EXITING.load(Ordering::Acquire) || unsafe { RtlDllShutdownInProgress() != 0 }
+}
+
 thread_local! {
     static DRAWS: Cell<u32> = const { Cell::new(0) };
     static FRAME: Cell<u64> = const { Cell::new(0) };
@@ -165,6 +179,15 @@ fn marker(id: i32, data: *const u8, len: i32) -> Option<(usize, bool)> {
 }
 
 unsafe extern "C" fn profile_event(id: i32, data: *const u8, len: i32) {
+    if matches!(id, DRIVER_DISPOSE | SHUTDOWN) && data.is_null() && len == 0 {
+        if !shutting_down() {
+            if id == SHUTDOWN {
+                EXITING.store(true, Ordering::Release);
+            }
+            gpu::dispose();
+        }
+        return;
+    }
     let Some((index, exit)) = marker(id, data, len) else {
         // SAFETY: the hook publishes the original PiBi_v trampoline before enabling.
         let original: ProfileEvent =
@@ -172,6 +195,9 @@ unsafe extern "C" fn profile_event(id: i32, data: *const u8, len: i32) {
         // SAFETY: forward the game's original arguments unchanged.
         return unsafe { original(id, data, len) };
     };
+    if shutting_down() {
+        return;
+    }
     let Some(q) = EVENTS.get() else { return };
     if index == DRAW {
         DRAWS.set(DRAWS.get().saturating_add(1));

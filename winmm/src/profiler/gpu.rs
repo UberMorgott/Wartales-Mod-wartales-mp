@@ -400,6 +400,15 @@ thread_local! {
     static RING: RefCell<ManuallyDrop<Ring>> = RefCell::default();
 }
 
+/// Release on the owning thread before driver teardown. Do not wait for
+/// pending timestamps or hold a TLS borrow across COM releases.
+pub(super) fn dispose() {
+    let mut ring = RING.with_borrow_mut(|ring| std::mem::take(&mut **ring));
+    if ring.open.is_some() && ring.driver == driver() {
+        ring.close(false);
+    }
+}
+
 pub(super) fn begin(frame: u64) {
     RING.with_borrow_mut(|ring| {
         if let Err(hr) = ring.begin(frame) {
@@ -483,6 +492,50 @@ mod tests {
             assert!(!std::mem::needs_drop::<T>());
         }
         super::RING.with(check);
+    }
+
+    #[test]
+    fn dispose_releases_pending_queries_once_and_only_exit_stops_capture() {
+        use super::{PassSample, Ptr, Query, Slot, RING};
+        use crate::profiler::{profile_event, shutting_down, DRIVER_DISPOSE, EXITING, SHUTDOWN};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static RELEASED: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "system" fn release(_: Ptr) -> u32 {
+            RELEASED.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+        let table = [
+            std::ptr::null(),
+            std::ptr::null(),
+            release as *const std::ffi::c_void,
+        ];
+        let mut vtable = table.as_ptr();
+        let ptr = (&raw mut vtable).cast();
+        for (event, count) in [(DRIVER_DISPOSE, 4), (SHUTDOWN, 8)] {
+            RING.with_borrow_mut(|ring| {
+                ring.slots.push(Slot {
+                    clock: Query(ptr),
+                    start: Query(ptr),
+                    stop: Query(ptr),
+                    frame: Some(1),
+                    passes: Some(PassSample {
+                        queries: vec![Query(ptr)],
+                        marks: vec![],
+                    }),
+                });
+                ring.pending = 1;
+            });
+            // SAFETY: empty lifecycle markers. The fake Release slot and its
+            // object stay alive until all four references have been dropped.
+            unsafe {
+                profile_event(event, std::ptr::null(), 0);
+                profile_event(event, std::ptr::null(), 0);
+            }
+            assert_eq!(RELEASED.load(Ordering::Relaxed), count);
+            assert_eq!(shutting_down(), event == SHUTDOWN);
+        }
+        EXITING.store(false, Ordering::Release);
     }
 
     #[test]

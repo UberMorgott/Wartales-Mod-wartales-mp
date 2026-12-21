@@ -658,11 +658,14 @@ fn bounded(code: &mut Bytecode, p: &Plan) -> Result<()> {
         },
         "fallback",
     );
+    // A failing close must not escape the optional reader or retry close.
+    a.jmp(Opcode::Trap { exc, offset: 0 }, "fallback");
     a.op(Opcode::CallMethod {
         dst: v,
         field: RefField(close as usize),
         args: vec![stream],
     });
+    a.op(Opcode::EndTrap { exc });
     a.jmp(
         Opcode::JNull {
             reg: out,
@@ -674,7 +677,12 @@ fn bounded(code: &mut Bytecode, p: &Plan) -> Result<()> {
     a.label("fallback");
     a.call(out, p.read, &[Reg(0), Reg(1)]);
     a.op(Opcode::Ret { ret: out });
-    let helper = push_fn(code, args.to_vec(), bytes, r.0, a.finish(), 0)?;
+    let dbg = code.functions[p.pf_fi]
+        .debug_info
+        .as_ref()
+        .and_then(|d| d.first().map(|x| x.0))
+        .unwrap_or(0);
+    let helper = push_fn(code, args.to_vec(), bytes, r.0, a.finish(), dbg)?;
     let Opcode::Call2 { fun, .. } = &mut code.functions[p.pf_fi].ops[p.pf_read] else {
         bail!("missing list read")
     };
@@ -780,7 +788,22 @@ mod tests {
             assert!(calls(&code.functions[p.pf_fi], reader.findex));
             check_types(&code, reader, 0..reader.ops.len());
             check_flow(reader);
-            assert_eq!(traps_ok(reader), 1);
+            assert_eq!(traps_ok(reader), 2);
+            let file = code.functions[p.pf_fi].debug_info.as_ref().unwrap()[0].0;
+            assert!(reader
+                .debug_info
+                .as_ref()
+                .unwrap()
+                .iter()
+                .all(|d| d.0 == file));
+            let close = reader
+                .ops
+                .iter()
+                .rposition(|op| matches!(op, Opcode::Trap { .. }))
+                .unwrap();
+            assert!(matches!(reader.ops[close + 1], Opcode::CallMethod { .. }));
+            let fallback = jump_targets(reader, close)[0];
+            assert!(matches!(reader.ops[fallback], Opcode::Call2 { fun, .. } if fun == p.read));
         }
     }
 
@@ -833,7 +856,7 @@ mod tests {
         let reader = &back.functions[n + 2];
         check_flow(reader);
         check_types(&back, reader, 0..reader.ops.len());
-        assert_eq!(traps_ok(reader), 1);
+        assert_eq!(traps_ok(reader), 2);
         assert!(calls(reader, p.read) && calls(chk, p.read));
         assert!(!calls(chk, reader.findex));
         let mut again = read(&patched);

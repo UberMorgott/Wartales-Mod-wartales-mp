@@ -8099,17 +8099,17 @@ mod tests {
             Opcode::Call1 { fun, .. } | Opcode::Call0 { fun, .. } => fun,
             ref o => panic!("fn@{} op {at}: {o:?}", b.functions[fi].findex.0),
         };
-        // Only the profiler's four-op CampMode.update marker precedes a hook.
-        let camp_entry = if cfg!(feature = "profiler") { 4 } else { 0 };
+        // Both PlaceView.update and CampMode.update have a four-op entry marker.
+        let update_entry = if cfg!(feature = "profiler") { 4 } else { 0 };
         let roots = [
-            callee(p.update_fi, 0),
+            callee(p.update_fi, update_entry),
             callee(p.try_close_fi, 0),
             callee(tv.upd_fi, 0),
             callee(tv.ask_fi, 0),
             callee(tv.close_fi, 0),
             callee(cp.ask_fi, 0),
             callee(cp.close_fi, 0),
-            callee(cp.upd_fi, camp_entry),
+            callee(cp.upd_fi, update_entry),
         ];
         let first_new = orig.functions.len() + orig.natives.len();
         assert!(roots.iter().all(|f| f.0 >= first_new));

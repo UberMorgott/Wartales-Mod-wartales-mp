@@ -7,6 +7,9 @@ use super::*;
 use crate::diag::static_fn;
 
 pub const MAGIC: i32 = 0x4000_0000;
+// Standalone lifecycle events, outside the paired timing zones.
+pub const DRIVER_DISPOSE: i32 = MAGIC | 0x10000;
+pub const SHUTDOWN: i32 = MAGIC | 0x10001;
 pub const PRESENT: usize = 13;
 pub const DRAW: usize = 14;
 pub const ENGINE: usize = 15;
@@ -202,16 +205,23 @@ fn call_sites(code: &Bytecode, f: &Function, zone: usize) -> Result<Vec<(usize, 
         if sites.len() != 1 {
             bail!("profiler: expected one fade callback");
         }
-    } else if zone == 16 {
-        for (name, sub) in [("syncRec", 41), ("emitRec", 42)] {
-            let target = static_fn(code, "h3d.scene.Object", name)?.findex;
+    }
+    // Keep BasePlayer.globalUpdate (DLC ownership checks) byte-identical.
+    if zone == 1 || zone == 16 {
+        let (class, targets): (_, &[_]) = if zone == 1 {
+            ("ent.BasePlayer", &[("globalUpdate", 65)])
+        } else {
+            ("h3d.scene.Object", &[("syncRec", 41), ("emitRec", 42)])
+        };
+        for &(name, sub) in targets {
+            let target = static_fn(code, class, name)?.findex;
             let mut calls = f
                 .ops
                 .iter()
                 .enumerate()
                 .filter(|(_, op)| matches!(op, Opcode::Call2 { fun, .. } if *fun == target));
             let (Some((at, _)), None) = (calls.next(), calls.next()) else {
-                bail!("profiler: expected one scene.{name} walk");
+                bail!("profiler: expected one {class}.{name} call");
             };
             sites.push((at, sub));
         }
@@ -274,7 +284,63 @@ pub fn patch(code: &mut Bytecode) -> Result<()> {
         "h3d.impl.GlDriver"
     };
     let draws = draw_calls(code);
+    // runMainLoop and the quit callbacks can exit without disposing the driver.
+    // Conversely, present disposes and recreates it on device loss.
+    let exit = native(code, "sys_exit", &[int], void)?;
+    let dispose = code
+        .natives
+        .iter()
+        .find(|n| s(code, n.lib) == "directx" && s(code, n.name) == "dispose_driver")
+        .map(|n| n.findex);
+    if driver == "h3d.impl.DirectXDriver"
+        && !calls(
+            static_fn(code, driver, "dispose")?,
+            dispose.context("missing dispose_driver")?,
+        )
+    {
+        bail!("profiler: unexpected DirectXDriver.dispose");
+    }
+    let shutdown = int_const(code, SHUTDOWN);
+    let release = int_const(code, DRIVER_DISPOSE);
     let zero = int_const(code, 0);
+    let markers_for = |f: &mut Function| {
+        let arg0 = new_reg(f, int);
+        let arg1 = new_reg(f, bytes);
+        let arg2 = new_reg(f, int);
+        let dst = new_reg(f, void);
+        move |ptr| {
+            vec![
+                Opcode::Int { dst: arg0, ptr },
+                Opcode::Null { dst: arg1 },
+                Opcode::Int {
+                    dst: arg2,
+                    ptr: zero,
+                },
+                Opcode::Call3 {
+                    dst,
+                    fun: event,
+                    arg0,
+                    arg1,
+                    arg2,
+                },
+            ]
+        }
+    };
+    for f in &mut code.functions {
+        let mut marker = None;
+        for i in (0..f.ops.len()).rev() {
+            let ptr = match f.ops[i] {
+                Opcode::Call1 { fun, .. } if fun == exit => shutdown,
+                Opcode::Call1 { fun, .. } if Some(fun) == dispose => release,
+                _ => continue,
+            };
+            // A branch targeting the native call must execute the marker too.
+            let ops = marker.get_or_insert_with(|| markers_for(f))(ptr);
+            let len = ops.len();
+            insert_ops(f, i + 1, ops);
+            f.ops[i..=i + len].rotate_left(1);
+        }
+    }
     let ids: Vec<_> = (0..2 * ZONES.len())
         .map(|id| int_const(code, MAGIC | id as i32))
         .collect();
@@ -352,7 +418,6 @@ pub fn patch(code: &mut Bytecode) -> Result<()> {
         (62, "world.GridGameMode", "update"),
         (63, "world.camp.CampWindow", "update"),
         (64, "st.MeteoManager", "localUpdate"),
-        (65, "ent.BasePlayer", "globalUpdate"),
         (66, "st.GameState", "update"),
         (67, "st.GameState", "regularUpdate"),
         (68, "world.World", "updateCamera"),
@@ -440,30 +505,8 @@ pub fn patch(code: &mut Bytecode) -> Result<()> {
         sites.extend(call_sites(code, original, zone)?);
         sites.sort_unstable();
         let f = &mut code.functions[fi];
-        let arg0 = new_reg(f, int);
-        let arg1 = new_reg(f, bytes);
-        let arg2 = new_reg(f, int);
-        let dst = new_reg(f, void);
-        let marker = |index: usize, exit: bool| {
-            vec![
-                Opcode::Int {
-                    dst: arg0,
-                    ptr: ids[2 * index + usize::from(exit)],
-                },
-                Opcode::Null { dst: arg1 },
-                Opcode::Int {
-                    dst: arg2,
-                    ptr: zero,
-                },
-                Opcode::Call3 {
-                    dst,
-                    fun: event,
-                    arg0,
-                    arg1,
-                    arg2,
-                },
-            ]
-        };
+        let emit = markers_for(f);
+        let marker = |index: usize, exit: bool| emit(ids[2 * index + usize::from(exit)]);
         // Branches to a return/draw must run its marker. Back edges to op 0
         // must skip the entry marker. Exception unwinds are handled by the reader.
         for (i, sub) in sites.into_iter().rev() {
@@ -526,6 +569,14 @@ mod tests {
                 .unwrap()
                 .findex;
             let vanilla = static_fn(&code, "hl.$Profile", "event").unwrap().findex;
+            let target = |name| {
+                code.natives
+                    .iter()
+                    .find(|n| s(&code, n.name) == name)
+                    .map(|n| n.findex)
+            };
+            let exit = target("sys_exit").unwrap();
+            let dispose = target("dispose_driver");
             assert_eq!(
                 code.functions
                     .iter()
@@ -538,9 +589,29 @@ mod tests {
             let code = read(&write(&code));
             let draws = draw_calls(&code);
             let mut entries = [0; ZONES.len()];
+            let mut shutdowns = 0;
+            let mut disposals = 0;
             for f in &code.functions {
                 let drawing = f.ops.iter().any(|op| is_draw(op, &draws));
-                if f.findex == vanilla || (!drawing && !calls(f, event)) {
+                let mut lifecycle = false;
+                for (i, op) in f.ops.iter().enumerate() {
+                    let Opcode::Call1 { fun, .. } = op else {
+                        continue;
+                    };
+                    let expected = if *fun == exit {
+                        shutdowns += 1;
+                        SHUTDOWN
+                    } else if Some(*fun) == dispose {
+                        disposals += 1;
+                        DRIVER_DISPOSE
+                    } else {
+                        continue;
+                    };
+                    assert_eq!(marker(&code, f, i, event) ^ MAGIC, expected);
+                    assert!((0..f.ops.len()).all(|j| !jump_targets(f, j).contains(&i)));
+                    lifecycle = true;
+                }
+                if lifecycle || f.findex == vanilla || (!drawing && !calls(f, event)) {
                     continue;
                 }
                 let entry = if drawing {
@@ -602,6 +673,8 @@ mod tests {
                 );
             }
             assert!(entries.iter().all(|&n| n > 0));
+            assert!(shutdowns > 0);
+            assert_eq!(disposals, usize::from(file == "hlboot.dat"));
             assert_eq!(entries[DRAW], expected_draw_sites);
             assert_eq!(&entries[29..=32], &[1, 1, 2, 3]);
             assert_eq!(&entries[41..=42], &[1, 1]);
