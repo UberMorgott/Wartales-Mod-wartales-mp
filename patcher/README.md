@@ -54,6 +54,19 @@ mode skips the renderer's software wait. Other modes keep its framerate cap.
 SDL's Win32 VSync sleep guard uses 1 ms. Newly linked GL programs assign
 sampler units once, retaining vertex and fragment slot numbering.
 
+**Render scratch** (`shadow_scratch`, `world_ocean_trails`, `battle_move_tex`).
+Shadow draws borrow a sphere and bounds until their last use. Only auto-shrink
+needs the corner arrays. The renderer and battle reuse their own screen passes.
+Before the first wake, the ocean samples the engine's black texture. After a
+wake, keep the full fade pass. Battle footprints also keep their original fade.
+
+**World and simulation** (`world_load_and_switch`, `systemic_def`, `idle_allocs`).
+Use the road index in both directions, read collider children in place and
+avoid refreshing unchanged codex locks unless the interaction needs setup or
+the city panel exists. Cache script masks and systemic definitions until game
+disposal. A prefab or resource version change also resets the definition cache.
+Skip null trail loops and empty callback queues, and clear the mount map in place.
+
 It also carries one gameplay patch, **enemy friendly fire**: an area attack
 cast by a non-player unit also hits that unit's own allies (never the caster),
 the way player area attacks already work. Only the area loop of
