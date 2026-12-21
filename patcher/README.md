@@ -32,6 +32,13 @@ header (1–65536 bytes), checks chunk lengths against EOF, and skips the
 signature and payload. It closes the stream on success, short reads and
 exceptions. Other formats or layouts fall back to the full storage read.
 
+**Mode transitions** (`css_cache`, `transition_gc`). BaseUI reuses its existing
+CSS data and font definitions when the loader returns the same resource.
+Each Style gets its own resource list and still runs `reloadFonts`. Replacing
+the resource or disposing the game invalidates the key. Only the enter and
+leave fade callbacks use a copy of `GC.clear` that resets the entity list and
+calls `gc(false)`. The engine's cooldown still permits a major collection.
+
 It also carries one gameplay patch, **enemy friendly fire**: an area attack
 cast by a non-player unit also hits that unit's own allies (never the caster),
 the way player area attacks already work. Only the area loop of

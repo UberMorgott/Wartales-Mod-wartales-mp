@@ -27,6 +27,7 @@ mod chest_buttons;
 mod colorblind_load;
 mod coop_gates;
 mod coop_spectate;
+mod css_cache;
 mod customize_slots;
 mod debrief;
 mod diag;
@@ -97,6 +98,7 @@ mod timeline_hud;
 mod tip_overflow;
 mod title_version;
 mod tooltip_input;
+mod transition_gc;
 mod weapon_set;
 mod window_close;
 mod window_drag;
@@ -277,6 +279,8 @@ pub fn patch_image(image: &[u8]) -> Result<Vec<u8>> {
     save_kind::patch_save_kind(&mut code);
     save_order::patch_save_order(&mut code);
     optional_perf(&mut code, "save list", save_list::patch_save_list);
+    optional_perf(&mut code, "CSS cache", css_cache::patch);
+    optional_perf(&mut code, "transition GC", transition_gc::patch);
     patch_queue::patch_patch_queue(&mut code);
     jit_names::patch_jit_names(&mut code);
     }
