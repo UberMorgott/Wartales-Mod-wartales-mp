@@ -1,6 +1,6 @@
 # wartales-mp — Agent Guide
 
-Single-DLL (`winmm.dll`) co-op, QoL, and performance mod for **Wartales `v1.0.49997`** (Steam BuildID `27409922`, HashLink v7 bytecode & SSA JIT).
+Single-DLL (`winmm.dll`) co-op, QoL, and performance mod for **Wartales `v1.0.50034`** (Steam BuildID `27594722`, HashLink v7 bytecode & SSA JIT).
 
 ## Repo Layout
 

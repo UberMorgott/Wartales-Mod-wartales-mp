@@ -743,16 +743,20 @@ such a player as the host's. Ownership never changes: when the player rejoins,
 line. Shapes are validated; a mismatch skips the pass (logged).
 
 **Camp: any unit** (`src/camp_any_unit.rs`). Any co-op player can move,
-assign or reserve any party unit. The unit branch of `CampEntryEntity.canDrag`
+assign or reserve any party unit, and assign any party companion stationed in
+the owned tavern. The unit branch of `CampEntryEntity.canDrag`
 also preserves vanilla dragging for unowned tavern staff. The tavern still
 checks edit mode and job. The reserve thumbnail tip, click handler and
 `Camp.removeUnit` require `isPlayer()` (owner != null). The host RPCs
 (`GridData.netMoveEntry`, `Camp.sendToCamp` / `sendToReserve`) check no
-ownership. Ownership itself is unchanged.
+ownership. In co-op (`game.get_isMulti()`), `ui.win.tavern.TavernMenu.assignUnit`
+(G5) sets `conds.allUnits = true` on the `ChooseUnit` condition object so any
+player can assign teammates' companions in the tavern (solo stays vanilla).
+Ownership itself is unchanged.
 Single player is unaffected (`me` owns every party unit). `isControllable`
 itself, battle control, item actions and the unit sheet keep their owner
-checks. Sites are matched structurally. Exactly four are required, else the
-pass is skipped (logged).
+checks. Sites are matched structurally. All five sites (G1..G5) are required,
+else the pass is skipped (logged).
 
 **Draggable windows** (`src/window_drag.rs`): popup windows and the chest /
 inventory side panels can be moved with the mouse; positions are kept. Local
@@ -793,7 +797,8 @@ Each part is skipped (logged) on mismatch.
 
 **All players' inventories** (`src/all_inv.rs`): a bottom-bar button (co-op
 only; `WorldButtonsBar` constructor end, a `flow.button` with the
-`DialogMerchantTrade` icon, enabled like `btInventory`) opens, inside
+`FiefMenuTroupSupply` flat-beige supply-crate icon, a `TavernStaff` group badge, and tooltip `"Other players'
+inventories (Co-op)"`, enabled like `btInventory`) opens, inside
 `GameInventory`'s dom, one panel per other connected player shaped like the
 vanilla `#inventory` one (title with the nickname and a Close icon,
 `inventory-content` holding `new ui.comp.Inventory(FoundItems, p.inventory, 6,
@@ -961,6 +966,29 @@ rebuilt only when round/slots/unit state change.
 `entrypoint` op 0 (HashLink v7's SSA JIT hardcodes pointer-typed `OGetGlobal`).
 `jit_names` inserts a `Nop` between a `NullCheck` and a call to a patch-added
 function whose first argument was checked, preventing a JIT NULL-name hash crash.
+
+**Trade caravan sync** (`src/caravan_sync.rs`): fixes invisible roaming trade
+caravans on co-op clients. (A) In `ent.roaming.Caravan.update`, when
+`!game.isAuth && spline == null && splinePath != null && splinePath.id != null`
+and `world.mesh.roadSplines != null`, hydrates `this.spline` via
+`this._setSpline(this.splinePath.id)` before the vanilla `JNull -> Ret` bail
+so caravans move and render normally. (B) In
+`ent.roaming.Caravan.getUnitsFollowers`, returns `null` when
+`super.getUnitsFollowers()` is `null` instead of tripping `NullCheck` before
+`Roaming.update` requests `netGenerateUnits()`. Validated before editing;
+skipped (logged) on mismatch.
+
+**Join-code diagnostics** (`src/join_error.rs`, issue #17): surfaces diagnostic
+`lobby/resolveShortCode` error strings from the local master in `TitleScreen`
+instead of collapsing every failure into `JoinError.InvalidCode`. Allocates a
+`join_err_msg` String global (cleared at `Lobby.joinCode` and `Game.dispose`),
+captures and HTML-escapes the unwrapped error from `MPApi.lastError` in
+`MPLobby.requestByShortCode`'s failure closure (ignoring empty, `"null"`, and
+`"Invalid join code"` so real invalid codes keep the localized popup), and
+passes it straight to `TitleScreen.message` in `TitleScreen.joinWithCode2`'s
+result callback when `err == JoinError.InvalidCode` without clobbering
+`mod_version.rs`'s `mpModError`. Validated before editing; skipped (logged) on
+mismatch.
 
 **Opt-in profiler hooks** (`src/profiler.rs`, cargo feature `profiler` only):
 instruments main-loop frame/zone boundaries, HashLink GC hooks, and bounded
