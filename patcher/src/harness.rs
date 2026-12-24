@@ -461,6 +461,82 @@ struct Ctx {
     wset: WSet,
     /// dump currentUnit `shield` / `guard` / `taken` / `reduce` (shield_total).
     shield: Shield,
+    /// `fiefdump` / `fiefbuild` / `fieftax` / `fiefleave`.
+    fief: FiefH,
+}
+
+/// Fief harness verbs: dump state/slots/tooltips, build a slot, set taxes, leave FiefMode.
+struct FiefH {
+    base_type_t: RefType,
+    alloc_array: RefFun,
+    arr_alloc: RefFun,
+    arr_push: RefFun,
+    const_cls: (RefGlobal, RefType),
+    const_wtf: RefField,
+    const_has_dlc: (RefField, RefType),
+    can_save: RefFun,
+    get_progress: (RefFun, RefType),
+    get_counter: RefFun,
+    get_fief: (RefFun, RefType),
+    fief_level: RefField,
+    fief_city: (RefField, RefType),
+    fief_being_built: RefField,
+    fief_populations: (RefField, RefType),
+    mapdata_map: (RefField, RefType),
+    fief_goals: RefField,
+    fief_goals_comp: (RefField, RefType),
+    fief_relations: (RefField, RefType),
+    fief_is_avail: RefFun,
+    fief_get_mode: RefFun,
+    fief_get_data: RefFun,
+    fief_can_build: (RefFun, RefType),
+    fief_update_effects: RefFun,
+    goal_t: RefType,
+    goal_id: RefField,
+    goal_succeed: RefField,
+    goal_failed: RefField,
+    goal_hidden: RefField,
+    city_districts: RefField,
+    city_get_districts: RefFun,
+    district_t: RefType,
+    district_slots: RefField,
+    district_get_slots: RefFun,
+    district_main_place: (RefFun, RefType),
+    slot_t: RefType,
+    slot_place: RefField,
+    slot_obj: RefField,
+    slot_inf: (RefField, RefType),
+    inf_props: (RefField, RefType),
+    props_fief: (RefField, RefType),
+    fief_always_vis: (RefField, RefType),
+    slot_valid_places: RefFun,
+    slot_build_place: RefFun,
+    valid_t: RefType,
+    valid_inf: (RefField, RefType),
+    valid_inf_id: RefField,
+    valid_src: RefField,
+    place_obj: RefField,
+    obj3d_t: RefType,
+    obj3d_children: RefField,
+    pd_taxes: RefField,
+    pd_max_taxes: RefFun,
+    pd_set_taxes: (RefFun, RefType),
+    pd_select_prod: (RefFun, RefType),
+    mode_t: RefType,
+    mode_cls: (RefGlobal, RefType),
+    mode_window: (RefField, RefType),
+    win_leave: RefFun,
+    fcd_t: RefType,
+    fcd_cls: (RefGlobal, RefType),
+    fcd_cid: RefField,
+    fcd_value: RefField,
+    fcd_needs: RefField,
+    fcd_from_log: RefField,
+    fcd_val_text: RefFun,
+    fcd_tip_fn: (RefField, RefType),
+    text_t: RefType,
+    text_cls: (RefGlobal, RefType),
+    text_field: RefField,
 }
 
 /// Controller.playerTriggerAction(storage, entity, ref right), the virtual slot of
@@ -1744,6 +1820,215 @@ fn plan(code: &Bytecode) -> Result<Ctx> {
                 reduce: mfn(stats.1, "get_damageReducePercent", &[stats.1], i32_t)?,
             }
         },
+        fief: {
+            let base_type_t = obj_type(code, "hl.BaseType")?;
+            let alloc_array = native(code, "alloc_array", &[type_t, i32_t], arr_arr.1)?;
+            let arr_push = proto(code, arr_t, "push")?;
+            want_sig(code, arr_push, &[arr_t, dyn_t], i32_t, "ArrayObj.push")?;
+            let const_cls = class_global(code, "Const")?;
+            let const_wtf = typed(code, const_cls.1, "WTF", str_t)?;
+            let const_has_dlc = field(code, const_cls.1, "hasDLC")?;
+            if !matches!(&code.types[const_has_dlc.1 .0], Type::Fun(f) if f.args == [str_t] && f.ret == bool_t)
+                || !obj(code, const_cls.1)?
+                    .bindings
+                    .iter()
+                    .any(|(fi, _)| *fi == const_has_dlc.0)
+            {
+                bail!("$Const.hasDLC: unexpected field/binding");
+            }
+            let can_save = mfn(game_t, "canSave", &[game_t], bool_t)?;
+            let prog_t = obj_type(code, "st.player.Progress")?;
+            let get_progress = (mfn(state_t, "get_progress", &[state_t], prog_t)?, prog_t);
+            let get_counter = mfn(prog_t, "getCounter", &[prog_t, str_t], i32_t)?;
+            let fief_t = obj_type(code, "st.player.Fief")?;
+            let get_fief = (mfn(state_t, "get_fief", &[state_t], fief_t)?, fief_t);
+            let fief_city = field(code, fief_t, "city")?;
+            let city_t = fief_city.1;
+            let fief_populations = field(code, fief_t, "populations")?;
+            let mapdata_map = field(code, fief_populations.1, "map")?;
+            let fief_goals_comp = field(code, fief_t, "goalsCompletion")?;
+            let fief_relations = field(code, fief_t, "relationsLevel")?;
+            let place_t = obj_type(code, "ent.Place")?;
+            let gm_t = obj_type(code, "GameMode")?;
+            let cp = method(code, game_t, "getCurrentPlace")?;
+            let ref_bool_t = *fun_args(code, cp)
+                .get(1)
+                .context("getCurrentPlace: no arg")?;
+            let slot_t = obj_type(code, "st.player.fief.FiefSlot")?;
+            let cb_m = method(code, fief_t, "canBuild")?;
+            let cb_args = fun_args(code, cb_m);
+            if cb_args.len() != 3 || cb_args[..2] != [fief_t, slot_t] {
+                bail!("Fief.canBuild: unexpected signature");
+            }
+            want_sig(code, cb_m.findex, &cb_args, bool_t, "Fief.canBuild")?;
+            let fief_can_build = (cb_m.findex, cb_args[2]);
+            let goal_t = obj_type(code, "st.player.fief.FiefGoal")?;
+            let district_t = obj_type(code, "st.player.fief.FiefDistrict")?;
+            let pd_t = obj_type(code, "st.player.fief.FiefPlaceData")?;
+            let obj3d_t = obj_type(code, "h3d.scene.Object")?;
+            let slot_inf = field(code, slot_t, "inf")?;
+            let inf_props = field_of_virtual(code, slot_inf.1, "props")?;
+            let props_fief = field_of_virtual(code, inf_props.1, "fief")?;
+            let fief_always_vis = field_of_virtual(code, props_fief.1, "alwaysVisible")?;
+            if !matches!(code.types[fief_always_vis.1 .0], Type::Null(x) if x == bool_t) {
+                bail!("Element.inf.props.fief.alwaysVisible is not Null<Bool>");
+            }
+            let vp_m = method(code, slot_t, "getValidPlaces")?;
+            want_sig(code, vp_m.findex, &[slot_t], arr_t, "getValidPlaces")?;
+            let arr_alloc = vp_m
+                .ops
+                .windows(3)
+                .find_map(|w| match w {
+                    [Opcode::Call2 { fun, dst: r1, .. }, Opcode::UnsafeCast { dst: r2, src: r1b }, Opcode::Call1 { fun: wrap, arg0: r2b, .. }]
+                        if *fun == alloc_array && r1 == r1b && r2 == r2b =>
+                    {
+                        Some(*wrap)
+                    }
+                    _ => None,
+                })
+                .context("ArrayObj.alloc not found in getValidPlaces")?;
+            want_sig(code, arr_alloc, &[arr_arr.1], arr_t, "ArrayObj.alloc")?;
+            let mut valid_hits = Vec::new();
+            for &rt in &vp_m.regs {
+                if valid_hits.iter().any(|(t, _, _, _)| *t == rt) {
+                    continue;
+                }
+                if let Type::Virtual { .. } = &code.types[rt.0] {
+                    if let (Ok(v_inf), Ok(v_src)) = (
+                        field_of_virtual(code, rt, "inf"),
+                        field_of_virtual(code, rt, "src"),
+                    ) {
+                        if v_src.1 == str_t {
+                            if let Ok(v_id) = field_of_virtual(code, v_inf.1, "id") {
+                                if v_id.1 == str_t {
+                                    valid_hits.push((rt, v_inf, v_id.0, v_src.0));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let [(valid_t, valid_inf, valid_inf_id, valid_src)] = valid_hits[..] else {
+                bail!(
+                    "FiefSlot.getValidPlaces: expected 1 valid-place virtual, found {}",
+                    valid_hits.len()
+                );
+            };
+            let st_m = method(code, pd_t, "setTaxes")?;
+            let st_args = fun_args(code, st_m);
+            if st_args.len() != 3 || st_args[..2] != [pd_t, i32_t] {
+                bail!("FiefPlaceData.setTaxes: unexpected signature");
+            }
+            want_sig(code, st_m.findex, &st_args, void_t, "setTaxes")?;
+            let sp_m = method(code, pd_t, "selectProdItem")?;
+            let sp_args = fun_args(code, sp_m);
+            if sp_args.len() != 4 || sp_args[..3] != [pd_t, str_t, i32_t] {
+                bail!("FiefPlaceData.selectProdItem: unexpected signature");
+            }
+            want_sig(code, sp_m.findex, &sp_args, void_t, "selectProdItem")?;
+            let mode_t = obj_type(code, "st.player.fief.FiefMode")?;
+            let mode_cls = class_global(code, "st.player.fief.FiefMode")?;
+            let fcw_t = obj_type(code, "ui.win.fief.FiefCityWorld")?;
+            let mode_window = field(code, mode_t, "fiefWindow")?;
+            if mode_window.1 != fcw_t {
+                bail!("FiefMode.fiefWindow is not FiefCityWorld");
+            }
+            let fcd_t = obj_type(code, "ui.comp.fief.FiefCounterDisplay")?;
+            let fcd_cls = class_global(code, "ui.comp.fief.FiefCounterDisplay")?;
+            let fcd_tip_fn = field(code, fcd_t, "getTipContent")?;
+            if !matches!(&code.types[fcd_tip_fn.1 .0], Type::Fun(f) if f.args.is_empty() && f.ret == obj_t)
+            {
+                bail!("FiefCounterDisplay.getTipContent is not () -> h2d.Object");
+            }
+            let text_t = obj_type(code, "h2d.Text")?;
+            let text_cls = class_global(code, "h2d.Text")?;
+            for cls_t in [mode_cls.1, fcd_cls.1, text_cls.1] {
+                if !is_sub(code, cls_t, base_type_t) {
+                    bail!("fief class global is not a hl.BaseType");
+                }
+            }
+            let pelem_t = obj_type(code, "ent.p.Element")?;
+            if !is_sub(code, district_t, pelem_t) || !is_sub(code, slot_t, pelem_t) {
+                bail!("FiefDistrict/FiefSlot is not an ent.p.Element");
+            }
+            FiefH {
+                base_type_t,
+                alloc_array,
+                arr_alloc,
+                arr_push,
+                const_cls,
+                const_wtf,
+                const_has_dlc,
+                can_save,
+                get_progress,
+                get_counter,
+                get_fief,
+                fief_level: typed(code, fief_t, "level", i32_t)?,
+                fief_city,
+                fief_being_built: typed(code, fief_t, "beingBuilt", arr_t)?,
+                fief_populations,
+                mapdata_map,
+                fief_goals: typed(code, fief_t, "goals", proxy_t)?,
+                fief_goals_comp,
+                fief_relations,
+                fief_is_avail: mfn(fief_t, "isAvailable", &[fief_t], bool_t)?,
+                fief_get_mode: mfn(fief_t, "getMode", &[fief_t], gm_t)?,
+                fief_get_data: mfn(
+                    fief_t,
+                    "getData",
+                    &[fief_t, unit_t, place_t, ref_bool_t],
+                    dyn_t,
+                )?,
+                fief_can_build,
+                fief_update_effects: mfn(fief_t, "updateEffects", &[fief_t], void_t)?,
+                goal_t,
+                goal_id: typed(code, goal_t, "id", str_t)?,
+                goal_succeed: typed(code, goal_t, "succeed", bool_t)?,
+                goal_failed: typed(code, goal_t, "failed", bool_t)?,
+                goal_hidden: typed(code, goal_t, "hidden", bool_t)?,
+                city_districts: typed(code, city_t, "districts", arr_t)?,
+                city_get_districts: mfn(city_t, "get_districts", &[city_t], arr_t)?,
+                district_t,
+                district_slots: typed(code, district_t, "slots", arr_t)?,
+                district_get_slots: mfn(district_t, "get_slots", &[district_t], arr_t)?,
+                district_main_place: (mfn(district_t, "get_mainPlace", &[district_t], pd_t)?, pd_t),
+                slot_t,
+                slot_place: typed(code, slot_t, "fiefPlace", place_t)?,
+                slot_obj: typed(code, slot_t, "obj", obj3d_t)?,
+                slot_inf,
+                inf_props,
+                props_fief,
+                fief_always_vis,
+                slot_valid_places: vp_m.findex,
+                slot_build_place: mfn(slot_t, "buildPlace", &[slot_t, str_t, str_t], void_t)?,
+                valid_t,
+                valid_inf,
+                valid_inf_id,
+                valid_src,
+                place_obj: typed(code, place_t, "obj", obj3d_t)?,
+                obj3d_t,
+                obj3d_children: typed(code, obj3d_t, "children", arr_t)?,
+                pd_taxes: typed(code, pd_t, "taxes", i32_t)?,
+                pd_max_taxes: mfn(pd_t, "getMaxTaxes", &[pd_t], i32_t)?,
+                pd_set_taxes: (st_m.findex, st_args[2]),
+                pd_select_prod: (sp_m.findex, sp_args[3]),
+                mode_t,
+                mode_cls,
+                mode_window,
+                win_leave: mfn(fcw_t, "leave", &[fcw_t], void_t)?,
+                fcd_t,
+                fcd_cls,
+                fcd_cid: typed(code, fcd_t, "cid", str_t)?,
+                fcd_value: typed(code, fcd_t, "value", i32_t)?,
+                fcd_needs: typed(code, fcd_t, "needs", i32_t)?,
+                fcd_from_log: typed(code, fcd_t, "fromLog", bool_t)?,
+                fcd_val_text: mfn(fcd_t, "getValueText", &[fcd_t], str_t)?,
+                fcd_tip_fn,
+                text_t,
+                text_cls,
+                text_field: typed(code, text_t, "text", str_t)?,
+            }
+        },
     })
 }
 
@@ -2027,7 +2312,849 @@ fn build_cam(code: &mut Bytecode, c: &Ctx) -> Result<RefFun> {
     push_fn(code, vec![], c.void_t, r.0, a.finish(), c.dbg)
 }
 
-fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
+/// `harnessCollect(obj: h2d.Object, cls: hl.BaseType, out: ArrayObj)`: pre-order
+/// DFS collecting every descendant (including `obj`) passing `cls.check`.
+fn build_collect(code: &mut Bytecode, c: &Ctx) -> Result<RefFun> {
+    let self_fn = next_findex(code)?;
+    let k0 = int_const(code, 0);
+    let mut r = Regs(vec![]);
+    let obj = r.r(c.obj_t);
+    let cls = r.r(c.fief.base_type_t);
+    let out = r.r(c.arr_t);
+    let void = r.r(c.void_t);
+    let b = r.r(c.bool_t);
+    let i = r.r(c.i32_t);
+    let ix = r.r(c.i32_t);
+    let n = r.r(c.i32_t);
+    let ch = r.r(c.arr_t);
+    let raw = r.r(c.arr_arr.1);
+    let d = r.r(c.dyn_t);
+    let child = r.r(c.obj_t);
+    let mut a = Asm::new();
+    a.if_null(obj, "ret");
+    a.call(b, c.base_check, &[cls, obj]);
+    a.if_false(b, "kids");
+    a.call(i, c.fief.arr_push, &[out, obj]);
+    a.label("kids");
+    a.fld(ch, obj, c.obj_children);
+    a.if_null(ch, "ret");
+    a.fld(n, ch, c.arr_len);
+    a.fld(raw, ch, c.arr_arr.0);
+    a.int(ix, k0);
+    a.loop_head("lp");
+    a.jmp(
+        Opcode::JSGte {
+            a: ix,
+            b: n,
+            offset: 0,
+        },
+        "ret",
+    );
+    a.op(Opcode::GetArray {
+        dst: d,
+        array: raw,
+        index: ix,
+    });
+    a.op(Opcode::Incr { dst: ix });
+    a.if_null(d, "lp");
+    a.op(Opcode::SafeCast { dst: child, src: d });
+    a.if_null(child, "lp");
+    a.call(void, self_fn, &[child, cls, out]);
+    a.go("lp");
+    a.label("ret");
+    a.op(Opcode::Ret { ret: void });
+    let actual = push_fn(
+        code,
+        vec![c.obj_t, c.fief.base_type_t, c.arr_t],
+        c.void_t,
+        r.0,
+        a.finish(),
+        c.dbg,
+    )?;
+    if actual != self_fn {
+        bail!("harnessCollect findex mismatch");
+    }
+    Ok(actual)
+}
+
+/// `harnessFiefFind(list: ArrayObj, key: String) -> ent.p.Element`: resolves a
+/// 0-based numeric index or an exact `Element.id` match; null if absent.
+fn build_fief_find(code: &mut Bytecode, c: &Ctx) -> Result<RefFun> {
+    let k0 = int_const(code, 0);
+    let mut r = Regs(vec![]);
+    let list = r.r(c.arr_t);
+    let key = r.r(c.str_t);
+    let res = r.r(c.pelem_t);
+    let ni = r.r(c.null_i32_t);
+    let ix = r.r(c.i32_t);
+    let n = r.r(c.i32_t);
+    let k = r.r(c.i32_t);
+    let klen = r.r(c.i32_t);
+    let elen = r.r(c.i32_t);
+    let raw = r.r(c.arr_arr.1);
+    let d = r.r(c.dyn_t);
+    let el = r.r(c.pelem_t);
+    let eid = r.r(c.str_t);
+    let mut a = Asm::new();
+    a.op(Opcode::Null { dst: res });
+    a.if_null(list, "ret");
+    a.if_null(key, "ret");
+    a.fld(n, list, c.arr_len);
+    a.fld(raw, list, c.arr_arr.0);
+    a.call(ni, c.parse_int, &[key]);
+    a.if_null(ni, "by_id");
+    a.op(Opcode::SafeCast { dst: ix, src: ni });
+    a.int(k, k0);
+    a.jmp(
+        Opcode::JSLt {
+            a: ix,
+            b: k,
+            offset: 0,
+        },
+        "ret",
+    );
+    a.jmp(
+        Opcode::JSGte {
+            a: ix,
+            b: n,
+            offset: 0,
+        },
+        "ret",
+    );
+    a.op(Opcode::GetArray {
+        dst: d,
+        array: raw,
+        index: ix,
+    });
+    a.op(Opcode::SafeCast { dst: res, src: d });
+    a.go("ret");
+    a.label("by_id");
+    a.op(Opcode::Null { dst: ni });
+    a.fld(klen, key, c.str_len);
+    a.int(ix, k0);
+    a.loop_head("lp");
+    a.jmp(
+        Opcode::JSGte {
+            a: ix,
+            b: n,
+            offset: 0,
+        },
+        "ret",
+    );
+    a.op(Opcode::GetArray {
+        dst: d,
+        array: raw,
+        index: ix,
+    });
+    a.op(Opcode::Incr { dst: ix });
+    a.if_null(d, "lp");
+    a.op(Opcode::SafeCast { dst: el, src: d });
+    a.if_null(el, "lp");
+    a.fld(eid, el, c.pelem_id);
+    a.if_null(eid, "lp");
+    a.fld(elen, eid, c.str_len);
+    a.jmp(
+        Opcode::JNotEq {
+            a: elen,
+            b: klen,
+            offset: 0,
+        },
+        "lp",
+    );
+    a.call(k, c.index_of, &[eid, key, ni]);
+    a.int(elen, k0);
+    a.jmp(
+        Opcode::JNotEq {
+            a: k,
+            b: elen,
+            offset: 0,
+        },
+        "lp",
+    );
+    a.op(Opcode::Mov { dst: res, src: el });
+    a.label("ret");
+    a.op(Opcode::Ret { ret: res });
+    push_fn(
+        code,
+        vec![c.arr_t, c.str_t],
+        c.pelem_t,
+        r.0,
+        a.finish(),
+        c.dbg,
+    )
+}
+
+/// `harnessFiefDump(seq: String, dir: String)`: writes `<dir>fief.json`.
+/// Reads raw `city.districts` and `district.slots` before any lazy getters, and
+/// checks `fief.getData(null, slot.fiefPlace, &false)` before any `getTipContent()`.
+fn build_fiefdump(code: &mut Bytecode, c: &Ctx, find: RefFun, collect: RefFun) -> Result<RefFun> {
+    let k0 = int_const(code, 0);
+    let km1 = int_const(code, -1);
+    let s_open = str_global(code, c.str_t, "{\"seq\":\"");
+    let s_fief_json = str_global(code, c.str_t, "fief.json");
+    let s_pop = str_global(code, c.str_t, "Fief_Val_Pop");
+    let s_empty = str_global(code, c.str_t, "");
+    let s_sep = str_global(code, c.str_t, " | ");
+
+    let fh = &c.fief;
+    let mut r = Regs(vec![]);
+    let seq = r.r(c.str_t);
+    let dir = r.r(c.str_t);
+    let void = r.r(c.void_t);
+    let j = r.r(c.str_t);
+    let s = r.r(c.str_t);
+    let s2 = r.r(c.str_t);
+    let path = r.r(c.str_t);
+    let u = r.r(c.str_t);
+    let jrep = r.r(c.json_rep_t);
+    let d = r.r(c.dyn_t);
+    let i = r.r(c.i32_t);
+    let kk = r.r(c.i32_t);
+    let b = r.r(c.bool_t);
+    let first = r.r(c.bool_t);
+    let first_s = r.r(c.bool_t);
+    let first_t = r.r(c.bool_t);
+    let ty = r.r(c.type_t);
+    let gcls = r.r(c.game_cls_t);
+    let g = r.r(c.game_t);
+    let gst = r.r(c.state_t);
+    let fief = r.r(fh.get_fief.1);
+    let city = r.r(fh.fief_city.1);
+    let const_o = r.r(fh.const_cls.1);
+    let hd_fn = r.r(fh.const_has_dlc.1);
+    let gm = r.r(c.g.mode.1);
+    let prog = r.r(fh.get_progress.1);
+    let md = r.r(fh.fief_populations.1);
+    let pmap = r.r(fh.mapdata_map.1);
+    let proxy = r.r(c.lobby_players.1);
+    let parr = r.r(c.proxy_array.1);
+    let goal = r.r(fh.goal_t);
+    let gcomp = r.r(fh.fief_goals_comp.1);
+    let rel = r.r(fh.fief_relations.1);
+    let list = r.r(c.arr_t);
+    let raw = r.r(c.arr_arr.1);
+    let n = r.r(c.i32_t);
+    let ix = r.r(c.i32_t);
+    let dlist = r.r(c.arr_t);
+    let draw = r.r(c.arr_arr.1);
+    let dn = r.r(c.i32_t);
+    let dix = r.r(c.i32_t);
+    let dist = r.r(fh.district_t);
+    let slist = r.r(c.arr_t);
+    let sraw = r.r(c.arr_arr.1);
+    let sn = r.r(c.i32_t);
+    let six = r.r(c.i32_t);
+    let slot = r.r(fh.slot_t);
+    let pl = r.r(c.place.t);
+    let pd = r.r(fh.district_main_place.1);
+    let u_null = r.r(c.unit_t);
+    let ref_b = r.r(c.place.ref_bool_t);
+    let o3 = r.r(fh.obj3d_t);
+    let cb_null = r.r(fh.fief_can_build.1);
+    let sinf = r.r(fh.slot_inf.1);
+    let sprops = r.r(fh.inf_props.1);
+    let sfief = r.r(fh.props_fief.1);
+    let sav = r.r(fh.fief_always_vis.1);
+    let mcls = r.r(fh.mode_cls.1);
+    let fm = r.r(fh.mode_t);
+    let win = r.r(c.win_t);
+    let fcw = r.r(fh.mode_window.1);
+    let wrt = r.r(c.win_root.1);
+    let root_obj = r.r(c.obj_t);
+    let fcd_c = r.r(fh.fcd_cls.1);
+    let cd = r.r(fh.fcd_t);
+    let tip_fn = r.r(fh.fcd_tip_fn.1);
+    let tip_obj = r.r(c.obj_t);
+    let tip_str = r.r(c.str_t);
+    let tlist = r.r(c.arr_t);
+    let traw = r.r(c.arr_arr.1);
+    let tn = r.r(c.i32_t);
+    let tix = r.r(c.i32_t);
+    let txt_c = r.r(fh.text_cls.1);
+    let tx = r.r(fh.text_t);
+
+    let mut w = J {
+        a: Asm::new(),
+        c,
+        j,
+        s: s2,
+        t: path,
+        u,
+        f: jrep,
+        d,
+        n: 0,
+    };
+    w.a.gg(j, s_open);
+    w.cat(seq);
+    w.a.gg(gcls, c.game_g);
+    w.a.fld(g, gcls, c.game_inst);
+    w.a.if_set(g, "has_game");
+    w.lit(code, "\",\"game\":false}");
+    w.a.go("write");
+    w.a.label("has_game");
+    w.a.fld(gst, g, c.g.state);
+    w.a.if_null(gst, "no_fief");
+    w.a.call(fief, fh.get_fief.0, &[gst]);
+    w.a.if_set(fief, "has_fief");
+    w.a.label("no_fief");
+    w.lit(code, "\",\"game\":true,\"hasFief\":false}");
+    w.a.go("write");
+    w.a.label("has_fief");
+    w.lit(code, "\",\"game\":true,\"hasFief\":true");
+
+    // raw city.districts length BEFORE calling city.get_districts()
+    w.a.fld(city, fief, fh.fief_city.0);
+    w.a.int(i, km1);
+    w.a.if_null(city, "raw_d_done");
+    w.a.fld(list, city, fh.city_districts);
+    w.a.if_null(list, "raw_d_done");
+    w.a.fld(i, list, c.arr_len);
+    w.a.label("raw_d_done");
+    w.lit(code, ",\"rawDistrictsLen\":");
+    w.val(i);
+
+    // hasDlc via $Const.hasDLC($Const.WTF)
+    w.a.op(Opcode::Bool {
+        dst: b,
+        value: ValBool(false),
+    });
+    w.a.gg(const_o, fh.const_cls.0);
+    w.a.if_null(const_o, "dlc_done");
+    w.a.fld(hd_fn, const_o, fh.const_has_dlc.0);
+    w.a.if_null(hd_fn, "dlc_done");
+    w.a.fld(s, const_o, fh.const_wtf);
+    w.a.op(Opcode::CallClosure {
+        dst: b,
+        fun: hd_fn,
+        args: vec![s],
+    });
+    w.a.label("dlc_done");
+    w.lit(code, ",\"hasDlc\":");
+    w.val(b);
+
+    w.kv(code, "level", fief, fh.fief_level, i);
+    w.lit(code, ",\"isAvailable\":");
+    w.a.call(b, fh.fief_is_avail, &[fief]);
+    w.val(b);
+
+    w.a.call(gm, fh.fief_get_mode, &[fief]);
+    w.a.op(Opcode::Bool {
+        dst: b,
+        value: ValBool(false),
+    });
+    w.a.if_null(gm, "infief_done");
+    w.a.op(Opcode::Bool {
+        dst: b,
+        value: ValBool(true),
+    });
+    w.a.label("infief_done");
+    w.lit(code, ",\"inFief\":");
+    w.val(b);
+
+    w.a.int(i, km1);
+    w.a.fld(list, fief, fh.fief_being_built);
+    w.a.if_null(list, "bb_done");
+    w.a.fld(i, list, c.arr_len);
+    w.a.label("bb_done");
+    w.lit(code, ",\"beingBuilt\":");
+    w.val(i);
+
+    w.lit(code, ",\"canSave\":");
+    w.a.call(b, fh.can_save, &[g]);
+    w.val(b);
+
+    w.a.int(i, km1);
+    w.a.call(prog, fh.get_progress.0, &[gst]);
+    w.a.if_null(prog, "pop_done");
+    w.a.gg(s, s_pop);
+    w.a.call(i, fh.get_counter, &[prog, s]);
+    w.a.label("pop_done");
+    w.lit(code, ",\"pop\":");
+    w.val(i);
+
+    w.a.op(Opcode::Null { dst: pmap });
+    w.a.fld(md, fief, fh.fief_populations.0);
+    w.a.if_null(md, "pmap_q");
+    w.a.fld(pmap, md, fh.mapdata_map.0);
+    w.a.label("pmap_q");
+    w.lit(code, ",\"populations\":");
+    w.obj_q(pmap);
+
+    // goals + goalsCompletion + relations
+    w.lit(code, ",\"goals\":[");
+    w.a.fld(proxy, fief, fh.fief_goals);
+    w.a.if_null(proxy, "goals_end");
+    w.a.fld(parr, proxy, c.proxy_array.0);
+    w.a.op(Opcode::SafeCast {
+        dst: list,
+        src: parr,
+    });
+    w.a.if_null(list, "goals_end");
+    w.a.fld(n, list, c.arr_len);
+    w.a.fld(raw, list, c.arr_arr.0);
+    w.a.int(ix, k0);
+    w.a.op(Opcode::Bool {
+        dst: first,
+        value: ValBool(true),
+    });
+    w.a.loop_head("g_lp");
+    w.a.jmp(
+        Opcode::JSGte {
+            a: ix,
+            b: n,
+            offset: 0,
+        },
+        "goals_end",
+    );
+    w.a.op(Opcode::GetArray {
+        dst: d,
+        array: raw,
+        index: ix,
+    });
+    w.a.op(Opcode::Incr { dst: ix });
+    w.a.if_null(d, "g_lp");
+    w.a.op(Opcode::SafeCast { dst: goal, src: d });
+    w.a.if_null(goal, "g_lp");
+    w.a.jmp(
+        Opcode::JTrue {
+            cond: first,
+            offset: 0,
+        },
+        "g_first",
+    );
+    w.lit(code, ",");
+    w.a.label("g_first");
+    w.a.op(Opcode::Bool {
+        dst: first,
+        value: ValBool(false),
+    });
+    w.lit(code, "{\"id\":");
+    w.a.fld(s, goal, fh.goal_id);
+    w.str_q(s);
+    w.kv(code, "succeed", goal, fh.goal_succeed, b);
+    w.kv(code, "failed", goal, fh.goal_failed, b);
+    w.kv(code, "hidden", goal, fh.goal_hidden, b);
+    w.lit(code, "}");
+    w.a.go("g_lp");
+    w.a.label("goals_end");
+    w.lit(code, "],\"goalsCompletion\":");
+    w.a.fld(gcomp, fief, fh.fief_goals_comp.0);
+    w.obj_q(gcomp);
+    w.lit(code, ",\"relations\":");
+    w.a.fld(rel, fief, fh.fief_relations.0);
+    w.obj_q(rel);
+
+    // districts & 3D slots (MUST run before any getTipContent())
+    w.lit(code, ",\"districts\":[");
+    w.a.if_null(city, "dists_end");
+    w.a.call(dlist, fh.city_get_districts, &[city]);
+    w.a.if_null(dlist, "dists_end");
+    w.a.fld(dn, dlist, c.arr_len);
+    w.a.fld(draw, dlist, c.arr_arr.0);
+    w.a.int(dix, k0);
+    w.a.op(Opcode::Bool {
+        dst: first,
+        value: ValBool(true),
+    });
+    w.a.loop_head("d_lp");
+    w.a.jmp(
+        Opcode::JSGte {
+            a: dix,
+            b: dn,
+            offset: 0,
+        },
+        "dists_end",
+    );
+    w.a.op(Opcode::GetArray {
+        dst: d,
+        array: draw,
+        index: dix,
+    });
+    w.a.op(Opcode::Incr { dst: dix });
+    w.a.if_null(d, "d_lp");
+    w.a.op(Opcode::SafeCast { dst: dist, src: d });
+    w.a.if_null(dist, "d_lp");
+    w.a.jmp(
+        Opcode::JTrue {
+            cond: first,
+            offset: 0,
+        },
+        "d_first",
+    );
+    w.lit(code, ",");
+    w.a.label("d_first");
+    w.a.op(Opcode::Bool {
+        dst: first,
+        value: ValBool(false),
+    });
+    w.lit(code, "{\"id\":");
+    w.a.fld(s, dist, c.pelem_id);
+    w.str_q(s);
+    // raw district.slots length BEFORE district.get_slots()
+    w.a.int(i, km1);
+    w.a.fld(list, dist, fh.district_slots);
+    w.a.if_null(list, "raw_s_done");
+    w.a.fld(i, list, c.arr_len);
+    w.a.label("raw_s_done");
+    w.lit(code, ",\"rawSlotsLen\":");
+    w.val(i);
+
+    w.a.call(slist, fh.district_get_slots, &[dist]);
+    w.a.int(i, km1);
+    w.a.if_null(slist, "slen_done");
+    w.a.fld(i, slist, c.arr_len);
+    w.a.label("slen_done");
+    w.lit(code, ",\"slotsLen\":");
+    w.val(i);
+
+    w.a.int(i, km1);
+    w.a.call(pd, fh.district_main_place.0, &[dist]);
+    w.a.if_null(pd, "mptax_done");
+    w.a.fld(i, pd, fh.pd_taxes);
+    w.a.label("mptax_done");
+    w.lit(code, ",\"mainPlaceTaxes\":");
+    w.val(i);
+
+    w.lit(code, ",\"slots\":[");
+    w.a.if_null(slist, "slots_end");
+    w.a.fld(sn, slist, c.arr_len);
+    w.a.fld(sraw, slist, c.arr_arr.0);
+    w.a.int(six, k0);
+    w.a.op(Opcode::Bool {
+        dst: first_s,
+        value: ValBool(true),
+    });
+    w.a.loop_head("s_lp");
+    w.a.jmp(
+        Opcode::JSGte {
+            a: six,
+            b: sn,
+            offset: 0,
+        },
+        "slots_end",
+    );
+    w.a.op(Opcode::GetArray {
+        dst: d,
+        array: sraw,
+        index: six,
+    });
+    w.a.op(Opcode::Incr { dst: six });
+    w.a.if_null(d, "s_lp");
+    w.a.op(Opcode::SafeCast { dst: slot, src: d });
+    w.a.if_null(slot, "s_lp");
+    w.a.jmp(
+        Opcode::JTrue {
+            cond: first_s,
+            offset: 0,
+        },
+        "s_first",
+    );
+    w.lit(code, ",");
+    w.a.label("s_first");
+    w.a.op(Opcode::Bool {
+        dst: first_s,
+        value: ValBool(false),
+    });
+    w.lit(code, "{\"id\":");
+    w.a.fld(s, slot, c.pelem_id);
+    w.str_q(s);
+
+    w.a.fld(pl, slot, fh.slot_place);
+    w.a.gg(s, s_empty);
+    w.a.if_null(pl, "spid_done");
+    w.a.fld(s, pl, c.place.id);
+    w.a.if_set(s, "spid_done");
+    w.a.gg(s, s_empty);
+    w.a.label("spid_done");
+    w.lit(code, ",\"fiefPlaceId\":");
+    w.str_q(s);
+
+    // hasPlaceData & taxes via fief.getData(null, slot.fiefPlace, &false)
+    w.a.op(Opcode::Bool {
+        dst: b,
+        value: ValBool(false),
+    });
+    w.a.int(i, km1);
+    w.a.if_null(pl, "spd_done");
+    w.a.op(Opcode::Null { dst: u_null });
+    w.a.op(Opcode::Ref { dst: ref_b, src: b });
+    w.a.call(d, fh.fief_get_data, &[fief, u_null, pl, ref_b]);
+    w.a.if_null(d, "spd_done");
+    w.a.op(Opcode::SafeCast { dst: pd, src: d });
+    w.a.if_null(pd, "spd_done");
+    w.a.op(Opcode::Bool {
+        dst: b,
+        value: ValBool(true),
+    });
+    w.a.fld(i, pd, fh.pd_taxes);
+    w.a.label("spd_done");
+    w.lit(code, ",\"hasPlaceData\":");
+    w.val(b);
+    w.lit(code, ",\"taxes\":");
+    w.val(i);
+
+    // hasSlotObj & slotObjChildren
+    w.a.op(Opcode::Bool {
+        dst: b,
+        value: ValBool(false),
+    });
+    w.a.int(i, km1);
+    w.a.fld(o3, slot, fh.slot_obj);
+    w.a.if_null(o3, "sobj_done");
+    w.a.op(Opcode::Bool {
+        dst: b,
+        value: ValBool(true),
+    });
+    w.a.fld(list, o3, fh.obj3d_children);
+    w.a.if_null(list, "sobj_done");
+    w.a.fld(i, list, c.arr_len);
+    w.a.label("sobj_done");
+    w.lit(code, ",\"hasSlotObj\":");
+    w.val(b);
+    w.lit(code, ",\"slotObjChildren\":");
+    w.val(i);
+
+    // hasPlaceObj
+    w.a.op(Opcode::Bool {
+        dst: b,
+        value: ValBool(false),
+    });
+    w.a.if_null(pl, "pobj_done");
+    w.a.fld(o3, pl, fh.place_obj);
+    w.a.if_null(o3, "pobj_done");
+    w.a.op(Opcode::Bool {
+        dst: b,
+        value: ValBool(true),
+    });
+    w.a.label("pobj_done");
+    w.lit(code, ",\"hasPlaceObj\":");
+    w.val(b);
+
+    // canBuild(slot, null)
+    w.a.op(Opcode::Null { dst: cb_null });
+    w.a.call(b, fh.fief_can_build.0, &[fief, slot, cb_null]);
+    w.lit(code, ",\"canBuild\":");
+    w.val(b);
+
+    // alwaysVisible (slot.inf.props.fief.alwaysVisible)
+    w.a.op(Opcode::Bool {
+        dst: b,
+        value: ValBool(false),
+    });
+    w.a.fld(sinf, slot, fh.slot_inf.0);
+    w.a.if_null(sinf, "av_done");
+    w.a.fld(sprops, sinf, fh.inf_props.0);
+    w.a.if_null(sprops, "av_done");
+    w.a.fld(sfief, sprops, fh.props_fief.0);
+    w.a.if_null(sfief, "av_done");
+    w.a.fld(sav, sfief, fh.fief_always_vis.0);
+    w.a.if_null(sav, "av_done");
+    w.a.op(Opcode::SafeCast { dst: b, src: sav });
+    w.a.label("av_done");
+    w.lit(code, ",\"alwaysVisible\":");
+    w.val(b);
+    w.lit(code, "}");
+    w.a.go("s_lp");
+    w.a.label("slots_end");
+    w.lit(code, "]}");
+    w.a.go("d_lp");
+    w.a.label("dists_end");
+    w.lit(code, "]");
+
+    // Top-bar tooltips (FiefCityWorld)
+    w.lit(code, ",\"counters\":[");
+    w.a.op(Opcode::Null { dst: fcw });
+    w.a.if_null(gm, "fcw_find");
+    w.a.gg(mcls, fh.mode_cls.0);
+    w.a.call(b, c.base_check, &[mcls, gm]);
+    w.a.if_false(b, "fcw_find");
+    w.a.op(Opcode::UnsafeCast { dst: fm, src: gm });
+    w.a.fld(fcw, fm, fh.mode_window.0);
+    w.a.if_set(fcw, "fcw_got");
+    w.a.label("fcw_find");
+    w.a.op(Opcode::Type {
+        dst: ty,
+        ty: fh.mode_window.1,
+    });
+    w.a.call(win, find, &[ty]);
+    w.a.if_null(win, "cnt_end");
+    w.a.op(Opcode::SafeCast { dst: fcw, src: win });
+    w.a.if_null(fcw, "cnt_end");
+    w.a.label("fcw_got");
+    w.a.fld(wrt, fcw, c.win_root.0);
+    w.a.if_null(wrt, "fcw_self");
+    w.a.op(Opcode::Mov {
+        dst: root_obj,
+        src: wrt,
+    });
+    w.a.go("fcw_walk");
+    w.a.label("fcw_self");
+    w.a.op(Opcode::Mov {
+        dst: root_obj,
+        src: fcw,
+    });
+    w.a.label("fcw_walk");
+    w.a.op(Opcode::Type {
+        dst: ty,
+        ty: c.dyn_t,
+    });
+    w.a.int(kk, k0);
+    w.a.call(raw, fh.alloc_array, &[ty, kk]);
+    w.a.call(list, fh.arr_alloc, &[raw]);
+    w.a.gg(fcd_c, fh.fcd_cls.0);
+    w.a.call(void, collect, &[root_obj, fcd_c, list]);
+    w.a.fld(n, list, c.arr_len);
+    w.a.fld(raw, list, c.arr_arr.0);
+    w.a.int(ix, k0);
+    w.a.op(Opcode::Bool {
+        dst: first,
+        value: ValBool(true),
+    });
+    w.a.loop_head("c_lp");
+    w.a.jmp(
+        Opcode::JSGte {
+            a: ix,
+            b: n,
+            offset: 0,
+        },
+        "cnt_end",
+    );
+    w.a.op(Opcode::GetArray {
+        dst: d,
+        array: raw,
+        index: ix,
+    });
+    w.a.op(Opcode::Incr { dst: ix });
+    w.a.if_null(d, "c_lp");
+    w.a.op(Opcode::SafeCast { dst: cd, src: d });
+    w.a.if_null(cd, "c_lp");
+    w.a.fld(b, cd, fh.fcd_from_log);
+    w.a.jmp(Opcode::JTrue { cond: b, offset: 0 }, "c_lp");
+    w.a.jmp(
+        Opcode::JTrue {
+            cond: first,
+            offset: 0,
+        },
+        "c_first",
+    );
+    w.lit(code, ",");
+    w.a.label("c_first");
+    w.a.op(Opcode::Bool {
+        dst: first,
+        value: ValBool(false),
+    });
+    w.lit(code, "{\"cid\":");
+    w.a.fld(s, cd, fh.fcd_cid);
+    w.str_q(s);
+    w.kv(code, "value", cd, fh.fcd_value, i);
+    w.kv(code, "needs", cd, fh.fcd_needs, i);
+    w.lit(code, ",\"valueText\":");
+    w.a.call(s, fh.fcd_val_text, &[cd]);
+    w.str_q(s);
+
+    // tip: invoke getTipContent() -> collect h2d.Text in order -> join with " | "
+    w.a.gg(tip_str, s_empty);
+    w.a.fld(tip_fn, cd, fh.fcd_tip_fn.0);
+    w.a.if_null(tip_fn, "tip_done");
+    w.a.op(Opcode::CallClosure {
+        dst: tip_obj,
+        fun: tip_fn,
+        args: vec![],
+    });
+    w.a.if_null(tip_obj, "tip_done");
+    w.a.op(Opcode::Type {
+        dst: ty,
+        ty: c.dyn_t,
+    });
+    w.a.int(kk, k0);
+    w.a.call(traw, fh.alloc_array, &[ty, kk]);
+    w.a.call(tlist, fh.arr_alloc, &[traw]);
+    w.a.gg(txt_c, fh.text_cls.0);
+    w.a.call(void, collect, &[tip_obj, txt_c, tlist]);
+    w.a.fld(tn, tlist, c.arr_len);
+    w.a.fld(traw, tlist, c.arr_arr.0);
+    w.a.int(tix, k0);
+    w.a.op(Opcode::Bool {
+        dst: first_t,
+        value: ValBool(true),
+    });
+    w.a.loop_head("t_lp");
+    w.a.jmp(
+        Opcode::JSGte {
+            a: tix,
+            b: tn,
+            offset: 0,
+        },
+        "tip_done",
+    );
+    w.a.op(Opcode::GetArray {
+        dst: d,
+        array: traw,
+        index: tix,
+    });
+    w.a.op(Opcode::Incr { dst: tix });
+    w.a.if_null(d, "t_lp");
+    w.a.op(Opcode::SafeCast { dst: tx, src: d });
+    w.a.if_null(tx, "t_lp");
+    w.a.fld(s, tx, fh.text_field);
+    w.a.if_null(s, "t_lp");
+    w.a.fld(i, s, c.str_len);
+    w.a.int(kk, k0);
+    w.a.jmp(
+        Opcode::JSLte {
+            a: i,
+            b: kk,
+            offset: 0,
+        },
+        "t_lp",
+    );
+    w.a.jmp(
+        Opcode::JTrue {
+            cond: first_t,
+            offset: 0,
+        },
+        "t_first",
+    );
+    w.a.gg(s2, s_sep);
+    w.a.call(tip_str, c.add, &[tip_str, s2]);
+    w.a.label("t_first");
+    w.a.op(Opcode::Bool {
+        dst: first_t,
+        value: ValBool(false),
+    });
+    w.a.call(tip_str, c.add, &[tip_str, s]);
+    w.a.go("t_lp");
+    w.a.label("tip_done");
+    w.lit(code, ",\"tip\":");
+    w.str_q(tip_str);
+    w.lit(code, "}");
+    w.a.go("c_lp");
+    w.a.label("cnt_end");
+    w.lit(code, "]}");
+
+    let mut a = w.a;
+    a.label("write");
+    a.gg(s, s_fief_json);
+    a.call(path, c.add, &[dir, s]);
+    a.call(void, c.save_content, &[path, j]);
+    a.op(Opcode::Ret { ret: void });
+    push_fn(
+        code,
+        vec![c.str_t, c.str_t],
+        c.void_t,
+        r.0,
+        a.finish(),
+        c.dbg,
+    )
+}
+
+fn build(
+    code: &mut Bytecode,
+    c: &Ctx,
+    find: RefFun,
+    fief_find: RefFun,
+    fief_dump: RefFun,
+) -> Result<RefFun> {
     let st_g = add_global(code, c.i32_t);
     let tick_g = add_global(code, c.i32_t);
     let dir_g = add_global(code, c.str_t);
@@ -2098,7 +3225,7 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
         )?
     };
     let k = |code: &mut Bytecode, v: i32| int_const(code, v);
-    let (k0, k1, k2, k3, k4, k5, k6, k7, k8, k9) = (
+    let (k0, k1, k2, k3, k4, k5, k6, k7, k8, k9, k10) = (
         k(code, 0),
         k(code, 1),
         k(code, 2),
@@ -2109,6 +3236,7 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
         k(code, 7),
         k(code, 8),
         k(code, 9),
+        k(code, 10),
     );
     let s_k = super::asm::string_ref(code, "k");
     let k_start_choice = super::asm::string_ref(code, "startChoice");
@@ -2185,6 +3313,20 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
     let s_noelem = gs("noelem");
     let s_hostlog = gs("harness: host save ");
     let s_ok = gs("ok");
+    let s_ok_sp = gs("ok ");
+    let s_fiefdump = gs("fiefdump");
+    let s_fiefbuild = gs("fiefbuild ");
+    let s_fieftax = gs("fieftax ");
+    let s_fiefprod = gs("fiefprod ");
+    let s_fiefleave = gs("fiefleave");
+    let s_err_nowin = gs("err:nowin");
+    let s_err_nogame = gs("err:nogame");
+    let s_err_args = gs("err:args");
+    let s_err_nodist = gs("err:nodistrict");
+    let s_err_noslot = gs("err:noslot");
+    let s_err_novalid = gs("err:novalid");
+    let s_err_noentry = gs("err:noentry");
+    let s_err_nomain = gs("err:nomain");
     let s_dispatched = gs("dispatched");
     let s_unknown = gs("unknown");
     let s_nogame = gs("nogame");
@@ -2408,6 +3550,22 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
         r.r(c.shield.value.1),
         r.r(c.shield.get_guard.1),
         r.r(c.shield.stats.1),
+    );
+    let (ffief, fcity, fdist, fslot, fpd, ftcb, fpcb) = (
+        r.r(c.fief.get_fief.1),
+        r.r(c.fief.fief_city.1),
+        r.r(c.fief.district_t),
+        r.r(c.fief.slot_t),
+        r.r(c.fief.district_main_place.1),
+        r.r(c.fief.pd_set_taxes.1),
+        r.r(c.fief.pd_select_prod.1),
+    );
+    let (fv_ent, fv_inf, fm_cls, fm_mode, f_win) = (
+        r.r(c.fief.valid_t),
+        r.r(c.fief.valid_inf.1),
+        r.r(c.fief.mode_cls.1),
+        r.r(c.fief.mode_t),
+        r.r(c.fief.mode_window.1),
     );
 
     let mut a = Asm::new();
@@ -4580,6 +5738,368 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
     a.go("ack");
     a.label("not_snap");
 
+    // verb: fiefdump  (writes <dir>fief.json)
+    verb(&mut a, s_fiefdump, "not_fiefdump", None);
+    a.call(void, fief_dump, &[seq, dir]);
+    a.gg(res, s_ok);
+    a.go("ack");
+    a.label("not_fiefdump");
+
+    // verb: fiefleave  (FiefCityWorld.leave(): deselect district or leave FiefMode)
+    verb(&mut a, s_fiefleave, "not_fiefleave", None);
+    a.gg(res, s_err_nowin);
+    a.op(Opcode::Type {
+        dst: ty,
+        ty: c.fief.mode_window.1,
+    });
+    a.call(win, find, &[ty]);
+    a.if_null(win, "fl_mode");
+    a.op(Opcode::SafeCast {
+        dst: f_win,
+        src: win,
+    });
+    a.if_set(f_win, "fl_run");
+    a.label("fl_mode");
+    a.gg(gcls, c.game_g);
+    a.fld(g, gcls, c.game_inst);
+    a.if_null(g, "ack");
+    a.fld(gst, g, c.g.state);
+    a.if_null(gst, "ack");
+    a.call(ffief, c.fief.get_fief.0, &[gst]);
+    a.if_null(ffief, "ack");
+    a.call(mode, c.fief.fief_get_mode, &[ffief]);
+    a.if_null(mode, "ack");
+    a.gg(fm_cls, c.fief.mode_cls.0);
+    a.call(b, c.base_check, &[fm_cls, mode]);
+    a.if_false(b, "ack");
+    a.op(Opcode::UnsafeCast {
+        dst: fm_mode,
+        src: mode,
+    });
+    a.fld(f_win, fm_mode, c.fief.mode_window.0);
+    a.if_null(f_win, "ack");
+    a.label("fl_run");
+    a.call(void, c.fief.win_leave, &[f_win]);
+    a.gg(res, s_ok);
+    a.go("ack");
+    a.label("not_fiefleave");
+
+    // verb: fiefbuild <d> <s> [idx]  (slot.getValidPlaces()[idx] -> slot.buildPlace)
+    verb(&mut a, s_fiefbuild, "not_fiefbuild", Some(k10));
+    a.gg(res, s_err_args);
+    a.gg(s2, s_sp);
+    a.call(i, c.index_of, &[s, s2, ni]);
+    a.int(kk, k1);
+    a.jmp(
+        Opcode::JSLt {
+            a: i,
+            b: kk,
+            offset: 0,
+        },
+        "ack",
+    );
+    a.int(kk, k0);
+    a.op(Opcode::ToDyn { dst: ni, src: i });
+    a.call(aid, c.substr, &[s, kk, ni]);
+    a.op(Opcode::Null { dst: ni });
+    a.op(Opcode::Incr { dst: i });
+    a.call(s, c.substr, &[s, i, ni]);
+    // s = "<s>" or "<s> <idx>"
+    a.int(cnt, k0);
+    a.gg(s2, s_sp);
+    a.call(i, c.index_of, &[s, s2, ni]);
+    a.int(kk, k0);
+    a.jmp(
+        Opcode::JSLt {
+            a: i,
+            b: kk,
+            offset: 0,
+        },
+        "fb_no_idx",
+    );
+    a.int(kk, k1);
+    a.jmp(
+        Opcode::JSLt {
+            a: i,
+            b: kk,
+            offset: 0,
+        },
+        "ack",
+    );
+    a.int(kk, k0);
+    a.op(Opcode::ToDyn { dst: ni, src: i });
+    a.call(eid, c.substr, &[s, kk, ni]);
+    a.op(Opcode::Null { dst: ni });
+    a.op(Opcode::Incr { dst: i });
+    a.call(s2, c.substr, &[s, i, ni]);
+    a.call(ni, c.parse_int, &[s2]);
+    a.if_null(ni, "ack");
+    a.op(Opcode::SafeCast { dst: cnt, src: ni });
+    a.op(Opcode::Null { dst: ni });
+    a.int(kk, k0);
+    a.jmp(
+        Opcode::JSLt {
+            a: cnt,
+            b: kk,
+            offset: 0,
+        },
+        "ack",
+    );
+    a.go("fb_run");
+    a.label("fb_no_idx");
+    a.fld(i, s, c.str_len);
+    a.int(kk, k1);
+    a.jmp(
+        Opcode::JSLt {
+            a: i,
+            b: kk,
+            offset: 0,
+        },
+        "ack",
+    );
+    a.op(Opcode::Mov { dst: eid, src: s });
+    a.label("fb_run");
+    a.gg(res, s_err_nogame);
+    a.gg(gcls, c.game_g);
+    a.fld(g, gcls, c.game_inst);
+    a.if_null(g, "ack");
+    a.fld(gst, g, c.g.state);
+    a.if_null(gst, "ack");
+    a.call(ffief, c.fief.get_fief.0, &[gst]);
+    a.if_null(ffief, "ack");
+    a.fld(fcity, ffief, c.fief.fief_city.0);
+    a.if_null(fcity, "ack");
+    a.gg(res, s_err_nodist);
+    a.call(list, c.fief.city_get_districts, &[fcity]);
+    a.call(pe, fief_find, &[list, aid]);
+    a.if_null(pe, "ack");
+    a.op(Opcode::SafeCast {
+        dst: fdist,
+        src: pe,
+    });
+    a.if_null(fdist, "ack");
+    a.gg(res, s_err_noslot);
+    a.call(list, c.fief.district_get_slots, &[fdist]);
+    a.call(pe, fief_find, &[list, eid]);
+    a.if_null(pe, "ack");
+    a.op(Opcode::SafeCast {
+        dst: fslot,
+        src: pe,
+    });
+    a.if_null(fslot, "ack");
+    a.gg(res, s_err_novalid);
+    a.call(list, c.fief.slot_valid_places, &[fslot]);
+    a.if_null(list, "ack");
+    a.fld(n, list, c.arr_len);
+    a.jmp(
+        Opcode::JSGte {
+            a: cnt,
+            b: n,
+            offset: 0,
+        },
+        "ack",
+    );
+    a.fld(arr, list, c.arr_arr.0);
+    a.op(Opcode::GetArray {
+        dst: d,
+        array: arr,
+        index: cnt,
+    });
+    a.gg(res, s_err_noentry);
+    a.if_null(d, "ack");
+    a.op(Opcode::ToVirtual {
+        dst: fv_ent,
+        src: d,
+    });
+    a.if_null(fv_ent, "ack");
+    a.fld(fv_inf, fv_ent, c.fief.valid_inf.0);
+    a.if_null(fv_inf, "ack");
+    a.fld(s, fv_inf, c.fief.valid_inf_id);
+    a.if_null(s, "ack");
+    a.fld(s2, fv_ent, c.fief.valid_src);
+    a.call(void, c.fief.slot_build_place, &[fslot, s, s2]);
+    a.gg(s2, s_ok_sp);
+    a.call(res, c.add, &[s2, s]);
+    a.go("ack");
+    a.label("not_fiefbuild");
+
+    // verb: fieftax <d> <val>  (clamp to [0, getMaxTaxes()], setTaxes(val, null), updateEffects())
+    verb(&mut a, s_fieftax, "not_fieftax", Some(k8));
+    a.gg(res, s_err_args);
+    a.gg(s2, s_sp);
+    a.call(i, c.index_of, &[s, s2, ni]);
+    a.int(kk, k1);
+    a.jmp(
+        Opcode::JSLt {
+            a: i,
+            b: kk,
+            offset: 0,
+        },
+        "ack",
+    );
+    a.int(kk, k0);
+    a.op(Opcode::ToDyn { dst: ni, src: i });
+    a.call(aid, c.substr, &[s, kk, ni]);
+    a.op(Opcode::Null { dst: ni });
+    a.op(Opcode::Incr { dst: i });
+    a.call(s2, c.substr, &[s, i, ni]);
+    a.call(ni, c.parse_int, &[s2]);
+    a.if_null(ni, "ack");
+    a.op(Opcode::SafeCast { dst: cnt, src: ni });
+    a.op(Opcode::Null { dst: ni });
+    a.gg(res, s_err_nogame);
+    a.gg(gcls, c.game_g);
+    a.fld(g, gcls, c.game_inst);
+    a.if_null(g, "ack");
+    a.fld(gst, g, c.g.state);
+    a.if_null(gst, "ack");
+    a.call(ffief, c.fief.get_fief.0, &[gst]);
+    a.if_null(ffief, "ack");
+    a.fld(fcity, ffief, c.fief.fief_city.0);
+    a.if_null(fcity, "ack");
+    a.gg(res, s_err_nodist);
+    a.call(list, c.fief.city_get_districts, &[fcity]);
+    a.call(pe, fief_find, &[list, aid]);
+    a.if_null(pe, "ack");
+    a.op(Opcode::SafeCast {
+        dst: fdist,
+        src: pe,
+    });
+    a.if_null(fdist, "ack");
+    a.gg(res, s_err_nomain);
+    a.call(fpd, c.fief.district_main_place.0, &[fdist]);
+    a.if_null(fpd, "ack");
+    a.call(n, c.fief.pd_max_taxes, &[fpd]);
+    a.jmp(
+        Opcode::JSLte {
+            a: cnt,
+            b: n,
+            offset: 0,
+        },
+        "ft_min",
+    );
+    a.op(Opcode::Mov { dst: cnt, src: n });
+    a.label("ft_min");
+    a.int(kk, k0);
+    a.jmp(
+        Opcode::JSGte {
+            a: cnt,
+            b: kk,
+            offset: 0,
+        },
+        "ft_set",
+    );
+    a.int(cnt, k0);
+    a.label("ft_set");
+    a.op(Opcode::Null { dst: ftcb });
+    a.call(void, c.fief.pd_set_taxes.0, &[fpd, cnt, ftcb]);
+    a.call(void, c.fief.fief_update_effects, &[ffief]);
+    a.op(Opcode::ToDyn { dst: d, src: cnt });
+    a.call(s, c.std_string, &[d]);
+    a.gg(s2, s_ok_sp);
+    a.call(res, c.add, &[s2, s]);
+    a.go("ack");
+    a.label("not_fieftax");
+
+    // verb: fiefprod <d> <s> <itemId>  (pd.selectProdItem(itemId, 0, null), fief.updateEffects())
+    verb(&mut a, s_fiefprod, "not_fiefprod", Some(k9));
+    a.gg(res, s_err_args);
+    a.gg(s2, s_sp);
+    a.call(i, c.index_of, &[s, s2, ni]);
+    a.int(kk, k1);
+    a.jmp(
+        Opcode::JSLt {
+            a: i,
+            b: kk,
+            offset: 0,
+        },
+        "ack",
+    );
+    a.int(kk, k0);
+    a.op(Opcode::ToDyn { dst: ni, src: i });
+    a.call(aid, c.substr, &[s, kk, ni]);
+    a.op(Opcode::Null { dst: ni });
+    a.op(Opcode::Incr { dst: i });
+    a.call(s, c.substr, &[s, i, ni]);
+    // s = "<s> <itemId>"
+    a.gg(s2, s_sp);
+    a.call(i, c.index_of, &[s, s2, ni]);
+    a.int(kk, k1);
+    a.jmp(
+        Opcode::JSLt {
+            a: i,
+            b: kk,
+            offset: 0,
+        },
+        "ack",
+    );
+    a.int(kk, k0);
+    a.op(Opcode::ToDyn { dst: ni, src: i });
+    a.call(eid, c.substr, &[s, kk, ni]);
+    a.op(Opcode::Null { dst: ni });
+    a.op(Opcode::Incr { dst: i });
+    a.call(s2, c.substr, &[s, i, ni]);
+    a.fld(i, s2, c.str_len);
+    a.int(kk, k1);
+    a.jmp(
+        Opcode::JSLt {
+            a: i,
+            b: kk,
+            offset: 0,
+        },
+        "ack",
+    );
+    a.gg(res, s_err_nogame);
+    a.gg(gcls, c.game_g);
+    a.fld(g, gcls, c.game_inst);
+    a.if_null(g, "ack");
+    a.fld(gst, g, c.g.state);
+    a.if_null(gst, "ack");
+    a.call(ffief, c.fief.get_fief.0, &[gst]);
+    a.if_null(ffief, "ack");
+    a.fld(fcity, ffief, c.fief.fief_city.0);
+    a.if_null(fcity, "ack");
+    a.gg(res, s_err_nodist);
+    a.call(list, c.fief.city_get_districts, &[fcity]);
+    a.call(pe, fief_find, &[list, aid]);
+    a.if_null(pe, "ack");
+    a.op(Opcode::SafeCast {
+        dst: fdist,
+        src: pe,
+    });
+    a.if_null(fdist, "ack");
+    a.gg(res, s_err_noslot);
+    a.call(list, c.fief.district_get_slots, &[fdist]);
+    a.call(pe, fief_find, &[list, eid]);
+    a.if_null(pe, "ack");
+    a.op(Opcode::SafeCast {
+        dst: fslot,
+        src: pe,
+    });
+    a.if_null(fslot, "ack");
+    a.gg(res, s_err_noentry);
+    a.fld(pl, fslot, c.fief.slot_place);
+    a.if_null(pl, "ack");
+    a.op(Opcode::Null { dst: unit });
+    a.op(Opcode::Bool {
+        dst: b,
+        value: ValBool(false),
+    });
+    a.op(Opcode::Ref { dst: plref, src: b });
+    a.call(d, c.fief.fief_get_data, &[ffief, unit, pl, plref]);
+    a.gg(res, s_err_nomain);
+    a.if_null(d, "ack");
+    a.op(Opcode::SafeCast { dst: fpd, src: d });
+    a.if_null(fpd, "ack");
+    a.int(cnt, k0);
+    a.op(Opcode::Null { dst: fpcb });
+    a.call(void, c.fief.pd_select_prod.0, &[fpd, s2, cnt, fpcb]);
+    a.call(void, c.fief.fief_update_effects, &[ffief]);
+    a.gg(s, s_ok_sp);
+    a.call(res, c.add, &[s, s2]);
+    a.go("ack");
+    a.label("not_fiefprod");
+
     // verb: dump
     verb(&mut a, s_dump, "ack", None);
     a.gg(j, s_open);
@@ -5573,7 +7093,10 @@ fn build(code: &mut Bytecode, c: &Ctx, find: RefFun) -> Result<RefFun> {
 fn apply(code: &mut Bytecode, c: Ctx) -> Result<()> {
     let uid = build_uid(code, &c)?;
     let find = build_find(code, &c)?;
-    let tick = build(code, &c, find)?;
+    let collect = build_collect(code, &c)?;
+    let fief_find = build_fief_find(code, &c)?;
+    let fief_dump = build_fiefdump(code, &c, find, collect)?;
+    let tick = build(code, &c, find, fief_find, fief_dump)?;
     let (gu_fi, at, me) = c.get_user;
     insert_ops(
         &mut code.functions[gu_fi],
@@ -5687,19 +7210,37 @@ mod tests {
         }
     }
 
-    #[test]
-    fn patches_installed_game() {
-        let Some(image) = game() else { return };
-        let orig = read(&image);
+    fn check_harness_image(image: &[u8]) {
+        let orig = read(image);
         let p = plan(&orig).expect("plan");
         let (ml, (gu, at, _)) = (p.main_loop_fi, p.get_user);
-        let mut code = read(&image);
+        let mut code = read(image);
         patch_harness(&mut code);
         let back = read(&write(&code));
         let n = back.functions.len();
-        let [uid, find, cam, cb, ecb, tick] =
-            [n - 6, n - 5, n - 4, n - 3, n - 2, n - 1].map(|i| &back.functions[i]);
-        for (f, traps) in [(uid, 0), (find, 0), (cam, 1), (cb, 0), (ecb, 0), (tick, 2)] {
+        let [uid, find, collect, fief_find, fief_dump, cam, cb, ecb, tick] = [
+            n - 9,
+            n - 8,
+            n - 7,
+            n - 6,
+            n - 5,
+            n - 4,
+            n - 3,
+            n - 2,
+            n - 1,
+        ]
+        .map(|i| &back.functions[i]);
+        for (f, traps) in [
+            (uid, 0),
+            (find, 0),
+            (collect, 0),
+            (fief_find, 0),
+            (fief_dump, 0),
+            (cam, 1),
+            (cb, 0),
+            (ecb, 0),
+            (tick, 2),
+        ] {
             check_flow(f);
             check_types(&back, f, 0..f.ops.len());
             assert_eq!(traps_ok(f), traps);
@@ -5708,6 +7249,11 @@ mod tests {
             .ops
             .iter()
             .any(|o| matches!(o, Opcode::Call0 { fun, .. } if *fun == cam.findex)));
+        assert!(tick
+            .ops
+            .iter()
+            .any(|o| matches!(o, Opcode::Call2 { fun, .. } if *fun == fief_dump.findex)));
+        assert!(crate::jit_names::offending(&back).is_empty());
         let (a, b) = (&orig.functions[ml], &back.functions[ml]);
         assert!(matches!(b.ops[0], Opcode::Call0 { fun, .. } if fun == tick.findex));
         crate::asm::testutil::shifted(a, b, 0, 1);
@@ -5734,6 +7280,20 @@ mod tests {
             if i != ml && i != gu && i != p.steam_ach_fi {
                 assert!(crate::asm::testutil::same(x, y), "fn#{i} changed");
             }
+        }
+    }
+
+    #[test]
+    fn patches_installed_game() {
+        let Some(image) = game() else { return };
+        check_harness_image(&image);
+    }
+
+    #[test]
+    fn patches_installed_game_opengl() {
+        let path = std::path::Path::new(crate::asm::testutil::HLBOOT).with_file_name("sdlboot.dat");
+        if let Ok(image) = std::fs::read(path) {
+            check_harness_image(&image);
         }
     }
 }

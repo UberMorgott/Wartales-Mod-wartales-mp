@@ -171,11 +171,18 @@ function Send-Cmd([string]$run, [string]$i, [string]$line) {
         Start-Sleep -Milliseconds 100
     }
     $result = $a.Substring($seq.Length + 1).Trim()
-    if ($result -notin 'ok', 'dispatched') { throw "${i}: '$line' failed: $result (see shim.log)" }
-    if ($line -ne 'dump') { return $result }
-    $out = Join-Path $run ("{0}-dump-{1}.json" -f $i, $seq)
-    Copy-Item -LiteralPath (Join-Path $h 'state.json') -Destination $out
-    return (Get-Content -LiteralPath $out -Raw)
+    if ($result -ne 'ok' -and -not $result.StartsWith('ok ') -and $result -ne 'dispatched') { throw "${i}: '$line' failed: $result (see shim.log)" }
+    if ($line -eq 'dump') {
+        $out = Join-Path $run ("{0}-dump-{1}.json" -f $i, $seq)
+        Copy-Item -LiteralPath (Join-Path $h 'state.json') -Destination $out
+        return (Get-Content -LiteralPath $out -Raw)
+    }
+    if ($line -eq 'fiefdump') {
+        $out = Join-Path $run ("{0}-fiefdump-{1}.json" -f $i, $seq)
+        Copy-Item -LiteralPath (Join-Path $h 'fief.json') -Destination $out
+        return (Get-Content -LiteralPath $out -Raw)
+    }
+    return $result
 }
 
 switch ($Action) {
@@ -250,7 +257,7 @@ switch ($Action) {
                 $l = "join $code"
             }
             $r = Send-Cmd $run $i $l
-            if ($l -eq 'dump') { $r } else { Write-Host "${i}: '$l' -> $r" }
+            if ($l -in 'dump', 'fiefdump') { $r } else { Write-Host "${i}: '$l' -> $r" }
         }
     }
     'wait' {
