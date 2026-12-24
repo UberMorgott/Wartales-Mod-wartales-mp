@@ -22,7 +22,7 @@ use serde_json::{json, Map, Value};
 
 use super::lobby::{haxe_true, Lobby, Member};
 use super::modcheck::{haxe_serialize, MOD_ERROR_FIELD, MOD_FIELD, MOD_MISMATCH_VERSION};
-use super::route::{rewrite_wserver, TryRoute};
+use super::route::{normalize_resolve_args, rewrite_wserver, TryRoute};
 use super::transport::choose_transport;
 use super::*;
 use crate::conn::{pipe, ConnRef};
@@ -1929,14 +1929,14 @@ fn punch_code_carries_udp_address() {
     });
     let s = punch_server(f);
     let short = s
-        .punch_code(Some(&code::Endpoint::new([45, 154, 88, 66], 14251)))
+        .punch_code(Some((code::Endpoint::new([45, 154, 88, 66], 14251), true)))
         .expect("a punch code");
     let c = decode(&short);
     assert_eq!(c.endpoint.unwrap().addr().to_string(), "45.154.88.66:14251");
     assert_eq!(c.punch.unwrap().addr().to_string(), "45.154.88.66:8104");
     // A TCP endpoint on another IP is kept: no punch code mixes the two.
     assert!(s
-        .punch_code(Some(&code::Endpoint::new([198, 51, 100, 2], 14251)))
+        .punch_code(Some((code::Endpoint::new([198, 51, 100, 2], 14251), true)))
         .is_none());
     // No TCP endpoint at all: the default port on the UDP IP.
     let c = decode(&s.punch_code(None).unwrap());
@@ -1945,6 +1945,271 @@ fn punch_code_carries_udp_address() {
         punch_server(Arc::default()).punch_code(None).is_none(),
         "a punch code without a STUN answer"
     );
+}
+
+#[test]
+fn punch_code_ignores_unreachable_lan_tcp_but_rejects_mismatched_wan() {
+    let wan_udp = Arc::new(FakePuncher {
+        mapped: Some("45.154.88.66:8104".parse().unwrap()),
+        ..FakePuncher::default()
+    });
+    // (a) Unreachable LAN TCP + real WAN UDP -> emits punch code with WAN IP + configured TCP port.
+    let lan_ep = nat::Endpoint {
+        addr: "192.168.1.5:14251".into(),
+        ip: ip4(192, 168, 1, 5),
+        source: "LAN",
+        reachable: false,
+        ..nat::Endpoint::default()
+    };
+    let lan_srv = Server::new(Options {
+        punch: Some(wan_udp.clone()),
+        endpoint: fixed_endpoint(lan_ep.clone()),
+        public_addr: Some(Arc::new(move || Ok(lan_ep.addr.clone()))),
+        relay_port: 14251,
+        ..Options::default()
+    });
+    let short = lan_srv
+        .punch_code(Some((code::Endpoint::new([192, 168, 1, 5], 14251), false)))
+        .expect("unreachable LAN TCP must not poison WAN UDP punch code");
+    let c = decode(&short);
+    assert_eq!(c.endpoint.unwrap().addr().to_string(), "45.154.88.66:14251");
+    assert_eq!(c.punch.unwrap().addr().to_string(), "45.154.88.66:8104");
+
+    // End-to-end via lobby/makeShortCode on a LAN-only Mapper host whose
+    // resolver flips `reachable` on a second call: single snapshot must win.
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls_ep = calls.clone();
+    let m_lan = start_master(|o| {
+        let calls_ep = calls_ep.clone();
+        o.endpoint = Some(Arc::new(move || {
+            let n = calls_ep.fetch_add(1, Ordering::SeqCst);
+            Ok(nat::Endpoint {
+                addr: if n == 0 {
+                    "192.168.1.5:14251".into()
+                } else {
+                    "88.12.200.3:14251".into()
+                },
+                ip: if n == 0 {
+                    ip4(192, 168, 1, 5)
+                } else {
+                    ip4(88, 12, 200, 3)
+                },
+                source: if n == 0 { "LAN" } else { "UPnP" },
+                reachable: n != 0,
+                ..nat::Endpoint::default()
+            })
+        }));
+        o.punch = Some(wan_udp.clone());
+        o.relay_port = 14251;
+    });
+    let mut host = dial(&m_lan.addr);
+    host.login("Host", "S0011223344556677");
+    let id = host.call("lobby/create", json!({"props": {"maxPlayers": 4}}));
+    let id = id.as_str().unwrap();
+    calls.store(0, Ordering::SeqCst);
+    let issued = host.call("lobby/makeShortCode", json!({"id": id}));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "lobby/makeShortCode must snapshot addr and reachable in one resolver call"
+    );
+    let c = decode(issued["shortCode"].as_str().unwrap());
+    assert_eq!(c.endpoint.unwrap().addr().to_string(), "45.154.88.66:14251");
+    assert_eq!(c.punch.unwrap().addr().to_string(), "45.154.88.66:8104");
+
+    // (b) Reachable WAN TCP != WAN UDP -> still rejected (None), even if a
+    // second resolver call would flip `reachable` to false.
+    let wan_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let wan_calls_ep = wan_calls.clone();
+    let wan_master = start_master(|o| {
+        let wan_calls_ep = wan_calls_ep.clone();
+        o.endpoint = Some(Arc::new(move || {
+            let n = wan_calls_ep.fetch_add(1, Ordering::SeqCst);
+            Ok(nat::Endpoint {
+                addr: "88.12.200.3:14251".into(),
+                ip: ip4(88, 12, 200, 3),
+                source: "UPnP",
+                reachable: n == 0,
+                ..nat::Endpoint::default()
+            })
+        }));
+        o.punch = Some(wan_udp.clone());
+        o.relay_port = 14251;
+    });
+    let mut host_wan = dial(&wan_master.addr);
+    host_wan.login("HostWan", "S0011223344556678");
+    let wid = host_wan.call("lobby/create", json!({"props": {"maxPlayers": 4}}));
+    let wid = wid.as_str().unwrap();
+    wan_calls.store(0, Ordering::SeqCst);
+    let w_issued = host_wan.call("lobby/makeShortCode", json!({"id": wid}));
+    assert_eq!(wan_calls.load(Ordering::SeqCst), 1);
+    let wc = decode(w_issued["shortCode"].as_str().unwrap());
+    assert_eq!(wc.endpoint.unwrap().addr().to_string(), "88.12.200.3:14251");
+    assert!(
+        wc.punch.is_none(),
+        "two different reachable WAN IPs must still fall back to direct-only"
+    );
+
+    let wan_ep = nat::Endpoint {
+        addr: "88.12.200.3:14251".into(),
+        ip: ip4(88, 12, 200, 3),
+        source: "UPnP",
+        reachable: true,
+        ..nat::Endpoint::default()
+    };
+    let public_srv = Server::new(Options {
+        punch: Some(wan_udp),
+        endpoint: fixed_endpoint(wan_ep),
+        ..Options::default()
+    });
+    assert!(
+        public_srv
+            .punch_code(Some((code::Endpoint::new([88, 12, 200, 3], 14251), true)))
+            .is_none(),
+        "two different reachable WAN IPs must still be rejected"
+    );
+}
+
+#[test]
+fn resolve_short_code_normalizes_on_host_and_forward() {
+    // Choose an endpoint whose code contains both '0' and '1' so look-alikes are exercised.
+    let canonical = code::encode_endpoint(code::Endpoint::new([88, 12, 200, 3], 14250)).unwrap();
+    assert!(
+        canonical.contains('0') && canonical.contains('1'),
+        "test vector {canonical} should contain 0 and 1"
+    );
+    let formatted = format!(
+        " {} - {} - {} ",
+        &canonical[..4],
+        &canonical[4..8],
+        &canonical[8..]
+    )
+    .to_lowercase()
+    .replace('0', "o")
+    .replace('1', "l");
+    assert_eq!(code::normalize(&formatted), canonical);
+
+    // 1. Host-side lobby_resolve_short_code & lobby_info_invite normalize input.
+    let host_srv = quiet_server(None);
+    let owner = fake("Xhost", "Shost", "Host", false);
+    insert(&host_srv, lobby_of("L1D", &owner, Transport::Direct));
+    host_srv
+        .lobbies()
+        .codes
+        .insert(canonical.clone(), "L1D".into());
+
+    let remote_peer = fake("Xguest", "Sguest", "Guest", true);
+    let req = json!({"shortCode": formatted, "filters": {"version": "y1:1"}});
+    let raw = to_raw(&req);
+    let got = host_srv
+        .lobby_resolve_short_code(&req, Some(&raw), &remote_peer)
+        .unwrap()
+        .expect("remote host resolves formatted code");
+    assert_eq!(got["id"], "L1D");
+
+    // Local host pasting formatted code also resolves locally.
+    let got_local = host_srv
+        .lobby_resolve_short_code(&req, Some(&raw), &owner)
+        .unwrap()
+        .expect("local host resolves formatted code");
+    assert_eq!(got_local["id"], "L1D");
+
+    // Remote lobby/infoInvite also normalizes.
+    let inv_req = json!({"invite": formatted});
+    let got_inv = host_srv
+        .lobby_info_invite(&inv_req, &remote_peer)
+        .unwrap()
+        .expect("remote infoInvite resolves formatted code");
+    assert_eq!(got_inv["id"], "L1D");
+
+    // normalize_resolve_args preserves extra fields (filters) while normalizing shortCode.
+    let norm_raw = normalize_resolve_args(Some(&raw)).unwrap();
+    let norm_val: Value = serde_json::from_str(norm_raw.get()).unwrap();
+    assert_eq!(norm_val["shortCode"], canonical);
+    assert_eq!(norm_val["filters"], json!({"version": "y1:1"}));
+
+    // 2. Forwarded probe_route sends normalized shortCode even to a strict (older) host.
+    let ln = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = ln.local_addr().unwrap();
+    let code_for_addr = code::encode_endpoint(code::Endpoint::new(addr.ip(), addr.port())).unwrap();
+    let munged_for_addr = format!(
+        "{}-{}-{}",
+        &code_for_addr[..4],
+        &code_for_addr[4..8],
+        &code_for_addr[8..]
+    )
+    .to_lowercase()
+    .replace('0', "O")
+    .replace('1', "i");
+    let seen = Arc::new(Mutex::new(None::<Value>));
+    let seen2 = seen.clone();
+    let expected = code_for_addr.clone();
+    let mock_host = std::thread::spawn(move || {
+        let (c, _) = ln.accept().unwrap();
+        let c: ConnRef = Arc::new(c);
+        link::serve(
+            &c,
+            false,
+            |_| Ok(()),
+            move |cmd, args, _| {
+                if cmd == "lobby/resolveShortCode" {
+                    let v: Value =
+                        serde_json::from_str(args.as_ref().map_or("null", |r| r.get())).unwrap();
+                    *seen2.lock().unwrap() = Some(v.clone());
+                    // Strict exact match like an older unpatched host.
+                    if v["shortCode"] == expected {
+                        return Ok(to_raw(&json!({
+                            "id": "L99D",
+                            "owner": "Shost",
+                            "props": {"data": {}, "maxPlayers": 4},
+                            "users": []
+                        })));
+                    }
+                }
+                Ok(RawValue::NULL.to_owned())
+            },
+            |_| {},
+        );
+    });
+
+    let gm = start_master(|_| {});
+    let mut guest = dial(&gm.addr);
+    guest.login("Guest", "S0011223344556688");
+    let info = guest.call(
+        "lobby/resolveShortCode",
+        json!({"shortCode": munged_for_addr, "filters": {"beta": "f"}}),
+    );
+    assert_eq!(info["id"], "L99D");
+    let forwarded = seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("host saw forwarded call");
+    assert_eq!(forwarded["shortCode"], code_for_addr);
+    assert_eq!(forwarded["filters"], json!({"beta": "f"}));
+
+    // Checksum validation still rejects a same-length corrupted formatted input.
+    let mut bad_chars: Vec<char> = munged_for_addr.chars().collect();
+    let last_alnum = bad_chars
+        .iter()
+        .rposition(char::is_ascii_alphanumeric)
+        .unwrap();
+    bad_chars[last_alnum] = if bad_chars[last_alnum].eq_ignore_ascii_case(&'Z') {
+        'Y'
+    } else {
+        'Z'
+    };
+    let bad: String = bad_chars.into_iter().collect();
+    assert_eq!(bad.len(), munged_for_addr.len());
+    let err = guest.call_err(
+        "lobby/resolveShortCode",
+        json!({"shortCode": bad, "filters": {}}),
+    );
+    assert!(err.contains("Invalid join code"), "corrupted code: {err:?}");
+
+    drop(guest);
+    gm.srv.close();
+    let _ = mock_host.join();
 }
 
 #[test]

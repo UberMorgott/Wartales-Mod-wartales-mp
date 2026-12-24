@@ -400,7 +400,7 @@ pub fn decode_any(s: &str) -> Result<Code> {
     }
 }
 
-fn normalize(s: &str) -> String {
+pub fn normalize(s: &str) -> String {
     s.chars()
         .map(|c| {
             // Go's ToUpper maps rune to rune: ß stays ß, never "SS".

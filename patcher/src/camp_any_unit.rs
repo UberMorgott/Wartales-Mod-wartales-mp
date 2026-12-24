@@ -17,6 +17,10 @@
 //        if (u.isControllable()) { camp.sendToCamp(u); syncReserve(); }
 //   G4 Camp.removeUnit (Camp.hx:1338)
 //        if (u.isControllable()) camp.sendToReserve(u, null);
+//   G5 ui.win.tavern.TavernMenu.assignUnit
+//        In co-op (`this.game != null && this.game.get_isMulti()`), set
+//        `conds.allUnits = true` on the ChooseUnit condition object so any
+//        player can assign any party companion in the tavern. Solo stays vanilla.
 //
 // The host checks no ownership on the RPCs behind them (GridData.netMoveEntry,
 // Camp.sendToCamp / sendToReserve: State.networkAllow accepts every RPC, the
@@ -25,13 +29,16 @@
 //
 // G1 accepts all units: vanilla permits unowned tavern staff and co-op adds
 // every owned unit. TavernEntryEntity.canDrag still checks edit mode and job
-// after its super call. G2..G4 remain party-only (isPlayer). All four edits
-// keep the original registers and control flow. Battle checks are untouched.
+// after its super call. G2..G4 remain party-only (isPlayer). G5 sets
+// `conds.allUnits = true` in co-op only, leaving `customUnits`, `onEval`,
+// `isAvailable`, `getAssignReasons` and solo behavior untouched. Battle checks
+// are untouched.
 //
 // Sites are matched structurally (CampEntryEntity.canDrag, CampWindow.syncReserve's
-// tip/click closures, Camp.removeUnit); exactly one call per site and four in all
-// are required, else the pass is skipped (logged).
+// tip/click closures, Camp.removeUnit, TavernMenu.assignUnit); every site must
+// match cleanly, else the pass is skipped (logged).
 
+use super::asm::Asm;
 use super::*;
 use hlbc::types::ValBool;
 
@@ -43,10 +50,24 @@ const LABELS: [&str; 4] = [
     "Camp.removeUnit",
 ];
 
+struct TavernPlan {
+    fi: usize,
+    /// Op index of `ToVirtual` on the `conds` object right after `DynSet["trait"]`.
+    at: usize,
+    conds_reg: Reg,
+    game_t: RefType,
+    bool_t: RefType,
+    null_bool_t: RefType,
+    menu_game: RefField,
+    get_is_multi: RefFun,
+    all_units_str: RefString,
+}
+
 struct Plan {
     /// (function index, op index) per LABELS entry, in order.
     sites: Vec<(usize, usize)>,
     is_player: RefFun,
+    tavern: TavernPlan,
 }
 
 fn only_ctrl_call(f: &Function, is_ctrl: RefFun, what: &str) -> Result<usize> {
@@ -161,9 +182,79 @@ fn plan(code: &Bytecode) -> Result<Plan> {
         only_ctrl_call(remove_unit, is_ctrl, LABELS[3])?,
     );
 
+    // G5: ui.win.tavern.TavernMenu.assignUnit — conds.allUnits = true in co-op
+    let tavern_menu_t = obj_type(code, "ui.win.tavern.TavernMenu")?;
+    let game_t = obj_type(code, "Game")?;
+    let null_bool_t = prim_type(
+        code,
+        "Null<bool>",
+        |t| matches!(t, Type::Null(inner) if *inner == bool_t),
+    )?;
+    let menu_game = typed(code, tavern_menu_t, "game", game_t)?;
+    let get_is_multi = method(code, game_t, "get_isMulti")?;
+    if fun_args(code, get_is_multi) != [game_t]
+        || get_is_multi.t.as_fun(code).map(|t| t.ret) != Some(bool_t)
+    {
+        bail!(
+            "Game.get_isMulti fn@{} is not (Game) -> bool",
+            get_is_multi.findex.0
+        );
+    }
+    let trait_str = string_index(code, "trait")?;
+    let all_units_str = string_index(code, "allUnits")?;
+    let assign_unit = method(code, tavern_menu_t, "assignUnit")?;
+    let tavern_fi = fun_index(code, assign_unit.findex)?;
+    let conds_hits: Vec<(usize, Reg)> = assign_unit
+        .ops
+        .windows(3)
+        .enumerate()
+        .filter_map(|(i, w)| match w {
+            [Opcode::New { dst: o0 }, Opcode::DynSet {
+                obj: o1,
+                field,
+                src: _,
+            }, Opcode::ToVirtual { dst: virt, src: o2 }]
+                if o0 == o1 && o1 == o2 && *field == trait_str =>
+            {
+                let dyn_ok = matches!(
+                    assign_unit.regs.get(o0.0 as usize).map(|t| &code.types[t.0]),
+                    Some(Type::DynObj)
+                );
+                let virt_ok = matches!(
+                    assign_unit.regs.get(virt.0 as usize).map(|t| &code.types[t.0]),
+                    Some(Type::Virtual { fields })
+                        if fields.iter().any(|f| s(code, f.name) == "trait")
+                            && fields.iter().any(|f| s(code, f.name) == "allUnits" && f.t == null_bool_t)
+                );
+                (dyn_ok && virt_ok).then_some((i + 2, *o0))
+            }
+            _ => None,
+        })
+        .collect();
+    let [(tavern_at, conds_reg)] = conds_hits[..] else {
+        bail!(
+            "expected 1 conds DynSet[\"trait\"] -> ToVirtual in TavernMenu.assignUnit, found {}",
+            conds_hits.len()
+        );
+    };
+    if (0..assign_unit.ops.len()).any(|i| jump_targets(assign_unit, i).contains(&tavern_at)) {
+        bail!("unexpected jump to TavernMenu.assignUnit op {tavern_at}");
+    }
+
     Ok(Plan {
         sites: vec![g1, g2, g3, g4],
         is_player: player.findex,
+        tavern: TavernPlan {
+            fi: tavern_fi,
+            at: tavern_at,
+            conds_reg,
+            game_t,
+            bool_t,
+            null_bool_t,
+            menu_game,
+            get_is_multi: get_is_multi.findex,
+            all_units_str,
+        },
     })
 }
 
@@ -191,6 +282,56 @@ fn apply(code: &mut Bytecode, p: &Plan) {
             if gate == 0 { "true" } else { "isPlayer" }
         );
     }
+
+    // G5: TavernMenu.assignUnit — if (this.game != null && this.game.get_isMulti()) conds.allUnits = true;
+    let t = &p.tavern;
+    let f = &mut code.functions[t.fi];
+    let r_game = new_reg(f, t.game_t);
+    let r_multi = new_reg(f, t.bool_t);
+    let r_nb = new_reg(f, t.null_bool_t);
+    let mut a = Asm::new();
+    a.op(Opcode::GetThis {
+        dst: r_game,
+        field: t.menu_game,
+    });
+    a.jmp(
+        Opcode::JNull {
+            reg: r_game,
+            offset: 0,
+        },
+        "done",
+    );
+    a.op(Opcode::Call1 {
+        dst: r_multi,
+        fun: t.get_is_multi,
+        arg0: r_game,
+    });
+    a.jmp(
+        Opcode::JFalse {
+            cond: r_multi,
+            offset: 0,
+        },
+        "done",
+    );
+    a.op(Opcode::Bool {
+        dst: r_multi,
+        value: ValBool(true),
+    });
+    a.op(Opcode::ToDyn {
+        dst: r_nb,
+        src: r_multi,
+    });
+    a.op(Opcode::DynSet {
+        obj: t.conds_reg,
+        field: t.all_units_str,
+        src: r_nb,
+    });
+    a.label("done");
+    insert_ops(f, t.at, a.finish());
+    eprintln!(
+        "patched camp any unit fn@{} op {} (TavernMenu.assignUnit): co-op conds.allUnits = true",
+        f.findex.0, t.at
+    );
 }
 
 /// Lets any co-op player drag / assign / reserve any party unit in camp, or
@@ -207,69 +348,96 @@ mod tests {
     use super::*;
     use crate::asm::testutil::*;
 
-    /// Exactly four single-op changes. A second pass is a no-op.
+    const SDLBOOT: &str = r"D:\Steam\steamapps\common\Wartales\sdlboot.dat";
+    const TAVERN_INS_LEN: usize = 7;
+
+    /// Four single-op camp changes plus the TavernMenu.assignUnit co-op splice on
+    /// both HL and SDL images. A second pass is a no-op.
     #[test]
     fn patches_installed_game() {
-        let Some(image) = game() else { return };
-        let orig = read(&image);
-        let p = plan(&orig).expect("plan");
-        assert_eq!(p.sites.len(), 4);
-        let fis: Vec<usize> = p.sites.iter().map(|s| s.0).collect();
-        let mut code = read(&image);
-        patch_camp_any_unit(&mut code);
-        let patched = write(&code);
-        let back = read(&patched);
+        for (tag, path) in [("hlboot", HLBOOT), ("sdlboot", SDLBOOT)] {
+            let Ok(image) = std::fs::read(path) else {
+                continue;
+            };
+            let orig = read(&image);
+            let p = plan(&orig).unwrap_or_else(|e| panic!("{tag}: {e:#}"));
+            assert_eq!(p.sites.len(), 4, "{tag}");
+            let mut fis: Vec<usize> = p.sites.iter().map(|s| s.0).collect();
+            fis.push(p.tavern.fi);
+            let mut code = read(&image);
+            patch_camp_any_unit(&mut code);
+            let patched = write(&code);
+            let back = read(&patched);
 
-        assert_eq!(back.functions.len(), orig.functions.len());
-        for (i, (a, b)) in orig.functions.iter().zip(&back.functions).enumerate() {
-            let same = format!("{:?}", a.ops) == format!("{:?}", b.ops)
-                && a.regs == b.regs
-                && a.debug_info == b.debug_info;
-            assert_eq!(same, !fis.contains(&i), "function #{i} (fn@{})", a.findex.0);
-        }
-        for (gate, &(fi, at)) in p.sites.iter().enumerate() {
-            let (a, b) = (&orig.functions[fi], &back.functions[fi]);
-            assert_eq!(a.ops.len(), b.ops.len());
-            assert_eq!(a.regs, b.regs);
-            for (i, (x, y)) in a.ops.iter().zip(&b.ops).enumerate() {
-                let differs = format!("{x:?}") != format!("{y:?}");
-                assert_eq!(differs, i == at, "fn@{} op {i}", a.findex.0);
+            assert_eq!(back.functions.len(), orig.functions.len(), "{tag}");
+            for (i, (a, b)) in orig.functions.iter().zip(&back.functions).enumerate() {
+                let same_fn = format!("{:?}", a.ops) == format!("{:?}", b.ops)
+                    && a.regs == b.regs
+                    && a.debug_info == b.debug_info;
+                assert_eq!(
+                    same_fn,
+                    !fis.contains(&i),
+                    "{tag} function #{i} (fn@{})",
+                    a.findex.0
+                );
             }
-            match (&a.ops[at], &b.ops[at]) {
-                (
-                    Opcode::Call1 { dst, .. },
-                    Opcode::Bool {
-                        dst: result,
-                        value: ValBool(true),
-                    },
-                ) if gate == 0 => assert_eq!(dst, result),
-                (
-                    Opcode::Call1 {
-                        dst: d0, arg0: r0, ..
-                    },
-                    Opcode::Call1 {
-                        dst: d1,
-                        fun,
-                        arg0: r1,
-                    },
-                ) if gate != 0 => {
-                    assert_eq!((d0, r0), (d1, r1));
-                    assert_eq!(*fun, p.is_player);
+            for (gate, &(fi, at)) in p.sites.iter().enumerate() {
+                let (a, b) = (&orig.functions[fi], &back.functions[fi]);
+                assert_eq!(a.ops.len(), b.ops.len(), "{tag}");
+                assert_eq!(a.regs, b.regs, "{tag}");
+                for (i, (x, y)) in a.ops.iter().zip(&b.ops).enumerate() {
+                    let differs = format!("{x:?}") != format!("{y:?}");
+                    assert_eq!(differs, i == at, "{tag} fn@{} op {i}", a.findex.0);
                 }
-                other => panic!("unexpected site ops {other:?}"),
+                match (&a.ops[at], &b.ops[at]) {
+                    (
+                        Opcode::Call1 { dst, .. },
+                        Opcode::Bool {
+                            dst: result,
+                            value: ValBool(true),
+                        },
+                    ) if gate == 0 => assert_eq!(dst, result),
+                    (
+                        Opcode::Call1 {
+                            dst: d0, arg0: r0, ..
+                        },
+                        Opcode::Call1 {
+                            dst: d1,
+                            fun,
+                            arg0: r1,
+                        },
+                    ) if gate != 0 => {
+                        assert_eq!((d0, r0), (d1, r1));
+                        assert_eq!(*fun, p.is_player);
+                    }
+                    other => panic!("{tag} unexpected site ops {other:?}"),
+                }
             }
-        }
 
-        let mut again = read(&patched);
-        assert!(plan(&again).is_err());
-        patch_camp_any_unit(&mut again);
-        assert!(write(&again) == patched);
+            let (ta, tb) = (&orig.functions[p.tavern.fi], &back.functions[p.tavern.fi]);
+            shifted(ta, tb, p.tavern.at, TAVERN_INS_LEN);
+            check_flow(tb);
+            check_types(&back, tb, p.tavern.at..p.tavern.at + TAVERN_INS_LEN);
+            assert!(
+                unreachable_ops(tb).is_empty(),
+                "{tag} TavernMenu.assignUnit dead ops"
+            );
+            assert!(
+                crate::jit_names::offending(&back).is_empty(),
+                "{tag} jit_names offending"
+            );
+
+            let mut again = read(&patched);
+            assert!(plan(&again).is_err(), "{tag} double plan should fail");
+            patch_camp_any_unit(&mut again);
+            assert!(write(&again) == patched, "{tag} double patch mutated bytes");
+        }
     }
 
     #[test]
     fn drag_accepts_unowned_staff_and_owned_units() {
         use crate::testsim::{Sim, V};
-        for path in [HLBOOT, r"D:\Steam\steamapps\common\Wartales\sdlboot.dat"] {
+        for path in [HLBOOT, SDLBOOT] {
             let Ok(image) = std::fs::read(path) else {
                 continue;
             };
@@ -300,20 +468,91 @@ mod tests {
         }
     }
 
-    /// A missing site (here: G2 already gone) refuses the whole pass and leaves
-    /// the image as it was.
+    /// TavernMenu.assignUnit sets conds.allUnits = true in co-op and leaves it
+    /// unset in solo (or when this.game is null), on both HL and SDL images.
+    #[test]
+    fn tavern_assign_sets_all_units_in_coop_only() {
+        use crate::testsim::{Sim, V};
+        for (tag, path) in [("hlboot", HLBOOT), ("sdlboot", SDLBOOT)] {
+            let Ok(image) = std::fs::read(path) else {
+                continue;
+            };
+            let mut code = read(&image);
+            let p = plan(&code).unwrap_or_else(|e| panic!("{tag}: {e:#}"));
+            apply(&mut code, &p);
+
+            let t = &p.tavern;
+            let f = &code.functions[t.fi];
+            let fn_id = f.findex;
+            let nregs = f.regs.len();
+            let start = t.at - 2; // New { dst: conds_reg }
+            let stop = t.at + TAVERN_INS_LEN + 1; // right after ToVirtual
+            let Opcode::ToVirtual { dst: virt_reg, .. } = f.ops[t.at + TAVERN_INS_LEN] else {
+                panic!("{tag} expected shifted ToVirtual");
+            };
+            let get_is_multi = t.get_is_multi;
+
+            for (label, has_game, is_multi, want_all) in [
+                ("coop", true, true, V::B(true)),
+                ("solo", true, false, V::Null),
+                ("null_game", false, true, V::Null),
+            ] {
+                let mut sim = Sim::new(
+                    &code,
+                    code.functions.len(),
+                    move |_, fun, _| (fun == get_is_multi).then_some(V::B(is_multi)),
+                    |_, _, _| unreachable!(),
+                );
+                let game = if has_game { sim.c.obj(&[]) } else { V::Null };
+                let menu = sim.c.obj(&[(t.menu_game, game)]);
+                let mut regs = vec![V::Null; nregs];
+                regs[0] = menu;
+                regs[1] = V::S("Cook".into());
+                let pc = sim.span(fn_id, &mut regs, start, &[stop]);
+                assert_eq!(pc, stop, "{tag} {label}");
+                let conds = &regs[virt_reg.0 as usize];
+                assert_eq!(
+                    sim.c.key_get(conds, "dtrait"),
+                    V::S("Cook".into()),
+                    "{tag} {label}"
+                );
+                assert_eq!(sim.c.key_get(conds, "dallUnits"), want_all, "{tag} {label}");
+            }
+        }
+    }
+
+    /// A missing site (G2 or TavernMenu.assignUnit) refuses the whole pass and
+    /// leaves the image as it was.
     #[test]
     fn refuses_missing_site() {
         let Some(image) = game() else { return };
         let p = plan(&read(&image)).expect("plan");
-        let mut code = read(&image);
-        let (fi, at) = p.sites[1];
-        if let Opcode::Call1 { fun, .. } = &mut code.functions[fi].ops[at] {
-            *fun = p.is_player;
+        let (g2_fi, g2_at) = p.sites[1];
+        let (tav_fi, tav_at) = (p.tavern.fi, p.tavern.at);
+        let is_player = p.is_player;
+        let breakers: [Breaker; 2] = [
+            (
+                "G2 syncReserve tip",
+                Box::new(move |code: &mut Bytecode| {
+                    if let Opcode::Call1 { fun, .. } = &mut code.functions[g2_fi].ops[g2_at] {
+                        *fun = is_player;
+                    }
+                }),
+            ),
+            (
+                "G5 TavernMenu.assignUnit",
+                Box::new(move |code: &mut Bytecode| {
+                    code.functions[tav_fi].ops[tav_at] = Opcode::Nop;
+                }),
+            ),
+        ];
+        for (name, break_it) in breakers {
+            let mut code = read(&image);
+            break_it(&mut code);
+            let before = write(&code);
+            assert!(plan(&code).is_err(), "{name}");
+            patch_camp_any_unit(&mut code);
+            assert!(write(&code) == before, "{name}");
         }
-        let before = write(&code);
-        assert!(plan(&code).is_err());
-        patch_camp_any_unit(&mut code);
-        assert!(write(&code) == before);
     }
 }

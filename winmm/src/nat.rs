@@ -11,6 +11,7 @@ mod mapping;
 mod stun;
 mod upnp;
 
+pub use addr::is_public_ipv4;
 pub use mapping::{classify, Mapping, STUN_SERVERS};
 pub use stun::{binding_request, is_stun, parse_binding};
 
@@ -21,7 +22,7 @@ use std::time::{Duration, Instant};
 use anyhow::bail;
 
 use crate::{logf, Log};
-use addr::{describe_ip, is_public_ipv4};
+use addr::describe_ip;
 
 /// How long the UPnP port mapping is requested for; it is refreshed while we run.
 const MAPPING_LEASE: Duration = Duration::from_hours(2);
@@ -208,7 +209,7 @@ impl Mapper {
         }
 
         let mut stun_ip = None;
-        match stun::stun_external_ip(stun::DEFAULT_STUN) {
+        match stun::stun_external_ip(STUN_SERVERS, Duration::from_secs(5)) {
             Ok(ip) if is_public_ipv4(ip) => {
                 // Port from the UPnP mapping, address from STUN.
                 let source = if st.mapped { "UPnP+STUN" } else { "STUN" };

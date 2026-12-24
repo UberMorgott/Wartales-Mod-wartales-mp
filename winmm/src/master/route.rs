@@ -165,7 +165,7 @@ impl Server {
             .attach_link(conn, u, what, relay, probe)
             .map_err(|e| fail(&e))?;
         let r = cl
-            .call("lobby/resolveShortCode", args.map(ToOwned::to_owned))
+            .call("lobby/resolveShortCode", normalize_resolve_args(args))
             .map(|r| from_raw(r.as_deref()))
             .and_then(|v| {
                 if is_lobby_info(&v) {
@@ -294,6 +294,30 @@ impl Server {
         cl.close();
     }
 
+    /// Our endpoint as a code route together with its `reachable` flag from a
+    /// single resolver snapshot (so callers never mix `addr` and `reachable`
+    /// across cache refreshes).
+    pub(super) fn endpoint_route_with_reachability(
+        &self,
+    ) -> anyhow::Result<(code::Endpoint, bool)> {
+        let (addr, reachable) = match &self.opt.endpoint {
+            Some(f) => {
+                let ep = f().map_err(|e| anyhow!("no public address: {e:#}"))?;
+                (ep.addr, ep.reachable)
+            }
+            None => (
+                self.public_addr()
+                    .map_err(|e| anyhow!("no public address: {e:#}"))?,
+                true,
+            ),
+        };
+        let a: SocketAddr = addr.parse()?;
+        if !a.is_ipv4() {
+            bail!("public address {addr:?} is not IPv4");
+        }
+        Ok((code::Endpoint::new(a.ip(), a.port()), reachable))
+    }
+
     /// Our endpoint as a code route, if we have an IPv4 one.
     pub(super) fn endpoint_route(&self) -> anyhow::Result<code::Endpoint> {
         let addr = self
@@ -342,9 +366,11 @@ impl Server {
     }
 
     /// The host's code with its UDP address, when STUN knows it. The TCP
-    /// route is the one the endpoint resolver found (the default port on the
-    /// UDP IP when it found none); on another IP there is no punch code.
-    pub(super) fn punch_code(&self, tcp: Option<&code::Endpoint>) -> Option<String> {
+    /// route is the one the endpoint resolver found (the configured relay port
+    /// or default port on the UDP IP when it found none, or when the TCP
+    /// endpoint is an unreachable LAN fallback); on another reachable WAN IP
+    /// there is no punch code.
+    pub(super) fn punch_code(&self, tcp: Option<(code::Endpoint, bool)>) -> Option<String> {
         let pu = self.opt.punch.as_ref()?;
         let r = match pu.endpoint() {
             Ok(r) => r,
@@ -357,18 +383,32 @@ impl Server {
             }
         };
         let udp_ip = r.mapped.ip().to_canonical();
-        let mut ep = code::Endpoint::new(udp_ip, code::DEFAULT_PORT);
-        if let Some(t) = tcp {
-            if t.ip.to_canonical() != udp_ip {
-                // Two WAN addresses: the code has room for one, keep the TCP one.
-                logf!(
-                    self.opt.log,
-                    "master: join code without a punch address: UDP leaves by {udp_ip}, TCP is reached at {}",
-                    t.ip
-                );
-                return None;
-            }
+        let default_port = if self.opt.relay_port != 0 {
+            self.opt.relay_port
+        } else {
+            code::DEFAULT_PORT
+        };
+        let mut ep = code::Endpoint::new(udp_ip, default_port);
+        if let Some((t, tcp_reachable)) = tcp {
             ep.port = t.port;
+            if t.ip.to_canonical() != udp_ip {
+                if !tcp_reachable && nat::is_public_ipv4(udp_ip) {
+                    logf!(
+                        self.opt.log,
+                        "master: TCP endpoint {} is unreachable LAN; using UDP WAN {udp_ip}:{} for punch code",
+                        t.ip,
+                        ep.port
+                    );
+                } else {
+                    // Two WAN addresses: the code has room for one, keep the TCP one.
+                    logf!(
+                        self.opt.log,
+                        "master: join code without a punch address: UDP leaves by {udp_ip}, TCP is reached at {}",
+                        t.ip
+                    );
+                    return None;
+                }
+            }
         }
         let short = code::encode_punch(ep, r.mapped.port()).ok()?;
         let note = if r.mapping == nat::Mapping::Symmetric {
@@ -474,6 +514,26 @@ impl Server {
         );
         Some(r)
     }
+}
+
+/// Normalizes `shortCode` inside forwarded `lobby/resolveShortCode` JSON args
+/// while preserving all other fields, so even an older unpatched host matches
+/// formatted guest input (lowercase, dashes, spaces, Crockford look-alikes).
+pub(super) fn normalize_resolve_args(args: Option<&RawValue>) -> Option<Box<RawValue>> {
+    let raw = args?;
+    let Ok(mut m) = serde_json::from_str::<Map<String, Value>>(raw.get()) else {
+        return Some(raw.to_owned());
+    };
+    if let Some(Value::String(s)) = m.get("shortCode") {
+        let norm = code::normalize(s);
+        if norm != *s {
+            m.insert("shortCode".into(), Value::String(norm));
+            if let Ok(r) = to_raw_value(&m) {
+                return Some(r);
+            }
+        }
+    }
+    Some(raw.to_owned())
 }
 
 /// Matches `y(\d+):W127\.0\.0\.1%3A(\d+)%3A` at i: (end of the length

@@ -1,12 +1,12 @@
 //! RFC 5389 binding requests: our public address as a STUN server sees it.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
-use std::time::Duration;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail};
 
-/// The server used for the Mapper's external address check.
-pub(super) const DEFAULT_STUN: &str = "stun.l.google.com:19302";
+use super::addr::is_public_ipv4;
 
 pub(super) const MAGIC_COOKIE: u32 = 0x2112_A442;
 
@@ -25,24 +25,67 @@ fn be32(b: &[u8]) -> u32 {
     u32::from_be_bytes([b[0], b[1], b[2], b[3]])
 }
 
-/// Asks a STUN server for our public address. It only tells us the IP; port
-/// mapping still needs UPnP or a manual forward, since the game speaks TCP.
-pub(super) fn stun_external_ip(server: &str) -> anyhow::Result<IpAddr> {
-    let server = if server.is_empty() {
-        DEFAULT_STUN
-    } else {
-        server
-    };
+/// Asks one STUN server for our public address before `deadline`.
+fn query_one(server: &str, deadline: Instant) -> anyhow::Result<IpAddr> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        bail!("stun: timed out");
+    }
     // IPv4 socket: connect skips the server's IPv6 addresses, we only want a v4 answer.
     let c = UdpSocket::bind("0.0.0.0:0")?;
     c.connect(server)?;
-    c.set_read_timeout(Some(Duration::from_secs(5)))?;
-    c.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        bail!("stun: timed out");
+    }
+    c.set_read_timeout(Some(left))?;
+    c.set_write_timeout(Some(left))?;
     let req = binding_request();
     c.send(&req)?;
     let mut buf = [0u8; 1500];
     let n = c.recv(&mut buf)?;
     parse_stun(&buf[..n], &req[8..20])
+}
+
+/// Asks all STUN servers in parallel within a single shared `timeout` and
+/// returns the first valid public IPv4 address. Falls back to a non-public
+/// answer only if no server returned a public IPv4 before the deadline.
+pub(super) fn stun_external_ip(servers: &[&str], timeout: Duration) -> anyhow::Result<IpAddr> {
+    if servers.is_empty() {
+        bail!("stun: no servers configured");
+    }
+    let deadline = Instant::now() + timeout;
+    let (tx, rx) = mpsc::channel();
+    for &server in servers {
+        let srv = server.to_string();
+        let tx = tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("nat-stun".into())
+            .spawn(move || {
+                let _ = tx.send(query_one(&srv, deadline));
+            });
+    }
+    drop(tx);
+    let mut non_public = None;
+    let mut last_err = None;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(left) {
+            Ok(Ok(ip)) if is_public_ipv4(ip) => return Ok(ip),
+            Ok(Ok(ip)) => {
+                non_public.get_or_insert(ip);
+            }
+            Ok(Err(e)) => last_err = Some(e),
+            Err(_) => break,
+        }
+    }
+    if let Some(ip) = non_public {
+        return Ok(ip);
+    }
+    Err(last_err.unwrap_or_else(|| anyhow!("no STUN server answered")))
 }
 
 /// Builds an RFC 5389 binding request with a random transaction id (bytes 8..20).
@@ -274,5 +317,75 @@ pub(super) mod tests {
             !is_public_ipv4(ip),
             "192.168.18.187 must not be treated as public"
         );
+    }
+
+    fn spawn_mock_stun(reply_ip: Option<&'static str>) -> (String, std::thread::JoinHandle<()>) {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = sock.local_addr().unwrap().to_string();
+        sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let h = std::thread::spawn(move || {
+            let mut buf = [0u8; 1500];
+            if let Ok((n, from)) = sock.recv_from(&mut buf) {
+                if let Some(ip) = reply_ip {
+                    if n >= 20 {
+                        let resp = response(
+                            0x0101,
+                            MAGIC_COOKIE,
+                            &buf[8..20],
+                            &[&attr(ATTR_XOR_MAPPED_ADDRESS, &addr_attr(ip, 14250, true))],
+                        );
+                        let _ = sock.send_to(&resp, from);
+                    }
+                }
+            }
+        });
+        (addr, h)
+    }
+
+    #[test]
+    fn test_stun_external_ip_parallel_first_public_wins() {
+        let (silent, h1) = spawn_mock_stun(None);
+        let (priv_srv, h2) = spawn_mock_stun(Some("192.168.18.187"));
+        let (pub_srv, h3) = spawn_mock_stun(Some("203.0.114.9"));
+        let servers = [silent.as_str(), priv_srv.as_str(), pub_srv.as_str()];
+        let start = Instant::now();
+        let ip = stun_external_ip(&servers, Duration::from_secs(3)).unwrap();
+        assert_eq!(ip.to_string(), "203.0.114.9");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "parallel STUN took {:?}, expected fast first public reply",
+            start.elapsed()
+        );
+        let _ = (h1.join(), h2.join(), h3.join());
+    }
+
+    #[test]
+    fn test_stun_external_ip_shared_deadline() {
+        let mut addrs = Vec::new();
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let (a, h) = spawn_mock_stun(None);
+            addrs.push(a);
+            handles.push(h);
+        }
+        let refs: Vec<&str> = addrs.iter().map(String::as_str).collect();
+        let start = Instant::now();
+        assert!(stun_external_ip(&refs, Duration::from_millis(250)).is_err());
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "4 silent servers took {elapsed:?}; deadline was not shared"
+        );
+        for h in handles {
+            let _ = h.join();
+        }
+    }
+
+    #[test]
+    fn test_stun_external_ip_returns_private_when_no_public() {
+        let (priv_srv, h) = spawn_mock_stun(Some("192.168.18.187"));
+        let ip = stun_external_ip(&[priv_srv.as_str()], Duration::from_secs(2)).unwrap();
+        assert_eq!(ip.to_string(), "192.168.18.187");
+        let _ = h.join();
     }
 }

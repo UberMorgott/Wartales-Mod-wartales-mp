@@ -648,12 +648,12 @@ impl Server {
         if !self.lobbies().by_id.contains_key(&lid) {
             bail!("Unknown lobby {lid}");
         }
-        let ep = self.endpoint_route();
-        let short = match self.punch_code(ep.as_ref().ok()) {
+        let ep = self.endpoint_route_with_reachability();
+        let short = match self.punch_code(ep.as_ref().ok().copied()) {
             Some(s) => s,
             None => match &ep {
                 Err(e) => bail!("Cannot create direct join code: {e:#}; use a Steam invitation"),
-                Ok(e) => code::encode_direct(*e)?,
+                Ok((e, _)) => code::encode_direct(*e)?,
             },
         };
         self.lobbies().codes.insert(short.clone(), lid.clone());
@@ -671,7 +671,8 @@ impl Server {
             _ => logf!(
                 self.opt.log,
                 "master: manual join code for {lid} issued (direct {})",
-                ep.as_ref().map_or("?".into(), |e| e.addr().to_string())
+                ep.as_ref()
+                    .map_or("?".into(), |(e, _)| e.addr().to_string())
             ),
         }
         Ok(Some(json!({"shortCode": short})))
@@ -757,7 +758,7 @@ impl Server {
     /// on the host, so it resolves like a typed join code and the game's
     /// lobby/join that follows is forwarded to the host as usual. A bare lobby
     /// id, which is what the vanilla master used, still works locally.
-    fn lobby_info_invite(&self, a: &Value, p: &PeerRef) -> Out {
+    pub(super) fn lobby_info_invite(&self, a: &Value, p: &PeerRef) -> Out {
         let invite = text(a, "invite");
         if let Some(info) = self.lobby_info(&invite) {
             return Ok(if p.remote() {
@@ -767,7 +768,7 @@ impl Server {
             });
         }
         if p.remote() {
-            let id = self.lobbies().codes.get(&invite).cloned();
+            let id = self.lobbies().codes.get(&code::normalize(&invite)).cloned();
             return Ok(id.and_then(|id| self.with_host_mod(self.lobby_info(&id))));
         }
         let resolve = json!({"shortCode": invite, "filters": {}});
@@ -784,7 +785,7 @@ impl Server {
         p: &PeerRef,
     ) -> Out {
         let short = text(a, "shortCode");
-        let mapped = self.lobbies().codes.get(&short).cloned();
+        let mapped = self.lobbies().codes.get(&code::normalize(&short)).cloned();
         if p.remote() {
             return Ok(mapped.and_then(|id| self.with_host_mod(self.lobby_info(&id))));
         }
@@ -798,8 +799,11 @@ impl Server {
         }
         if let Some(cl) = self.uplink() {
             let v = from_raw(
-                cl.call("lobby/resolveShortCode", args.map(ToOwned::to_owned))?
-                    .as_deref(),
+                cl.call(
+                    "lobby/resolveShortCode",
+                    super::route::normalize_resolve_args(args),
+                )?
+                .as_deref(),
             );
             if is_lobby_info(&v) {
                 return Ok(Some(self.host_answer(Some(&cl), v)));

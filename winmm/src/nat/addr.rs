@@ -34,7 +34,7 @@ fn unusable_reason(ip: IpAddr) -> Option<&'static str> {
 }
 
 /// Reports whether ip is a globally routable IPv4 address.
-pub(super) fn is_public_ipv4(ip: IpAddr) -> bool {
+pub fn is_public_ipv4(ip: IpAddr) -> bool {
     unusable_reason(ip).is_none()
 }
 

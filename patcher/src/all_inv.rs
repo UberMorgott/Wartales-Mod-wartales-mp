@@ -31,8 +31,9 @@
 //      keep the vanilla conversion.
 //   U. UI (local only):
 //      - WorldButtonsBar constructor (end): `mpAllInvButton(this)` adds a
-//        "button" flow with an icon (ICON_ID, the inventory chest, with a
-//        BADGE_ID companions badge on it; tooltip TIP) whose click is
+//        "button" flow with an icon (ICON_ID, the backpack icon distinct from
+//        vanilla chest btInventory, with a BADGE_ID companions badge on it;
+//        tooltip TIP) whose click is
 //        `mpAllInvToggle(bar)`; visible only in multiplayer, enabled
 //        like btInventory (`mpAllInvTick`). It is moved right after
 //        btInventory's flow in the bar's row (`addChildAt`): appended, it
@@ -109,16 +110,17 @@ use hlbc::types::{RefEnumConstruct, RefGlobal, ValBool};
 const LOG_CAP: i32 = 20;
 const S_ERR: &str = "mp: allinv: ";
 pub(crate) const KEY_PREFIX: &str = "AllInv#";
-/// The bottom-bar inventory icon (TXT_OW_UI_ICONS_48PX 1,3) ...
-const ICON_ID: &str = "Inventory";
-/// ... with the companions group (TXT_OW_UI_ICONS_48PX 11,2) as a badge.
-const BADGE_ID: &str = "Companions";
+/// Flat-beige supply crate (TXT_OW_UI_ICONS_48PX 6,16) matching the monochrome
+/// WorldButtonsBar silhouettes, distinct from the vanilla chest btInventory ...
+const ICON_ID: &str = "FiefMenuTroupSupply";
+/// ... with the flat-beige 3-person silhouette (TXT_OW_UI_ICONS_48PX 11,12) as a badge.
+const BADGE_ID: &str = "TavernStaff";
 const BADGE_ATTRS: &[(&str, &str)] = &[
     ("class", "mpAllInvBadge"),
     ("position", "absolute"),
     ("align", "right bottom"),
-    ("offset", "6 4"),
-    ("scale", "0.5"),
+    ("offset", "4 4"),
+    ("scale", "0.55"),
     ("networkable", "false"),
 ];
 /// Panels open at the screen's left edge, bottom aligned like the own inventory.
@@ -137,7 +139,7 @@ const BOX_MARGIN: i32 = 10;
 const BOX_Y: &str = " -70";
 const LEFT_X: f64 = 50.0;
 const LEFT_W: f64 = 600.0;
-const TIP: &str = "Co-op inventories";
+const TIP: &str = "Other players' inventories (Co-op)";
 // The panels live on the HUD root, outside game-inventory, so none of the
 // `game-inventory #inventory ...` rules (style.css) reach them: the look of
 // the vanilla inventory panel is given inline (domkit parses attributes as
@@ -4812,133 +4814,150 @@ mod tests {
     }
 
     /// Sites found; only the thirteen site functions change; window_drag's API_FNS
-    /// and this pass's 19 functions are appended, type-check and trap where
-    /// vanilla calls them; a second pass changes nothing.
+    /// and this pass's 20 functions are appended, type-check and trap where
+    /// vanilla calls them; a second pass changes nothing. Verified on HL and SDL.
     #[test]
     fn patches_installed_game() {
-        let Some(image) = game() else { return };
-        let orig = read(&image);
-        let p = plans(&orig);
-        assert_eq!((p.n.id_op, p.n.id_add), (7, 0), "hxbit RPC ids");
-        assert!(p.s.at < p.s.raw);
-        assert_eq!(p.u.found, 4);
-        let mut code = read(&image);
-        patch_all_inv(&mut code);
-        let patched = write(&code);
-        let back = read(&patched);
-
-        let n = orig.functions.len();
-        assert_eq!(back.functions.len(), n + window_drag::API_FNS + 20);
-        assert_eq!(back.types[..orig.types.len()], orig.types[..]);
-        let u = &p.u;
-        let sites = [
-            p.n.fi,
-            p.s.fi,
-            u.bar_ctor_fi,
-            u.ui_update_fi,
-            u.allow_pick_fi,
-            u.allow_drop_fi,
-            u.do_pick_fi,
-            u.drop_fi,
-            u.right_click_fi,
-            u.tip_fi,
-            u.net_pick_fi,
-            u.click_fi,
-            u.slot_drop_fi,
-            // window_drag's API: its drag state goes with the game
-            crate::game_dispose_fi(&orig).unwrap(),
-        ];
-        for i in 0..n {
-            assert_eq!(
-                !same(&orig.functions[i], &back.functions[i]),
-                sites.contains(&i),
-                "function #{i}"
-            );
-        }
-
-        // N: ten ops rewritten in place, nothing else.
-        let (a, b) = (&orig.functions[p.n.fi], &back.functions[p.n.fi]);
-        assert_eq!(a.ops.len(), b.ops.len());
-        for i in (0..41).chain(51..56) {
-            assert_eq!(format!("{:?}", a.ops[i]), format!("{:?}", b.ops[i]));
-        }
-        check_types(&back, b, 41..51);
-        check_flow(b);
-
-        // S: four ops after the MoveTo test; the new jump lands on the raw send.
-        let (a, b) = (&orig.functions[p.s.fi], &back.functions[p.s.fi]);
-        shifted(a, b, p.s.at, 4);
-        assert_eq!(jump_targets(b, p.s.at + 3), [p.s.raw + 4]);
-        check_types(&back, b, p.s.at..p.s.at + 4);
-        check_flow(b);
-
-        // U sites: gates, give, hover, tick at op 0; button before the bar's Ret.
-        for (fi, k) in [
-            (u.allow_pick_fi, GATE_BOOL_OPS),
-            (u.allow_drop_fi, GATE_BOOL_OPS),
-            (u.do_pick_fi, GATE_VOID_OPS),
-            (u.drop_fi, GATE_BOOL_OPS),
-            (u.right_click_fi, 3),
-            (u.tip_fi, 1),
-            (u.ui_update_fi, 1),
-            (u.net_pick_fi, 3),
-            (u.click_fi, 4),
-            (u.slot_drop_fi, 9),
+        for path in [
+            crate::asm::testutil::HLBOOT,
+            r"D:\Steam\steamapps\common\Wartales\sdlboot.dat",
         ] {
-            let (a, b) = (&orig.functions[fi], &back.functions[fi]);
-            shifted(a, b, 0, k);
-            check_types(&back, b, 0..k);
+            let Ok(image) = std::fs::read(path) else {
+                continue;
+            };
+            let orig = read(&image);
+            let p = plans(&orig);
+            assert_eq!((p.n.id_op, p.n.id_add), (7, 0), "hxbit RPC ids");
+            assert!(p.s.at < p.s.raw);
+            assert_eq!(p.u.found, 4);
+            let mut code = read(&image);
+            patch_all_inv(&mut code);
+            let patched = write(&code);
+            let back = read(&patched);
+
+            let n = orig.functions.len();
+            assert_eq!(back.functions.len(), n + window_drag::API_FNS + 20);
+            assert_eq!(back.types[..orig.types.len()], orig.types[..]);
+            let u = &p.u;
+            let sites = [
+                p.n.fi,
+                p.s.fi,
+                u.bar_ctor_fi,
+                u.ui_update_fi,
+                u.allow_pick_fi,
+                u.allow_drop_fi,
+                u.do_pick_fi,
+                u.drop_fi,
+                u.right_click_fi,
+                u.tip_fi,
+                u.net_pick_fi,
+                u.click_fi,
+                u.slot_drop_fi,
+                // window_drag's API: its drag state goes with the game
+                crate::game_dispose_fi(&orig).unwrap(),
+            ];
+            for i in 0..n {
+                assert_eq!(
+                    !same(&orig.functions[i], &back.functions[i]),
+                    sites.contains(&i),
+                    "function #{i}"
+                );
+            }
+
+            // N: ten ops rewritten in place, nothing else.
+            let (a, b) = (&orig.functions[p.n.fi], &back.functions[p.n.fi]);
+            assert_eq!(a.ops.len(), b.ops.len());
+            for i in (0..41).chain(51..56) {
+                assert_eq!(format!("{:?}", a.ops[i]), format!("{:?}", b.ops[i]));
+            }
+            check_types(&back, b, 41..51);
             check_flow(b);
-        }
-        let (a, b) = (
-            &orig.functions[u.bar_ctor_fi],
-            &back.functions[u.bar_ctor_fi],
-        );
-        shifted(a, b, u.bar_ret, 1);
-        check_types(&back, b, u.bar_ret..u.bar_ret + 1);
-        check_flow(b);
-        // appended after window_drag's API_FNS, in build() order: ... give (11), button (15), tick (16)
-        let mine = |k: usize| back.functions[n + window_drag::API_FNS + k].findex;
-        assert!(
-            matches!(b.ops[u.bar_ret], Opcode::Call1 { fun, arg0: Reg(0), .. } if fun == mine(15))
-        );
-        let up = &back.functions[u.ui_update_fi];
-        assert!(matches!(up.ops[0], Opcode::Call1 { fun, arg0: Reg(0), .. } if fun == mine(16)));
-        let rc = &back.functions[u.right_click_fi];
-        assert!(matches!(rc.ops[0], Opcode::Call1 { fun, arg0: Reg(0), .. } if fun == mine(11)));
-        let tip = &back.functions[u.tip_fi];
-        assert!(matches!(tip.ops[0], Opcode::Call1 { fun, arg0: Reg(0), .. } if fun == mine(12)));
-        // drag & drop: pick (18) in Slot.netPick, click (19) in the click closure
-        let np = &back.functions[u.net_pick_fi];
-        assert!(
-            matches!(np.ops[0], Opcode::Call2 { fun, arg0: Reg(0), arg1: Reg(2), .. } if fun == mine(18))
-        );
-        let ck = &back.functions[u.click_fi];
-        assert!(matches!(ck.ops[1], Opcode::Call2 { fun, arg1: Reg(1), .. } if fun == mine(19)));
-        assert!(
-            matches!(ck.ops[0], Opcode::EnumField { value: Reg(0), construct, field, .. }
-            if (construct, field) == u.click_env)
-        );
-        for fi in [u.allow_pick_fi, u.allow_drop_fi, u.do_pick_fi, u.drop_fi] {
-            let g = &back.functions[fi];
-            assert!(matches!(g.ops[0], Opcode::Call1 { fun, arg0: Reg(0), .. } if fun == mine(3)));
-        }
 
-        let mut traps = 0;
-        for f in &back.functions[n..] {
-            check_flow(f);
-            check_types(&back, f, 0..f.ops.len());
-            traps += traps_ok(f);
-        }
-        assert_eq!(traps, 17 + 11); // window_drag's 17 + ours
+            // S: four ops after the MoveTo test; the new jump lands on the raw send.
+            let (a, b) = (&orig.functions[p.s.fi], &back.functions[p.s.fi]);
+            shifted(a, b, p.s.at, 4);
+            assert_eq!(jump_targets(b, p.s.at + 3), [p.s.raw + 4]);
+            check_types(&back, b, p.s.at..p.s.at + 4);
+            check_flow(b);
 
-        // Idempotent: every part refuses, the image stays as is.
-        let mut again = read(&patched);
-        assert!(net_plan(&again).is_err());
-        assert!(api_plan(&again).is_err());
-        assert!(ui_plan(&again).is_err());
-        patch_all_inv(&mut again);
-        assert!(write(&again) == patched);
+            // U sites: gates, give, hover, tick at op 0; button before the bar's Ret.
+            for (fi, k) in [
+                (u.allow_pick_fi, GATE_BOOL_OPS),
+                (u.allow_drop_fi, GATE_BOOL_OPS),
+                (u.do_pick_fi, GATE_VOID_OPS),
+                (u.drop_fi, GATE_BOOL_OPS),
+                (u.right_click_fi, 3),
+                (u.tip_fi, 1),
+                (u.ui_update_fi, 1),
+                (u.net_pick_fi, 3),
+                (u.click_fi, 4),
+                (u.slot_drop_fi, 9),
+            ] {
+                let (a, b) = (&orig.functions[fi], &back.functions[fi]);
+                shifted(a, b, 0, k);
+                check_types(&back, b, 0..k);
+                check_flow(b);
+            }
+            let (a, b) = (
+                &orig.functions[u.bar_ctor_fi],
+                &back.functions[u.bar_ctor_fi],
+            );
+            shifted(a, b, u.bar_ret, 1);
+            check_types(&back, b, u.bar_ret..u.bar_ret + 1);
+            check_flow(b);
+            // appended after window_drag's API_FNS, in build() order: ... give (11), button (15), tick (16)
+            let mine = |k: usize| back.functions[n + window_drag::API_FNS + k].findex;
+            assert!(
+                matches!(b.ops[u.bar_ret], Opcode::Call1 { fun, arg0: Reg(0), .. } if fun == mine(15))
+            );
+            let up = &back.functions[u.ui_update_fi];
+            assert!(
+                matches!(up.ops[0], Opcode::Call1 { fun, arg0: Reg(0), .. } if fun == mine(16))
+            );
+            let rc = &back.functions[u.right_click_fi];
+            assert!(
+                matches!(rc.ops[0], Opcode::Call1 { fun, arg0: Reg(0), .. } if fun == mine(11))
+            );
+            let tip = &back.functions[u.tip_fi];
+            assert!(
+                matches!(tip.ops[0], Opcode::Call1 { fun, arg0: Reg(0), .. } if fun == mine(12))
+            );
+            // drag & drop: pick (18) in Slot.netPick, click (19) in the click closure
+            let np = &back.functions[u.net_pick_fi];
+            assert!(
+                matches!(np.ops[0], Opcode::Call2 { fun, arg0: Reg(0), arg1: Reg(2), .. } if fun == mine(18))
+            );
+            let ck = &back.functions[u.click_fi];
+            assert!(
+                matches!(ck.ops[1], Opcode::Call2 { fun, arg1: Reg(1), .. } if fun == mine(19))
+            );
+            assert!(
+                matches!(ck.ops[0], Opcode::EnumField { value: Reg(0), construct, field, .. }
+                if (construct, field) == u.click_env)
+            );
+            for fi in [u.allow_pick_fi, u.allow_drop_fi, u.do_pick_fi, u.drop_fi] {
+                let g = &back.functions[fi];
+                assert!(
+                    matches!(g.ops[0], Opcode::Call1 { fun, arg0: Reg(0), .. } if fun == mine(3))
+                );
+            }
+
+            let mut traps = 0;
+            for f in &back.functions[n..] {
+                check_flow(f);
+                check_types(&back, f, 0..f.ops.len());
+                traps += traps_ok(f);
+            }
+            assert_eq!(traps, 17 + 11); // window_drag's 17 + ours
+
+            // Idempotent: every part refuses, the image stays as is.
+            let mut again = read(&patched);
+            assert!(net_plan(&again).is_err());
+            assert!(api_plan(&again).is_err());
+            assert!(ui_plan(&again).is_err());
+            patch_all_inv(&mut again);
+            assert!(write(&again) == patched);
+        }
     }
 
     /// The pass runs in the full pipeline (after take_all / window_drag).
@@ -5856,9 +5875,19 @@ mod tests {
         let btn = row[2].clone();
         let icon = sim.children(&btn)[0].clone();
         assert!(matches!(sim.get(&icon, u.blk.onclick.0), V::Clo(f, _) if f == toggle));
-        // the two-people badge sits on the icon and clicks like it
+        assert!(sim.log.contains(&("set", vec![icon.clone(), s(TIP)])));
+        // the two-people badge sits on the icon and clicks/tips like it
         let badge = sim.children(&icon)[0].clone();
         assert!(matches!(sim.get(&badge, u.blk.onclick.0), V::Clo(f, _) if f == toggle));
+        assert!(sim.log.contains(&("set", vec![badge.clone(), s(TIP)])));
+        let k_badge = |name: &str| {
+            (0..code.strings.len())
+                .find(|&i| super::s(&code, RefString(i)) == name)
+                .expect("badge attr string")
+        };
+        let b_attrs = sim.get(&badge, ATTRS);
+        assert_eq!(sim.get(&b_attrs, DYN + k_badge("scale")), s("0.55"));
+        assert_eq!(sim.get(&b_attrs, DYN + k_badge("offset")), s("4 4"));
         assert!(
             sim.log.contains(&("set", vec![btn.clone(), V::B(false)])),
             "hidden in solo"
