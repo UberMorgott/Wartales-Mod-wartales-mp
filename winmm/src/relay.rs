@@ -50,8 +50,8 @@ const ACCEPT_TRIES: u32 = 120;
 /// it closes its relay connection. Saves only go from the host to the guests.
 const MAX_GUEST_FRAME: usize = (10 << 20) - H_SIZE;
 
-/// Remote connections served at once, from one address and in all, over TCP
-/// (the punch tunnels have their own bounds). A guest holds two, a link and
+/// Remote connections served at once, per IP and in all. Punch tunnels
+/// share a loopback IP and have their own per-source limits. A guest holds a link and
 /// the game's websocket, and a few dead ones for a while after a drop.
 const MAX_PER_IP: usize = 32;
 const MAX_REMOTE: usize = 128;
@@ -266,7 +266,7 @@ impl Server {
             failed = 0;
             let _ = c.set_nodelay(true); // Go's default: game frames are small and latency-bound
             let local = !tunnels && from.ip().is_loopback();
-            let place = if local || tunnels {
+            let place = if local {
                 None
             } else {
                 let Some(p) = self.place(from.ip()) else {
@@ -951,6 +951,21 @@ pub(crate) mod tests {
         }
         guest_punch.close();
         host_punch.close();
+    }
+
+    #[test]
+    fn tunnel_listener_reserves_remote_capacity() {
+        let s = quiet();
+        let a = listen(&s, None, true);
+        let _held = dial(a);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while s.open().is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "missing tunnel connection reservation"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// One address cannot take every place, all of them together are bounded,

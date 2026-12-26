@@ -45,6 +45,8 @@ impl Member {
 pub(super) struct Lobby {
     pub id: String,
     pub owner: String,
+    pub master_steam: String,
+    pub private_tag: [u8; 6],
     pub data: Map<String, Value>, // values are JSON strings (encodeData)
     pub is_private: Option<bool>,
     pub max_players: Option<i64>,
@@ -54,6 +56,10 @@ pub(super) struct Lobby {
 }
 
 impl Lobby {
+    fn private_code_tag(&self) -> Option<[u8; 6]> {
+        (self.is_private == Some(true)).then_some(self.private_tag)
+    }
+
     /// The id a member is known by inside this lobby: the id its own game
     /// calls itself (user/login "uid"), on either transport, as the vanilla
     /// master does. The game compares member ids with its own id and with the
@@ -105,6 +111,8 @@ impl Lobby {
 #[derive(Default)]
 pub(super) struct Lobbies {
     pub by_id: HashMap<String, Lobby>,
+    // Reservations survive disconnect and the switch to the in-game reconnect lobby.
+    keys: HashMap<String, Vec<u8>>,
     pub codes: HashMap<String, String>, // short code -> lobby id
     /// The latest locally created lobby; never a remote guest's lobby.
     pub invite_lobby: String,
@@ -116,6 +124,14 @@ pub(super) struct Lobbies {
     pub running: Option<Transport>,
     packets: i64, // lobby transport packets seen (lobby/chat fan-out)
     packet_bytes: i64,
+}
+
+fn member_data(a: &Value, p: &PeerRef) -> anyhow::Result<Option<Value>> {
+    let data = a.get("data");
+    if p.remote() && data.is_some_and(|v| v.to_string().len() > 64 * 1024) {
+        bail!("Lobby member data too large")
+    }
+    Ok(data.cloned())
 }
 
 fn push_all(to: &[PeerRef], cmd: &str, args: &Value) {
@@ -275,7 +291,14 @@ impl Server {
                 self.peer_gone(p, &text(&a, "id"));
                 Ok(None)
             }
+            "lobby/list" if p.remote() => Ok(Some(json!([]))),
             "lobby/list" => Ok(Some(self.lobby_list())),
+            "lobby/info" if p.remote() => Ok(self
+                .lobbies()
+                .by_id
+                .get(&text(&a, "id"))
+                .filter(|lb| lb.member_of(p).is_some())
+                .map(Lobby::info)),
             "lobby/info" => Ok(self.lobby_info(&text(&a, "id"))),
             "lobby/infoInvite" => self.lobby_info_invite(&a, p),
             "lobby/setData" => self.lobby_set_data(&a, p).map(|()| None),
@@ -283,7 +306,8 @@ impl Server {
             "lobby/chat" => self.lobby_chat(&a, p).map(|()| None),
             "lobby/transfer" => self.lobby_transfer(&a, p).map(|()| None),
             "lobby/report" => Ok(None),
-            "lobby/makeShortCode" => self.lobby_make_short_code(&a),
+            "lobby/makeShortCode" if p.remote() => bail!("Only the host can issue a direct code"),
+            "lobby/makeShortCode" => self.lobby_make_short_code(&a, p),
             "lobby/initInvite" => {
                 let id = text(&a, "id");
                 let short = self.issue_invite(&id, p)?;
@@ -433,9 +457,13 @@ impl Server {
                 anyhow!("Cannot host: {e:#}")
             })?,
         };
+        let mut private_tag = [0; 6];
+        crate::rand_bytes(&mut private_tag);
         let mut lb = Lobby {
+            private_tag,
             id: new_lobby_id(transport),
             owner: String::new(),
+            master_steam: p.steam_id(),
             data: Map::new(),
             is_private: None,
             max_players: None,
@@ -457,7 +485,7 @@ impl Server {
             if let Some(Value::Object(d)) = pr.get("data") {
                 lb.data.clone_from(d);
             }
-            lb.is_private = pr.get("isPrivate").and_then(Value::as_bool);
+            lb.is_private = pr.get("isPrivate").map(haxe_true);
             lb.max_players = pr.get("maxPlayers").and_then(Value::as_i64);
             my_data = pr.get("myData").cloned();
         }
@@ -470,6 +498,9 @@ impl Server {
         let (id, owner) = (lb.id.clone(), lb.owner.clone());
         {
             let mut l = self.lobbies();
+            if !p.remote() {
+                l.keys.insert(owner.clone(), Vec::new());
+            }
             l.by_id.insert(id.clone(), lb);
             if !p.remote() {
                 l.invite_lobby.clone_from(&id);
@@ -513,7 +544,7 @@ impl Server {
     pub(super) fn lobby_join(&self, a: &Value, p: &PeerRef) -> Out {
         let log = &self.opt.log;
         let lid = text(a, "id");
-        let data = a.get("data").cloned();
+        let data = member_data(a, p)?;
         if let Some(why) = self.wrong_transport(p) {
             logf!(
                 log,
@@ -523,22 +554,28 @@ impl Server {
             );
             bail!(super::modcheck::refusal(why).unwrap_or(why));
         }
+        if p.game_id().is_empty() {
+            bail!("Cannot join: missing player id; update wartales-mp");
+        }
+        let key = if p.remote() {
+            Some(p.join_key(&lid, &a["_joinProof"])?)
+        } else {
+            None
+        };
         let mut l = self.lobbies();
-        let Some(lb) = l.by_id.get_mut(&lid) else {
+        let Lobbies { by_id, keys, .. } = &mut *l;
+        let Some(lb) = by_id.get_mut(&lid) else {
             bail!("Unknown lobby {lid}")
         };
         let id = lb.id_of(p);
-        if id.is_empty() {
-            // An old helper's link hello carries no game id; a fallback id
-            // would match no save and no LobbyState player (see id_of).
-            drop(l);
-            logf!(
-                log,
-                "master: {} ({}) cannot join lobby {lid}: no player id (different wartales-mp version?)",
-                p.name(),
-                p.user_id()
-            );
-            bail!("Cannot join: your wartales-mp version does not send a player id; update it");
+        if let Some(public) = &key {
+            if let Some(previous) = keys.get(&id) {
+                if public != previous {
+                    bail!("This player slot belongs to a different profile")
+                }
+            } else if keys.len() >= 256 || lb.users.iter().any(|u| u.id == id) {
+                bail!("Player slot unavailable")
+            }
         }
         let mut replaced = None;
         if let Some(u) = lb.users.iter_mut().find(|u| u.id == id) {
@@ -546,12 +583,6 @@ impl Server {
             // local game's slot is never taken by a remote peer, whatever id
             // that peer claims.
             if p.remote() && !u.peer.remote() {
-                drop(l);
-                logf!(
-                    log,
-                    "master: {} claimed the local player's id {id} in lobby {lid}; refused",
-                    p.name()
-                );
                 bail!("Already in lobby");
             }
             u.data.clone_from(&data);
@@ -572,6 +603,9 @@ impl Server {
                 data: data.clone(),
                 peer: p.clone(),
             });
+        }
+        if let Some(key) = key {
+            keys.entry(id.clone()).or_insert(key);
         }
         let info = lb.info();
         let transport = lb.transport;
@@ -668,7 +702,7 @@ impl Server {
         let Some(i) = lb.member_of(p) else {
             bail!("Not in lobby {lid}")
         };
-        let data = a.get("data").cloned();
+        let data = member_data(a, p)?;
         lb.users[i].data.clone_from(&data);
         let id = lb.users[i].id.clone();
         let to = lb.recipients(&lb.id_of(p));
@@ -744,11 +778,15 @@ impl Server {
     /// Issues a direct-only manual code. Steam invitations carry their own
     /// routes independently. The WAN address can change between lobbies, so an
     /// endpoint that STUN does not confirm just now is not trusted from the cache.
-    fn lobby_make_short_code(&self, a: &Value) -> Out {
+    fn lobby_make_short_code(&self, a: &Value, p: &PeerRef) -> Out {
         let lid = text(a, "id");
-        if !self.lobbies().by_id.contains_key(&lid) {
-            bail!("Unknown lobby {lid}");
-        }
+        let private = self
+            .lobbies()
+            .by_id
+            .get(&lid)
+            .filter(|lb| lb.member_of(p).is_some())
+            .ok_or_else(|| anyhow!("Unknown lobby {lid}"))?
+            .private_code_tag();
         #[cfg(feature = "harness")]
         if let Some(short) = crate::sdrbridge::harness::host_code(self.opt.link_key) {
             self.lobbies().codes.insert(short.clone(), lid);
@@ -771,6 +809,7 @@ impl Server {
                 Ok((e, _)) => code::encode_direct(*e)?,
             },
         };
+        let short = code::protect_direct(short, private)?;
         self.lobbies().codes.insert(short.clone(), lid.clone());
         match code::decode_any(&short) {
             Ok(code::Code {
@@ -797,25 +836,21 @@ impl Server {
     /// before it creates a friends-only Steam lobby, and writes the string we
     /// answer into that lobby's "invite" data. A friend who clicks "Join Game"
     /// hands the same string to their own helper as lobby/infoInvite, so it
-    /// must reach our lobby on its own: it is the join code. The SDR route is
-    /// always the owner's: a guest asking for the code (inviting its own Steam
-    /// friends) must still send them to the host.
+    /// must reach the original master even after ownership transfers.
     fn issue_invite(&self, lid: &str, p: &PeerRef) -> anyhow::Result<String> {
         let log = &self.opt.log;
-        let (transport, owner) = {
+        let (transport, steam, private) = {
             let l = self.lobbies();
             let Some(lb) = l.by_id.get(lid) else {
                 bail!("Unknown lobby {lid}")
             };
-            let owner = lb
-                .users
-                .iter()
-                .rfind(|u| u.id == lb.owner)
-                .map_or_else(|| p.clone(), |u| u.peer.clone());
-            (lb.transport, owner)
+            if lb.member_of(p).is_none() {
+                bail!("Not in lobby")
+            }
+            (lb.transport, lb.master_steam.clone(), lb.private_code_tag())
         };
         let ep = self.confirmed_route();
-        let (st, sdr_why) = self.steam_route(&owner);
+        let (st, sdr_why) = self.steam_route(&steam);
         let short = match (&ep, st) {
             (Ok(e), Some(s)) => code::encode_combined(*e, s)?,
             (Err(_), Some(s)) => code::encode_steam(s),
@@ -833,7 +868,7 @@ impl Server {
                         }
                     }
                 }
-                code::encode_endpoint(*e)?
+                code::protect_direct(code::encode_endpoint(*e)?, private)?
             }
             (Err(ep_err), None) => {
                 logf!(
@@ -875,16 +910,12 @@ impl Server {
     /// id, which is what the vanilla master used, still works locally.
     pub(super) fn lobby_info_invite(&self, a: &Value, p: &PeerRef) -> Out {
         let invite = text(a, "invite");
-        if let Some(info) = self.lobby_info(&invite) {
-            return Ok(if p.remote() {
-                self.for_guest(Some(info), p)
-            } else {
-                Some(info)
-            });
-        }
         if p.remote() {
             let id = self.lobbies().codes.get(&code::normalize(&invite)).cloned();
             return Ok(id.and_then(|id| self.for_guest(self.lobby_info(&id), p)));
+        }
+        if let Some(info) = self.lobby_info(&invite) {
+            return Ok(Some(info));
         }
         let resolve = json!({"shortCode": invite, "filters": {}});
         let raw = to_raw(&resolve);

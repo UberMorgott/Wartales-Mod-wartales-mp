@@ -87,6 +87,12 @@ pub struct Mapper {
     st: Mutex<State>,
 }
 
+impl Endpoint {
+    pub(crate) fn is_fresh(&self) -> bool {
+        self.at.is_some_and(|at| at.elapsed() < DEFAULT_MAX_AGE)
+    }
+}
+
 impl Mapper {
     /// Creates a mapper for the given public TCP port.
     pub fn new(port: u16, log: Log) -> Self {
