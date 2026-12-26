@@ -21,8 +21,7 @@
 //   W. A writer depth counter (new I32 global): +1 on entry and -1 before every
 //      return of each hxbit.NetworkHost function that writes or sends ctx.out
 //      (WRITERS), +1 when `beginRPC` starts an RPC and -1 when `endRPC` ends it.
-//      An exception inside a writer leaves it raised until the next session's
-//      NetworkHost is constructed (its ctx is new): a partial
+//      An exception inside a writer leaves it raised for good: a partial
 //      message may be pending in ctx.out, or a send may be half done, and no
 //      handler exception is swallowed any more (vanilla from then on).
 //      `Game.start` counts the same way: a client starts its game inside its
@@ -171,8 +170,6 @@ struct Plan {
     guarded: Vec<Guarded>,
     /// (function index, op where +1 goes, Ret ops where -1 goes)
     counted: Vec<(usize, Option<usize>, Vec<usize>)>,
-    /// NetworkHost's constructor: the depth starts at 0 again.
-    host_new: usize,
 }
 
 fn extends(code: &Bytecode, t: RefType, base: RefType) -> bool {
@@ -575,9 +572,7 @@ fn plan(code: &Bytecode) -> Result<Plan> {
         bail!("Game.start: unexpected shape");
     }
     counted.push((fun_index(code, start.findex)?, Some(0), r));
-    let host_new = fun_index(code, method(code, c.host_t, "__constructor__")?.findex)?;
     Ok(Plan {
-        host_new,
         c,
         guarded,
         counted,
@@ -1090,7 +1085,6 @@ fn apply(code: &mut Bytecode, p: Plan) {
         c,
         guarded,
         counted,
-        host_new,
     } = p;
     code.globals.push(c.i32_t);
     let depth = RefGlobal(code.globals.len() - 1);
@@ -1124,20 +1118,6 @@ fn apply(code: &mut Bytecode, p: Plan) {
             insert_ops(&mut code.functions[*fi], at, ops);
         }
     }
-    // A new session's host has its own ctx: a raise left by the last one ends.
-    let f = &mut code.functions[host_new];
-    let z = new_reg(f, c.i32_t);
-    let reset = vec![
-        Opcode::Int {
-            dst: z,
-            ptr: k.zero,
-        },
-        Opcode::SetGlobal {
-            global: depth,
-            src: z,
-        },
-    ];
-    insert_ops(f, 0, reset);
 
     // I + M.
     let (mut n_impl, mut n_msg) = (0, 0);
@@ -1183,7 +1163,7 @@ pub(crate) fn patch_net_guard(code: &mut Bytecode) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::asm::testutil::{check_flow, check_types, game, read, write, HLBOOT};
+    use crate::asm::testutil::{check_flow, check_types, game, read, write};
 
     fn dummy_consts() -> Consts {
         Consts {
@@ -1234,31 +1214,6 @@ mod tests {
             }
         }
         n
-    }
-
-    /// A writer that threw leaves the depth raised (the guard stops swallowing);
-    /// the next session's NetworkHost has a fresh ctx and starts at 0 again.
-    #[test]
-    fn new_host_resets_the_writer_depth() {
-        use crate::testsim::{Sim, V};
-        for path in [HLBOOT, r"D:\Steam\steamapps\common\Wartales\sdlboot.dat"] {
-            let Ok(image) = std::fs::read(path) else {
-                continue;
-            };
-            let mut code = read(&image);
-            // depth: the first global the pass appends
-            let depth = code.globals.len();
-            patch_net_guard(&mut code);
-            let host_t = obj_type(&code, "hxbit.NetworkHost").unwrap();
-            let ctor = method(&code, host_t, "__constructor__").unwrap();
-            check_flow(ctor);
-            let mut s = Sim::new(&code, 0, |_, _, _| None, |_, _, _| V::Null);
-            s.c.globals.insert(depth, V::I(2));
-            let mut r = vec![V::Null; ctor.regs.len()];
-            r[0] = s.c.obj(&[]);
-            s.span(ctor.findex, &mut r, 0, &[2]);
-            assert_eq!(s.c.globals[&depth], V::I(0));
-        }
     }
 
     #[test]
@@ -1450,11 +1405,6 @@ mod tests {
             check_types(&back, b, 0..b.ops.len().min(BUMP));
             check_flow(b);
         }
-        touched.insert(p.host_new);
-        let (a, b) = (&orig.functions[p.host_new], &back.functions[p.host_new]);
-        crate::asm::testutil::shifted(a, b, 0, 2);
-        check_types(&back, b, 0..2);
-        check_flow(b);
         for (i, (a, b)) in orig.functions.iter().zip(&back.functions).enumerate() {
             let same = format!("{:?}", a.ops) == format!("{:?}", b.ops) && a.regs == b.regs;
             assert_eq!(
