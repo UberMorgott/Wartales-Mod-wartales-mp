@@ -34,6 +34,7 @@
 //     }
 //
 //   fcChain(ctx): if (ctx.old != null) ctx.old();
+//                 if (game.isDisposed) return;   // old() was exit to title / a load
 //                 if (np.onBreak == null) {   // a fadeIn: retake its lock
 //                     game.fading = true; game.sevents.startCapture(block, null, null);
 //                 }
@@ -86,6 +87,7 @@ struct Plan {
     dbg_file: usize,
     /// fadeIn's own lock: `this.fading = true; this.sevents.startCapture(block, null, null)`.
     fading: RefField,
+    disposed: RefField,
     sevents: (RefField, RefType),
     start_capture: RefFun,
     /// startCapture's arguments after the events object: block closure, two nulls.
@@ -239,8 +241,13 @@ fn plan(code: &Bytecode) -> Result<Plan> {
     }
     let dbg_file = debug_file(code, "src/Game.hx")?;
     let (fading, sevents, start_capture, cap_args, block) = fade_in_lock(code, game_t)?;
+    let (disposed, dt) = field(code, game_t, "isDisposed")?;
+    if dt != args[5] {
+        bail!("Game.isDisposed is not a Bool");
+    }
     Ok(Plan {
         fading,
+        disposed,
         sevents,
         start_capture,
         cap_args,
@@ -320,6 +327,17 @@ fn apply(code: &mut Bytecode, p: Plan) -> Result<RefFun> {
         },
         ef(np, 1),
         ef(game, 2),
+        // old() may have disposed the game (exit to title, load, reload)
+        Opcode::Field {
+            dst: ab,
+            obj: game,
+            field: p.disposed,
+        },
+        Opcode::JFalse {
+            cond: ab,
+            offset: 1,
+        },
+        Opcode::Ret { ret: v },
         fd(tg, p.target),
         fd(oe, p.on_end),
         fd(ou, p.on_update),
@@ -443,11 +461,18 @@ pub(crate) fn patch_fade_chain(code: &mut Bytecode) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::asm::testutil::{check_flow, check_types, game, read, write};
+    use crate::asm::testutil::{check_flow, check_types, read, write, HLBOOT};
 
     #[test]
     fn patches_installed_game() {
-        let Some(image) = game() else { return };
+        for path in [HLBOOT, r"D:\Steam\steamapps\common\Wartales\sdlboot.dat"] {
+            if let Ok(image) = std::fs::read(path) {
+                check(image);
+            }
+        }
+    }
+
+    fn check(image: Vec<u8>) {
         let orig = read(&image);
         let p = plan(&orig).expect("plan");
         let (fi, set_at, drop_ret) = (p.fi, p.set_at, p.drop_ret);
@@ -499,6 +524,7 @@ mod tests {
     fn behaviour(code: &Bytecode, p: &Plan) {
         use crate::testsim::{Sim, V};
         let gm = |n| method(code, p.game_t, n).unwrap().findex;
+        let disposed = field(code, p.game_t, "isDisposed").unwrap().0;
         let (old_end, new_end, brk) = (gm("safeFadeOut"), gm("removeAllTip"), gm("canFade"));
         let mut sim = Sim::new(
             code,
@@ -507,6 +533,10 @@ mod tests {
                 Some(match fname(code, f) {
                     "safeFadeOut" => {
                         c.log.push(("old", vec![]));
+                        let dead = c.map("env", "dispose");
+                        if dead != V::Null {
+                            c.set(&dead, disposed, V::B(true));
+                        }
                         V::Null
                     }
                     "canFade" => {
@@ -577,6 +607,28 @@ mod tests {
         assert_ne!(np, V::Null, "queued fade started");
         assert_eq!(sim.c.get(&np, p.on_end.0), V::Fun(new_end));
         assert_eq!(sim.c.get(&np, p.target.0), V::F(1.0));
+
+        // The running fade's onEnd disposed the game (exit to title, load,
+        // reload: dispose clears its fields): the queued fade is dropped.
+        let prev = sim
+            .c
+            .obj(&[(p.on_break.0, V::Null), (p.on_end.0, V::Fun(old_end))]);
+        sim.c.set(&game, fp_f, prev.clone());
+        sim.run(p.fade_to, args(new_end));
+        sim.c.take("logError");
+        let V::Clo(chain, ctx) = sim.c.get(&prev, p.on_end.0) else {
+            panic!("prev.onEnd not chained")
+        };
+        sim.c.set(&game, fp_f, V::Null);
+        sim.c.set(&game, p.fading, V::B(false));
+        sim.c.put("env", "dispose", game.clone());
+        sim.call(chain, vec![*ctx]);
+        assert_eq!(sim.c.take("old").len(), 1);
+        assert!(sim.c.take("capture").is_empty(), "captured on a dead game");
+        assert_eq!(sim.c.get(&game, p.fading), V::B(false));
+        assert_eq!(sim.c.get(&game, fp_f), V::Null, "fade on a dead game");
+        sim.c.put("env", "dispose", V::Null);
+        sim.c.set(&game, disposed, V::B(false));
 
         // A breakable request (fadeOut) queued: no fadeIn lock taken.
         let prev = sim.c.obj(&[(p.on_break.0, V::Null), (p.on_end.0, V::Null)]);

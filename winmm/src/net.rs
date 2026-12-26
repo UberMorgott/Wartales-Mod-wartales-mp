@@ -2,7 +2,7 @@
 //! threads of the game process (relay, NAT mapper, punch socket, SDR bridge,
 //! master). It lives and dies with the game: no PID watch, no signals.
 
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpListener};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -165,7 +165,7 @@ fn run() {
     } else {
         let (m1, m2) = (mapper.clone(), mapper.clone());
         let endpoint: Arc<dyn Fn() -> anyhow::Result<nat::Endpoint> + Send + Sync> =
-            Arc::new(move || m1.endpoint());
+            Arc::new(move || m1.cached());
         let public_addr: Arc<dyn Fn() -> anyhow::Result<String> + Send + Sync> =
             Arc::new(move || m2.addr());
         (endpoint, public_addr, "0.0.0.0") // every interface: guests come from the internet
@@ -178,23 +178,41 @@ fn run() {
     crate::rand_bytes(&mut key);
 
     // The UDP socket for join codes behind NAT: same port number as the
-    // relay, its streams end on the relay port over loopback.
+    // relay. Its streams end on a loopback listener of their own, so the relay
+    // can tell a remote guest from this PC's game.
     let servers = if listen_host == "127.0.0.1" {
         &[][..] // harness: loopback only
     } else {
         nat::STUN_SERVERS
     };
-    let ps = match punch::open(port, &format!("127.0.0.1:{port}"), servers, log.clone()) {
-        Ok(ps) => Some(ps),
+    let opened = TcpListener::bind("127.0.0.1:0")
+        .map_err(anyhow::Error::from)
+        .and_then(|ln| {
+            let to = ln.local_addr()?.to_string();
+            Ok((punch::open(port, &to, servers, log.clone())?, ln))
+        });
+    let (ps, tunnels) = match opened {
+        Ok((ps, ln)) => (Some(ps), Some(ln)),
         Err(e) => {
             logf!(
                 log,
                 "punch: no UDP socket ({e:#}); join codes need a reachable TCP port"
             );
-            None
+            (None, None)
         }
     };
 
+    // A connection arriving on the public port from the internet is the only
+    // proof the endpoint is reachable; UPnP and STUN are hints.
+    let on_inbound: Arc<dyn Fn(SocketAddr) + Send + Sync> = {
+        let mapper = mapper.clone();
+        Arc::new(move |a| {
+            mapper.mark_inbound(a.ip());
+        })
+    };
+    rl.on_inbound = Some(on_inbound.clone());
+
+    let fresh = mapper.clone();
     let sdr_bridge = bridge.clone();
     let mut opts = master::Options {
         addr: master_addr.clone(),
@@ -205,6 +223,9 @@ fn run() {
         public_addr: Some(public_addr),
         transport: transport.into(),
         endpoint: Some(endpoint.clone()),
+        fresh_endpoint: Some(Arc::new(move || fresh.endpoint())),
+        on_inbound: Some(on_inbound),
+        lan: Some(punch::lan::interfaces),
         sdr_status: Some(Arc::new(move || sdr_bridge.status())),
         bridge: Some(bridge.clone()),
         link_key: u32::from_be_bytes(key),
@@ -212,19 +233,15 @@ fn run() {
         punch: ps.clone().map(|p| p as Arc<dyn Puncher>),
         ..master::Options::default()
     };
-    harness::punch(ps.as_deref(), &mut opts, &log);
+    harness::adjust(ps.as_deref(), &mut opts, &log);
     let ms = master::Server::new(opts);
+    if let Some(ps) = &ps {
+        let ms = Arc::downgrade(&ms);
+        ps.set_lan(move |q| ms.upgrade()?.lan_answer(q));
+    }
     {
         let ms = ms.clone();
         bridge.set_on_peer(move |c, peer| ms.serve_sdr_link(&c, peer));
-    }
-    // A connection arriving on the public port from the internet is the only
-    // proof the endpoint is reachable; UPnP and STUN are hints.
-    {
-        let mapper = mapper.clone();
-        rl.on_inbound = Some(Box::new(move |a: SocketAddr| {
-            mapper.mark_inbound(a.ip());
-        }));
     }
     logf!(log, "transport mode {transport} (direct relay once the public endpoint is verified by inbound traffic, else SDR for everything; \
                 manual codes use direct; Steam invitations retain SDR)");
@@ -239,17 +256,25 @@ fn run() {
     {
         let (rl, ms, errs, stop) = (Arc::new(rl), ms.clone(), errs.clone(), stop.clone());
         let addr = format!("{listen_host}:{port}");
-        service(&log, "relay", move || {
-            // shortcut: the relay's listener stays bound after a fatal error (relay has no close);
-            // its proxy-links are refused then, and the master is gone, so nobody can host.
-            let on_link = move |c: crate::conn::ConnRef| {
-                if stop.load(Ordering::SeqCst) {
-                    c.close();
-                } else {
-                    ms.serve_link(&c);
+        // shortcut: the relay's listeners stay bound after a fatal error (relay has no close);
+        // their proxy-links are refused then, and the master is gone, so nobody can host.
+        let on_link = Arc::new(move |c: crate::conn::ConnRef| {
+            if stop.load(Ordering::SeqCst) {
+                c.close();
+            } else {
+                ms.serve_link(&c);
+            }
+        });
+        if let Some(ln) = tunnels {
+            let (rl, log2, on_link) = (rl.clone(), log.clone(), on_link.clone());
+            service(&log, "relay-tunnels", move || {
+                if let Err(e) = rl.serve_tunnels(&ln, move |c| on_link(c)) {
+                    logf!(log2, "relay: the punch tunnels' listener failed: {e}");
                 }
-            };
-            if let Err(e) = rl.listen_and_serve(&addr, on_link) {
+            });
+        }
+        service(&log, "relay", move || {
+            if let Err(e) = rl.listen_and_serve(&addr, move |c| on_link(c)) {
                 let _ = errs.send(format!("relay: listen {addr}: {e}"));
             }
         });
@@ -263,6 +288,12 @@ fn run() {
         });
     }
     drop(errs);
+    {
+        // The router drops the port mapping when its lease runs out, and in a
+        // running game nobody asks for the endpoint again.
+        let mapper = mapper.clone();
+        service(&log, "nat-renew", move || mapper.keep_mapped());
+    }
 
     // Warm the public endpoint up so the first join code is instant.
     if let Some(ps) = ps.clone() {
@@ -344,12 +375,28 @@ fn fatal_notice(err: &str) {
 /// transport direct, and join codes advertising loopback (no UPnP/STUN).
 #[cfg(feature = "harness")]
 mod harness {
-    use std::net::SocketAddr;
+    use std::net::{Ipv4Addr, SocketAddr, TcpStream};
     use std::sync::Arc;
     use std::time::Instant;
 
     use super::{MASTER_ADDR, PORT};
     use crate::{logf, master, nat, punch, Log};
+
+    /// The made-up public address both players share (TEST-NET-3: no UDP
+    /// punch toward it is ever answered).
+    const WAN: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 17);
+
+    /// WARTALES_MP_TEST_LAN=1: both players sit behind one router without
+    /// hairpin (issue #17). A dial to its address lands on the dialing game
+    /// itself, a punch gets no answer, and only the LAN search finds the host.
+    /// =off: the search finds nobody either.
+    fn lan() -> Option<bool> {
+        match std::env::var("WARTALES_MP_TEST_LAN").ok()?.as_str() {
+            "1" => Some(true),
+            "off" => Some(false),
+            _ => None,
+        }
+    }
 
     pub fn instance() -> Option<u8> {
         let v = std::env::var("WARTALES_MP_TEST_INSTANCE").ok()?;
@@ -377,9 +424,15 @@ mod harness {
 
     pub fn endpoint(port: u16, log: &Log) -> Option<EndpointFn> {
         let n = instance()?;
+        // One router for both players (lan): its address leads back to the caller.
+        let ip = if lan().is_some() {
+            WAN
+        } else {
+            Ipv4Addr::LOCALHOST
+        };
         let ep = nat::Endpoint {
-            addr: format!("127.0.0.1:{port}"),
-            ip: Some([127, 0, 0, 1].into()),
+            addr: format!("{ip}:{port}"),
+            ip: Some(ip.into()),
             source: "harness",
             reachable: true,
             verified: true,
@@ -397,11 +450,37 @@ mod harness {
     /// The punch socket's address is its own loopback port (no STUN). With
     /// WARTALES_MP_TEST_PUNCH=1 the guest's direct TCP route is refused, so a
     /// join goes through the UDP punch route and the KCP tunnel end to end.
-    pub fn punch(ps: Option<&punch::Socket>, o: &mut master::Options, log: &Log) {
+    pub fn adjust(ps: Option<&punch::Socket>, o: &mut master::Options, log: &Log) {
         let (Some(_), Some(ps)) = (instance(), ps) else {
             return;
         };
-        let fixed = SocketAddr::from(([127, 0, 0, 1], ps.local_addr().port()));
+        // The endpoint above is final, and no broadcast leaves this PC.
+        o.fresh_endpoint = None;
+        o.lan = match lan() {
+            Some(true) => Some(|| vec![(Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST)]),
+            Some(false) => Some(Vec::new),
+            None => None,
+        };
+        let port = ps.local_addr().port();
+        let ip = if let Some(found) = lan() {
+            logf!(
+                log,
+                "WMP_TEST_SEAM: one router at {WAN} without hairpin, LAN search {}",
+                if found { "on" } else { "finds nobody" }
+            );
+            let own = SocketAddr::from((Ipv4Addr::LOCALHOST, o.relay_port));
+            o.dial_direct = Some(Arc::new(move |addr, timeout| {
+                let a: SocketAddr = addr.parse().map_err(std::io::Error::other)?;
+                let a = if a.ip() == WAN { own } else { a };
+                let c = TcpStream::connect_timeout(&a, timeout)?;
+                let _ = c.set_nodelay(true);
+                Ok(Arc::new(c))
+            }));
+            WAN
+        } else {
+            Ipv4Addr::LOCALHOST
+        };
+        let fixed = SocketAddr::from((ip, port));
         ps.set_fixed(fixed);
         logf!(log, "WMP_TEST_SEAM: punch address {fixed} (no STUN)");
         if std::env::var("WARTALES_MP_TEST_PUNCH").as_deref() == Ok("1") {
@@ -436,7 +515,7 @@ mod harness {
     ) -> Option<std::sync::Arc<dyn Fn() -> anyhow::Result<nat::Endpoint> + Send + Sync>> {
         None
     }
-    pub fn punch(_: Option<&punch::Socket>, _: &mut master::Options, _: &Log) {}
+    pub fn adjust(_: Option<&punch::Socket>, _: &mut master::Options, _: &Log) {}
 }
 
 #[cfg(test)]

@@ -89,6 +89,10 @@ pub struct User {
     /// From the join code; a link over SDR must present it.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub key: u32,
+    /// The guest's master (Server.nonce): a host that finds its own one here
+    /// was reached by itself. 0 from an older wartales-mp.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub nonce: u32,
     /// The guest's mod-file fingerprint; None from an older wartales-mp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub r#mod: Option<Info>,

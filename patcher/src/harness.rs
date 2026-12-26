@@ -34,6 +34,8 @@
 //                       lobby + LoadMultiGame, its join code is dump's
 //                       lobby.code); in game reload with Pause.doLoad's
 //                       solo / multiplayer mode.
+//       continue        the title menu's Continue button (its click handler,
+//                       TitlescreenWindow.continueGame); nowindow without one.
 //       join <code>     the title screen's join-by-code submit closure (the
 //                       only caller of Lobby.joinCode).
 //       slot            LobbyState.addSlot() (the lobby's "+": a loaded save
@@ -109,6 +111,12 @@
 //       take <idx> <n>  chest panel slot idx -> own inventory: MoveTo(dst, n) run
 //                       as the slot api's authority branch (_networkOperation);
 //                       "noauth" when this game has no authority on the source.
+//       gift <idx> <n>  own inventory slot idx -> the first other player's inventory,
+//                       the same MoveTo as the all-inventories give (also when that
+//                       player is gone: the give's own check is not run).
+//       pay <q> <Item>  a cost of one Item of quality q (-1: any) paid by me through
+//                       PlayerInventory.useList(checkChest = true), as a heal or a
+//                       craft pays; prints "harness: pay true|false" (its callback).
 //       job <traitId>   the first unit of me with a job (else its first unit):
 //                       removeTrait(old job), addTrait(id), as JobSelector does.
 //       learn <i> <id>  Unit.learnSkill(id) of getUnits()[i] (dump army order).
@@ -269,6 +277,8 @@ struct Ctx {
     header_multi: (RefField, RefType),
     load_game: RefFun,
     convert_game: RefFun,
+    /// TitlescreenWindow and its continueGame, the Continue button's handler.
+    title_continue: (RefType, RefFun),
     lmg_t: RefType,
     start_game: RefFun,
     add_slot: RefFun,
@@ -980,6 +990,8 @@ fn plan(code: &Bytecode) -> Result<Ctx> {
     }
     let load_game = mfn(load_t, "loadGame", &[load_t], void_t)?;
     let convert_game = mfn(load_t, "convertGame", &[load_t], void_t)?;
+    let menu_t = obj_type(code, "ui.win.TitlescreenWindow")?;
+    let title_continue = (menu_t, mfn(menu_t, "continueGame", &[menu_t], void_t)?);
     let lmg_t = obj_type(code, "ui.win.LoadMultiGame")?;
     let start_game = mfn(lmg_t, "startGame", &[lmg_t], void_t)?;
     let pause_backups = typed(code, pause_t, "backups", arr_t)?;
@@ -988,7 +1000,7 @@ fn plan(code: &Bytecode) -> Result<Ctx> {
     if !matches!(&code.types[on_click.1 .0], Type::Fun(f) if f.args.is_empty() && f.ret == void_t) {
         bail!("Element.onClick is not () -> Void");
     }
-    for t in [load_t, lmg_t, pause_t] {
+    for t in [load_t, menu_t, lmg_t, pause_t] {
         if !is_sub(code, t, win_t) {
             bail!("a harness window is not a ui.Window");
         }
@@ -1144,6 +1156,7 @@ fn plan(code: &Bytecode) -> Result<Ctx> {
         header_multi,
         load_game,
         convert_game,
+        title_continue,
         lmg_t,
         start_game,
         add_slot,
@@ -3232,6 +3245,7 @@ fn build(
     find: RefFun,
     fief_find: RefFun,
     fief_dump: RefFun,
+    pay: RefFun,
 ) -> Result<RefFun> {
     let st_g = add_global(code, c.i32_t);
     let tick_g = add_global(code, c.i32_t);
@@ -3335,6 +3349,7 @@ fn build(
     let s_console = gs("console ");
     let s_dump = gs("dump");
     let s_host = gs("host");
+    let s_continue = gs("continue");
     let s_join = gs("join ");
     let s_newgame = gs("newgame");
     let s_start = gs("start");
@@ -3389,6 +3404,8 @@ fn build(
     let s_talk = gs("talk");
     let s_put = gs("put ");
     let s_take = gs("take ");
+    let s_gift = gs("gift ");
+    let s_pay = gs("pay ");
     let s_noauth = gs("noauth");
     let s_refused = gs("refused");
     let s_png = gs(".png");
@@ -3455,6 +3472,7 @@ fn build(
     let win = r.r(c.win_t);
     let lmode = r.r(c.load_mode_t);
     let lw = r.r(c.load_t);
+    let menu = r.r(c.title_continue.0);
     let cur = r.r(c.load_current.1);
     let hdr = r.r(c.save_header.1);
     let multi = r.r(c.header_multi.1);
@@ -4101,6 +4119,25 @@ fn build(
     a.call(void, c.load_game, &[lw]);
     a.go("ack");
     a.label("not_host");
+
+    // verb: continue  (title screen: the Continue button)
+    verb(&mut a, s_continue, "not_continue", None);
+    reject_bench(&mut a);
+    a.gg(res, s_nowindow);
+    a.op(Opcode::Type {
+        dst: ty,
+        ty: c.title_continue.0,
+    });
+    a.call(win, find, &[ty]);
+    a.if_null(win, "ack");
+    a.op(Opcode::SafeCast {
+        dst: menu,
+        src: win,
+    });
+    a.call(void, c.title_continue.1, &[menu]);
+    a.gg(res, s_ok);
+    a.go("ack");
+    a.label("not_continue");
 
     // verb: join <code>  (title screen)
     verb(&mut a, s_join, "not_join", Some(k5));
@@ -4933,12 +4970,14 @@ fn build(
     a.if_null(d, "sd_lp");
     a.op(Opcode::SafeCast { dst: ob, src: d });
     a.loop_head("sd_up");
-    a.if_null(ob, "sd_lp");
+    a.if_null(ob, "sd_next");
     a.gg(scls, c.sdrag.slot_cls.0);
     a.call(b, c.base_check, &[scls, ob]);
     a.jmp(Opcode::JTrue { cond: b, offset: 0 }, "sd_got");
     a.fld(ob, ob, c.obj_parent);
     a.go("sd_up");
+    a.label("sd_next");
+    a.go("sd_lp");
     a.label("sd_got");
     // the edit option on (PREFS in memory only) and this slot draggable, as a
     // slot built with that option
@@ -5308,6 +5347,107 @@ fn build(
     a.gg(res, s_ok);
     a.go("ack");
     a.label("not_talk");
+
+    // verb: gift <idx> <n>  (own inventory -> the first other player's)
+    verb(&mut a, s_gift, "not_gift", Some(k5));
+    a.gg(res, s_nogame);
+    a.gg(gcls, c.game_g);
+    a.fld(g, gcls, c.game_inst);
+    a.if_null(g, "ack");
+    a.fld(gst, g, c.g.state);
+    a.if_null(gst, "ack");
+    a.fld(me, g, c.g.me.0);
+    a.if_null(me, "ack");
+    a.gg(res, s_noplayer);
+    a.fld(proxy, gst, c.state_players);
+    a.if_null(proxy, "ack");
+    a.fld(parr, proxy, c.proxy_array.0);
+    a.op(Opcode::SafeCast {
+        dst: list,
+        src: parr,
+    });
+    a.if_null(list, "ack");
+    a.fld(n, list, c.arr_len);
+    a.fld(arr, list, c.arr_arr.0);
+    a.int(ix, k0);
+    a.loop_head("gift_p");
+    a.jmp(
+        Opcode::JSGte {
+            a: ix,
+            b: n,
+            offset: 0,
+        },
+        "ack",
+    );
+    a.op(Opcode::GetArray {
+        dst: d,
+        array: arr,
+        index: ix,
+    });
+    a.op(Opcode::Incr { dst: ix });
+    a.op(Opcode::SafeCast { dst: oth, src: d });
+    a.if_null(oth, "gift_p");
+    a.jmp(
+        Opcode::JEq {
+            a: oth,
+            b: me,
+            offset: 0,
+        },
+        "gift_p",
+    );
+    a.fld(msrc, me, c.player_inv);
+    a.if_null(msrc, "ack");
+    a.fld(mdst, oth, c.player_inv);
+    a.if_null(mdst, "ack");
+    a.go("mv_args");
+    a.label("not_gift");
+
+    // verb: pay <q> <Item>
+    verb(&mut a, s_pay, "not_pay", Some(k4));
+    a.gg(res, s_nogame);
+    a.gg(gcls, c.game_g);
+    a.fld(g, gcls, c.game_inst);
+    a.if_null(g, "ack");
+    a.fld(me, g, c.g.me.0);
+    a.if_null(me, "ack");
+    a.fld(inv, me, c.player_inv);
+    a.if_null(inv, "ack");
+    a.gg(res, s_unknown);
+    a.gg(s2, s_sp);
+    a.call(i, c.index_of, &[s, s2, ni]);
+    a.int(kk, k1);
+    a.jmp(
+        Opcode::JSLt {
+            a: i,
+            b: kk,
+            offset: 0,
+        },
+        "ack",
+    );
+    a.int(kk, k0);
+    a.op(Opcode::ToDyn { dst: ni, src: i });
+    a.call(aid, c.substr, &[s, kk, ni]);
+    a.op(Opcode::Null { dst: ni });
+    a.op(Opcode::Incr { dst: i });
+    a.call(s, c.substr, &[s, i, ni]);
+    a.call(ni, c.parse_int, &[aid]);
+    a.if_null(ni, "ack");
+    a.op(Opcode::SafeCast { dst: cnt, src: ni });
+    a.jmp(
+        Opcode::JSGte {
+            a: cnt,
+            b: kk,
+            offset: 0,
+        },
+        "pay_q",
+    );
+    a.op(Opcode::Null { dst: ni });
+    a.label("pay_q");
+    a.call(void, pay, &[inv, s, ni]);
+    a.op(Opcode::Null { dst: ni });
+    a.gg(res, s_ok);
+    a.go("ack");
+    a.label("not_pay");
 
     // verbs: put <idx> <n> (own inventory -> chest panel), take <idx> <n> (chest
     // panel -> own inventory): MoveTo(dst, n) as the slot api's authority
@@ -7439,12 +7579,13 @@ fn build(
 }
 
 fn apply(code: &mut Bytecode, c: Ctx) -> Result<()> {
+    let pay = party_inventory::add_harness_pay(code, c.println)?;
     let uid = build_uid(code, &c)?;
     let find = build_find(code, &c)?;
     let collect = build_collect(code, &c)?;
     let fief_find = build_fief_find(code, &c)?;
     let fief_dump = build_fiefdump(code, &c, find, collect)?;
-    let tick = build(code, &c, find, fief_find, fief_dump)?;
+    let tick = build(code, &c, find, fief_find, fief_dump, pay)?;
     let (gu_fi, at, me) = c.get_user;
     insert_ops(
         &mut code.functions[gu_fi],
@@ -7601,6 +7742,10 @@ mod tests {
             .ops
             .iter()
             .any(|o| matches!(o, Opcode::Call2 { fun, .. } if *fun == fief_dump.findex)));
+        for f in &back.functions[orig.functions.len()..] {
+            check_flow(f);
+            check_types(&back, f, 0..f.ops.len());
+        }
         assert!(crate::jit_names::offending(&back).is_empty());
         let (a, b) = (&orig.functions[ml], &back.functions[ml]);
         assert!(matches!(b.ops[0], Opcode::Call0 { fun, .. } if fun == tick.findex));

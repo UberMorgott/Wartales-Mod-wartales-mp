@@ -445,34 +445,160 @@ pub(crate) mod testutil {
         }
     }
 
-    /// Switch.end marks the end of the expression, not a dispatch edge.
-    pub(crate) fn unreachable_ops(f: &Function) -> Vec<usize> {
+    /// Ops that may run right after `pc`. Switch.end marks the end of the
+    /// expression, not a dispatch edge.
+    fn next_ops(f: &Function, pc: usize) -> Vec<usize> {
+        let op = &f.ops[pc];
+        let mut edges = jump_targets(f, pc);
+        if matches!(op, Opcode::Switch { .. }) {
+            edges.pop();
+        }
+        if !matches!(
+            op,
+            Opcode::JAlways { .. }
+                | Opcode::Ret { .. }
+                | Opcode::Throw { .. }
+                | Opcode::Rethrow { .. }
+        ) && pc + 1 < f.ops.len()
+        {
+            edges.push(pc + 1);
+        }
+        edges
+    }
+
+    /// Ops that can run from `from` on; `next` gives the edges to follow.
+    fn reach(f: &Function, from: usize, next: impl Fn(usize) -> Vec<usize>) -> Vec<bool> {
         let mut seen = vec![false; f.ops.len()];
-        let mut work = vec![0];
+        let mut work = vec![from];
         while let Some(pc) = work.pop() {
-            if std::mem::replace(&mut seen[pc], true) {
-                continue;
-            }
-            let op = &f.ops[pc];
-            let mut edges = crate::jump_targets(f, pc);
-            if matches!(op, Opcode::Switch { .. }) {
-                edges.pop();
-            }
-            work.extend(edges);
-            if !matches!(
-                op,
-                Opcode::JAlways { .. }
-                    | Opcode::Ret { .. }
-                    | Opcode::Throw { .. }
-                    | Opcode::Rethrow { .. }
-            ) && pc + 1 < f.ops.len()
-            {
-                work.push(pc + 1);
+            if !std::mem::replace(&mut seen[pc], true) {
+                work.extend(next(pc));
             }
         }
+        seen
+    }
+
+    pub(crate) fn unreachable_ops(f: &Function) -> Vec<usize> {
+        let seen = reach(f, 0, |pc| next_ops(f, pc));
         (0..seen.len()).filter(|&i| !seen[i]).collect()
     }
 
+    /// Loop pairs `[outer head, inner head, outer last, inner last]` whose op
+    /// ranges overlap without nesting. HashLink v7's SSA JIT ends a loop at the
+    /// last back edge to its head and frees the registers live across it there,
+    /// so an inner loop that jumps straight back to the outer head from above
+    /// its own last back edge runs its tail with clobbered registers. Leave the
+    /// inner loop to a label after that edge and jump to the outer head there.
+    pub(crate) fn overlapping_loops(f: &Function) -> Vec<[usize; 4]> {
+        let mut last = std::collections::BTreeMap::new();
+        for i in 0..f.ops.len() {
+            for t in jump_targets(f, i).into_iter().filter(|&t| t <= i) {
+                last.insert(t, i);
+            }
+        }
+        let mut bad = vec![];
+        for (&h1, &l1) in &last {
+            for (&h2, &l2) in last.range(h1 + 1..) {
+                if h2 <= l1 && l1 < l2 {
+                    bad.push([h1, h2, l1, l2]);
+                }
+            }
+        }
+        bad
+    }
+
+    /// `(trap op, register)` for every register that is written inside a Trap,
+    /// may be read from its handler on, and is not written on every path to the
+    /// Trap. The SSA JIT does not save such a register: the handler reads
+    /// garbage. Void registers hold nothing: the compiler returns unset ones.
+    pub(crate) fn uninit_catch_regs(code: &Bytecode, f: &Function) -> Vec<(usize, u32)> {
+        let n = f.ops.len();
+        let is_trap = |op: &Opcode| matches!(op, Opcode::Trap { .. });
+        if !f.ops.iter().any(is_trap) {
+            return vec![];
+        }
+        let nargs = f.t.as_fun(code).expect("fun").args.len();
+        // Every opcode names the register it writes `dst`, but Setref writes through it.
+        let writes: Vec<Option<u32>> = f
+            .ops
+            .iter()
+            .map(|op| match op {
+                Opcode::Setref { .. } => None,
+                _ => crate::coop_spectate::dst_of(op).map(|r| r.0),
+            })
+            .collect();
+        let reads: Vec<Vec<u32>> = f
+            .ops
+            .iter()
+            .zip(&writes)
+            .map(|(op, w)| {
+                // Trap writes its register; the compiler's EndTrap carries a flag, not a register.
+                if matches!(op, Opcode::Trap { .. } | Opcode::EndTrap { .. }) {
+                    return vec![];
+                }
+                let d = format!("{op:?}");
+                let mut regs: Vec<u32> = d
+                    .split("Reg(")
+                    .skip(1)
+                    .map(|p| p[..p.find(')').unwrap()].parse().unwrap())
+                    .collect();
+                if w.is_some() && !matches!(op, Opcode::Incr { .. } | Opcode::Decr { .. }) {
+                    regs.remove(0); // dst comes first
+                }
+                regs
+            })
+            .collect();
+        // The edges of `pc` on which `r` is still unwritten.
+        let unwritten = |pc: usize, r: u32| {
+            if writes[pc] == Some(r) {
+                return vec![];
+            }
+            let mut e = next_ops(f, pc);
+            if matches!(f.ops[pc], Opcode::Trap { exc, .. } if exc.0 == r) {
+                e.retain(|&t| t == pc + 1);
+            }
+            e
+        };
+        let mut bad = vec![];
+        for trap in (0..n).filter(|&i| is_trap(&f.ops[i])) {
+            let Opcode::Trap { exc, .. } = f.ops[trap] else {
+                unreachable!()
+            };
+            let handler = jump_targets(f, trap)[0];
+            // Registers written in the protected block, up to the matching EndTrap.
+            let mut inside = std::collections::BTreeSet::new();
+            let mut seen = std::collections::HashSet::new();
+            let mut work = vec![(trap + 1, 0usize)];
+            while let Some((pc, depth)) = work.pop() {
+                if !seen.insert((pc, depth)) {
+                    continue;
+                }
+                inside.extend(writes[pc]);
+                match f.ops[pc] {
+                    Opcode::EndTrap { .. } if depth == 0 => {}
+                    Opcode::EndTrap { .. } => work.push((pc + 1, depth - 1)),
+                    Opcode::Trap { .. } => {
+                        work.push((pc + 1, depth + 1));
+                        work.push((jump_targets(f, pc)[0], depth));
+                    }
+                    _ => work.extend(next_ops(f, pc).into_iter().map(|t| (t, depth))),
+                }
+            }
+            for r in inside {
+                let void = matches!(code.types[f.regs[r as usize].0], Type::Void);
+                if (r as usize) < nargs || r == exc.0 || void {
+                    continue;
+                }
+                let live = reach(f, handler, |pc| unwritten(pc, r));
+                if (0..n).any(|pc| live[pc] && reads[pc].contains(&r))
+                    && reach(f, 0, |pc| unwritten(pc, r))[trap]
+                {
+                    bad.push((trap, r));
+                }
+            }
+        }
+        bad
+    }
     /// Jumps stay in range, backward jumps land on a Label, the function ends in Ret.
     pub(crate) fn check_flow(f: &Function) {
         let n = f.ops.len();
@@ -504,5 +630,157 @@ pub(crate) mod testutil {
             }
         }
         assert_eq!(b.regs[..a.regs.len()], a.regs[..]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testutil::*;
+    use super::*;
+
+    fn func(ops: Vec<Opcode>) -> Function {
+        Function {
+            name: hlbc::types::RefString(0),
+            t: RefType(0),
+            findex: RefFun(0),
+            regs: vec![RefType(1); 4],
+            ops,
+            lname: None,
+            debug_info: None,
+            assigns: None,
+            parent: None,
+        }
+    }
+
+    fn br(a: &mut Asm, l: &'static str) {
+        a.jmp(
+            Opcode::JTrue {
+                cond: Reg(0),
+                offset: 0,
+            },
+            l,
+        );
+    }
+
+    fn go(a: &mut Asm, l: &'static str) {
+        a.jmp(Opcode::JAlways { offset: 0 }, l);
+    }
+
+    fn ret(mut a: Asm) -> Function {
+        a.op(Opcode::Ret { ret: Reg(0) });
+        func(a.finish())
+    }
+
+    /// `for { [if continue;] for { .. } }`; the inner loop exits to `exit`.
+    fn nested(exit: &'static str, early_continue: bool) -> Function {
+        let mut a = Asm::new();
+        a.loop_head("outer");
+        br(&mut a, "end");
+        if early_continue {
+            br(&mut a, "outer");
+        }
+        a.loop_head("inner");
+        br(&mut a, exit);
+        br(&mut a, "inner");
+        go(&mut a, "inner");
+        a.label("next");
+        go(&mut a, "outer");
+        a.label("end");
+        ret(a)
+    }
+
+    #[test]
+    fn overlapping_loops_are_rejected() {
+        // The pingCell shape: the inner exit is the outer loop's last back edge.
+        let mut a = Asm::new();
+        a.loop_head("outer");
+        br(&mut a, "end");
+        a.loop_head("inner");
+        br(&mut a, "outer");
+        go(&mut a, "inner");
+        a.label("end");
+        assert_eq!(overlapping_loops(&ret(a)), [[0, 2, 3, 4]]);
+
+        assert!(overlapping_loops(&nested("next", false)).is_empty());
+        assert!(overlapping_loops(&nested("next", true)).is_empty());
+        // `continue outer` from inside the inner loop, with a later outer back edge.
+        assert!(overlapping_loops(&nested("outer", false)).is_empty());
+
+        let mut a = Asm::new();
+        for (head, end) in [("a", "a_end"), ("b", "b_end")] {
+            a.loop_head(head);
+            br(&mut a, end);
+            go(&mut a, head);
+            a.label(end);
+        }
+        assert!(overlapping_loops(&ret(a)).is_empty());
+    }
+
+    #[test]
+    fn catch_reads_only_registers_written_before_the_trap() {
+        // `[r1 = null;] try { r1 = null } catch (r2) { [r1 = null;] use(r1) }`
+        let f = |before: Option<bool>, in_catch: bool| {
+            let mut a = Asm::new();
+            if before == Some(false) {
+                br(&mut a, "try"); // the write before the Trap does not dominate it
+            }
+            if before.is_some() {
+                a.op(Opcode::Null { dst: Reg(1) });
+            }
+            a.label("try");
+            let exc = Reg(2);
+            a.jmp(Opcode::Trap { exc, offset: 0 }, "catch");
+            a.op(Opcode::Null { dst: Reg(1) });
+            a.op(Opcode::EndTrap { exc });
+            go(&mut a, "end");
+            a.label("catch");
+            if in_catch {
+                a.op(Opcode::Null { dst: Reg(1) });
+            }
+            a.op(Opcode::Throw { exc: Reg(1) });
+            a.label("end");
+            ret(a)
+        };
+        let bad = |f: &Function, nargs: usize, r: Type| {
+            let fun = Type::Fun(TypeFun {
+                args: vec![RefType(1); nargs],
+                ret: RefType(1),
+            });
+            let mut code = Bytecode::default();
+            code.types = vec![fun, r];
+            uninit_catch_regs(&code, f)
+        };
+        assert_eq!(bad(&f(None, false), 1, Type::Dyn), [(0, 1)]);
+        assert_eq!(bad(&f(Some(false), false), 1, Type::Dyn), [(2, 1)]);
+        assert!(bad(&f(Some(true), false), 1, Type::Dyn).is_empty());
+        assert!(bad(&f(None, true), 1, Type::Dyn).is_empty());
+        assert!(bad(&f(None, false), 2, Type::Dyn).is_empty()); // r1 is an argument
+        assert!(bad(&f(None, false), 1, Type::Void).is_empty());
+    }
+
+    /// Every function of both images, as the game ships them and fully patched
+    /// (run with and without `--features harness`), is safe for the SSA JIT.
+    #[test]
+    fn no_jit_unsafe_shapes_in_either_image() {
+        let mut bad = vec![];
+        for name in ["hlboot.dat", "sdlboot.dat"] {
+            let Ok(image) = std::fs::read(std::path::Path::new(HLBOOT).with_file_name(name)) else {
+                eprintln!("skipped: {name} not found");
+                continue;
+            };
+            let patched = patch_image(&image).expect("patch");
+            for (kind, code) in [("vanilla", read(&image)), ("patched", read(&patched))] {
+                for f in &code.functions {
+                    let at = format!("{kind} {name} {}@{}", s(&code, f.name), f.findex.0);
+                    for l in overlapping_loops(f) {
+                        bad.push(format!("{at}: overlapping loops {l:?}"));
+                    }
+                    for (trap, r) in uninit_catch_regs(&code, f) {
+                        bad.push(format!("{at}: catch of trap {trap} reads unset r{r}"));
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{} found:\n{}", bad.len(), bad.join("\n"));
     }
 }

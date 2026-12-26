@@ -400,6 +400,21 @@ pub fn decode_any(s: &str) -> Result<Code> {
     }
 }
 
+/// Hides the join and reply codes in a text meant for the log: players attach
+/// it to public bug reports.
+pub fn mask(s: &str) -> String {
+    s.split_inclusive(|c: char| !c.is_ascii_alphanumeric())
+        .map(|w| {
+            let word = w.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
+            if decode_any(word).is_ok() {
+                format!("(code){}", &w[word.len()..])
+            } else {
+                w.into()
+            }
+        })
+        .collect()
+}
+
 pub fn normalize(s: &str) -> String {
     s.chars()
         .map(|c| {
@@ -463,6 +478,19 @@ mod tests {
             .replace('0', "o");
         let got = decode_endpoint(&munged).unwrap();
         assert_eq!((got.ip, got.port), (IpAddr::from([10, 0, 0, 7]), 14250));
+    }
+
+    #[test]
+    fn mask_hides_codes_only() {
+        let reply = encode_reply(ep(0, [115, 128, 5, 53], 1029)).unwrap();
+        assert_eq!(reply, "81SR019N0G2GV");
+        assert_eq!(
+            mask(&format!(
+                "host at 115.128.5.53:14250: {reply}. Host enters {reply}"
+            )),
+            "host at 115.128.5.53:14250: (code). Host enters (code)"
+        );
+        assert_eq!(mask(""), "");
     }
 
     #[test]

@@ -21,9 +21,9 @@ mod tests;
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -34,7 +34,7 @@ use serde_json::{json, Value};
 use crate::applog::{headers, trunc};
 use crate::conn::ConnRef;
 use crate::sdrbridge::{Bridge, Status};
-use crate::{link, logf, modver, nat, punch, uid, wsx, Log};
+use crate::{code, link, logf, modver, nat, punch, uid, wsx, Log};
 
 pub use lobby::DIRECT_LOBBY_MARK;
 pub use route::{Puncher, DEFAULT_DIRECT_TIMEOUT};
@@ -94,6 +94,7 @@ impl Peer for link::Peer {
 }
 
 type EndpointFn = dyn Fn() -> anyhow::Result<nat::Endpoint> + Send + Sync;
+type InboundFn = dyn Fn(SocketAddr) + Send + Sync;
 type DialFn = dyn Fn(&str, Duration) -> io::Result<ConnRef> + Send + Sync;
 
 /// Configures the master.
@@ -110,7 +111,12 @@ pub struct Options {
     /// MODE_AUTO, MODE_DIRECT or MODE_SDR ("" = auto).
     pub transport: String,
     /// The full public endpoint verdict, for the transport choice; None = unknown.
+    /// It answers at once once known, maybe with an address that is being refreshed.
     pub endpoint: Option<Arc<EndpointFn>>,
+    /// endpoint, but waits for that refresh; None = endpoint is always current.
+    pub fresh_endpoint: Option<Arc<EndpointFn>>,
+    /// Sees the source of every proxy-link over TCP that is not our own.
+    pub on_inbound: Option<Arc<InboundFn>>,
     /// The verdict on the SDR transport; None = unknown.
     pub sdr_status: Option<Arc<dyn Fn() -> Status + Send + Sync>>,
     /// Carries the proxy-link over SDR; None = the lobby phase only travels over TCP.
@@ -126,6 +132,8 @@ pub struct Options {
     pub dial_direct: Option<Arc<DialFn>>,
     /// The UDP socket for join codes behind NAT; None = TCP only.
     pub punch: Option<Arc<dyn Puncher>>,
+    /// Where to search for a host that shares our public address; None = nowhere.
+    pub lan: Option<fn() -> Vec<punch::lan::Iface>>,
 }
 
 impl Default for Options {
@@ -139,6 +147,8 @@ impl Default for Options {
             public_addr: None,
             transport: String::new(),
             endpoint: None,
+            fresh_endpoint: None,
+            on_inbound: None,
             sdr_status: None,
             bridge: None,
             link_key: 0,
@@ -146,6 +156,7 @@ impl Default for Options {
             direct_timeout: Duration::ZERO,
             dial_direct: None,
             punch: None,
+            lan: None,
         }
     }
 }
@@ -153,6 +164,9 @@ impl Default for Options {
 impl Puncher for punch::Socket {
     fn ready(&self) -> bool {
         punch::Socket::ready(self)
+    }
+    fn mapped(&self) -> Option<IpAddr> {
+        punch::Socket::mapped(self)
     }
     fn endpoint(&self) -> anyhow::Result<punch::StunResult> {
         punch::Socket::endpoint(self)
@@ -182,6 +196,10 @@ struct State {
 pub struct Server {
     opt: Options,
     me: Weak<Server>,
+    /// Tells our own link hello from everybody else's; never 0.
+    nonce: u32,
+    /// How many of our own links came back to us.
+    self_links: AtomicU32,
     st: Mutex<State>,
     lob: Mutex<lobby::Lobbies>,
 }
@@ -391,9 +409,13 @@ impl Peer for Session {
 
 impl Server {
     pub fn new(opt: Options) -> Arc<Server> {
+        let mut nonce = [0u8; 4];
+        crate::rand_bytes(&mut nonce);
         Arc::new_cyclic(|me| Server {
             opt,
             me: me.clone(),
+            nonce: u32::from_ne_bytes(nonce) | 1,
+            self_links: AtomicU32::new(0),
             st: Mutex::default(),
             lob: Mutex::default(),
         })
@@ -557,7 +579,7 @@ impl Server {
             sess.user_id()
         );
         let p: PeerRef = sess.clone();
-        self.peer_gone(&p);
+        self.peer_gone(&p, "");
         let mut st = self.state();
         if st.local.as_ref().is_some_and(|l| Arc::ptr_eq(l, &sess)) {
             st.local = None;
@@ -580,7 +602,13 @@ impl Server {
         let reply = match self.handle(&e.cmd, args, &p, Some(sess)) {
             Err(err) => {
                 let msg = format!("{err:#}");
-                logf!(log, "master: -> #{} {} err {}", e.uid, e.cmd, trunc(&msg));
+                logf!(
+                    log,
+                    "master: -> #{} {} err {}",
+                    e.uid,
+                    e.cmd,
+                    trunc(&code::mask(&msg))
+                );
                 link::Envelope {
                     uid: e.uid.wrapping_neg(),
                     cmd: "err".into(),
@@ -621,6 +649,17 @@ impl Server {
         let addr = c.peer_addr().map_or("pipe".into(), |a| a.to_string());
         let (log, key, a) = (self.opt.log.clone(), self.opt.link_key, addr.clone());
         self.serve_peer(c, false, "proxy-link", &addr, move |u| {
+            if u.nonce == self.nonce {
+                self.self_links.fetch_add(1, Ordering::SeqCst); // before the refusal is sent
+                logf!(
+                    log,
+                    "proxy-link: connection from {a} refused: it is this game's own (the router sent it back here)"
+                );
+                anyhow::bail!("the address leads back to this PC, not to the host");
+            }
+            if let (Some(f), Some(a)) = (&self.opt.on_inbound, c.peer_addr()) {
+                f(a); // somebody else spoke: the port is reachable from there
+            }
             if u.key != 0 && u.key != key {
                 logf!(
                     log,
@@ -701,7 +740,7 @@ impl Server {
             |peer| {
                 logf!(log, "link: {kind} from {addr} ({}) closed", peer.user_id());
                 let p: PeerRef = peer.clone();
-                self.peer_gone(&p);
+                self.peer_gone(&p, "");
             },
         );
     }

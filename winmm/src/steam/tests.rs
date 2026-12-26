@@ -401,6 +401,7 @@ fn lost_peer_gets_one_close() {
 
     // SessionFailed_t is a loss too.
     t.arm_peer(FAILED, sid_failed);
+    set_session_state(FAILED, 5, 5003);
     assert!(fire_session_failed(
         FAILED,
         5003,
@@ -437,6 +438,54 @@ fn lost_peer_gets_one_close() {
     }
     let (from, d) = t.read(1).unwrap();
     assert!(from == NEVER && d.len() == 1);
+}
+
+/// A loss gets its whole confirmation window even when the clock moves on
+/// during the tick that sees it.
+#[test]
+fn loss_seen_mid_tick_is_not_closed_at_once() {
+    let _g = serial();
+    const SLOW: u64 = 76_561_198_000_000_009;
+    let t = ready();
+    t.arm_peer(SLOW, [1, 0, 0, 0]);
+    set_info_ms(1);
+    set_session_state(SLOW, 5, 4000);
+    t.t.tick();
+    assert!(t.has("sdr: session with 76561198000000009 lost"));
+    t.sleep(1000);
+    assert!(
+        !t.has("injected close for"),
+        "closed before the window was over"
+    );
+    set_session_state(SLOW, 3, 0);
+    t.sleep(4000);
+    assert!(
+        !t.has("injected close for"),
+        "the recovered session was closed"
+    );
+    set_session_state(SLOW, 5, 4000);
+    assert!(t.wait("injected close for 76561198000000009", 5000));
+}
+
+/// SessionFailed, then connected again before the next tick: the state the
+/// ticks see never changed, and the session lives.
+#[test]
+fn reconnect_between_ticks_is_not_a_loss() {
+    let _g = serial();
+    const FAST: u64 = 76_561_198_000_000_010;
+    let t = ready();
+    t.arm_peer(FAST, [2, 0, 0, 0]);
+    assert!(fire_session_failed(FAST, 4000, "relay hiccup"));
+    assert!(t.has("sdr: session with 76561198000000010 lost (SessionFailed"));
+    t.sleep(5000);
+    assert!(
+        !t.has("injected close for"),
+        "the recovered session was closed"
+    );
+    assert!(t.avail(0).is_none());
+    // A later real loss still gets its close.
+    set_session_state(FAST, 5, 4000);
+    assert!(t.wait("injected close for 76561198000000010", 5000));
 }
 
 /// A co-op reload: stop (code 8 + close) then rejoin under a new sid over

@@ -136,7 +136,8 @@ gates effects on `fief.level > 0` and persistent `FiefPlaceData` readiness via
 `getData(..., &false)`, runs the root + built-place effects pass with
 `clearSelfEffectCache` also clearing `mapApps` unconditionally, rebuilds open
 Fief windows, and updates local objects and (independently deferred) view
-without broadcast RPCs. Moves `Fief.onRest`'s `updateEffects` after mercenary
+without broadcast RPCs. An exception in the effects pass is printed as `mp: fief
+effects flush failed: ...` and rethrown. Moves `Fief.onRest`'s `updateEffects` after mercenary
 garrison assignment, and extends `FiefCounterDisplay.update` to also dirty the
 UI when `needs` changes. No new RPCs, save fields, or changes to DLC ownership
 checks.
@@ -706,7 +707,13 @@ and its `getServerID` (Game.hx:3058-3061) refused every user without a
 host right away (same guards as Pause, plus `!get_isLocalP2P()`), and
 `getServerID` admits an unknown user while `state.players.length` is below the
 lobby's `maxPlayers` (4, read from `createLobby`); a full party is still
-refused. Log: `mp: drop-in: new player admitted <uid>`. The newcomer owns no
+refused. Log: `mp: drop-in: new player admitted <uid>`. That gate answers in the
+lobby, so two users can be admitted for one seat: the host's Join handler counts
+the players again (without the listed `playersRemoved`) right before it creates
+one. A refused guest gets the `Join` message back, is stopped, and leaves to the
+title with the lobby-full text; a user who already has a player always gets in.
+Log: `mp: drop-in: party full, refused <uid>` (host), `mp: drop-in: the host's
+party is full, leaving` (guest). The newcomer owns no
 units until someone gives them some: in camp, unit sheet, Stats tab,
 Transfer (vanilla `UnitInfo.transferUnit` / `PlayersPanel`; shown in camp
 mode only, enabled for the unit's owner; the host owns the units of players
@@ -966,6 +973,13 @@ rebuilt only when round/slots/unit state change.
 `entrypoint` op 0 (HashLink v7's SSA JIT hardcodes pointer-typed `OGetGlobal`).
 `jit_names` inserts a `Nop` between a `NullCheck` and a call to a patch-added
 function whose first argument was checked, preventing a JIT NULL-name hash crash.
+Two more shapes are miscompiled, and `asm.rs` (`no_jit_unsafe_shapes_in_either_image`)
+rejects them in every function of both fully patched images. `overlapping_loops`:
+an inner loop must not jump back to the outer loop's head from above its own last
+back edge (registers live across the loop are freed too early); leave it to a
+label after that edge and jump to the outer head from there. `uninit_catch_regs`:
+a register written inside a `Trap` and read from its handler on must be written
+on every path before the `Trap`.
 
 **Trade caravan sync** (`src/caravan_sync.rs`): fixes invisible roaming trade
 caravans on co-op clients. (A) In `ent.roaming.Caravan.update`, when

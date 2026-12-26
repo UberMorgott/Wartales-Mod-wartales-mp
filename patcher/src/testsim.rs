@@ -324,6 +324,7 @@ impl<'a> Sim<'a> {
                 Opcode::SMod { dst, a, b } => r[rr(dst)] = V::I(num(&r[rr(a)]) % num(&r[rr(b)])),
                 Opcode::And { dst, a, b } => r[rr(dst)] = V::I(num(&r[rr(a)]) & num(&r[rr(b)])),
                 Opcode::Or { dst, a, b } => r[rr(dst)] = V::I(num(&r[rr(a)]) | num(&r[rr(b)])),
+                Opcode::Xor { dst, a, b } => r[rr(dst)] = V::I(num(&r[rr(a)]) ^ num(&r[rr(b)])),
                 Opcode::Shl { dst, a, b } => r[rr(dst)] = V::I(num(&r[rr(a)]) << num(&r[rr(b)])),
                 Opcode::SShr { dst, a, b } => r[rr(dst)] = V::I(num(&r[rr(a)]) >> num(&r[rr(b)])),
                 Opcode::UShr { dst, a, b } => {

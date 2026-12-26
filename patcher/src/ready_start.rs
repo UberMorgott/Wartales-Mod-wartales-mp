@@ -43,6 +43,11 @@
 // 4. Host reloads rebuild `options.multi` without `playersRemoved`, losing the
 //    lobby's absent-player list (affecting both checkPlayersReady and
 //    gameplayStart's removingPlayers).
+//    A listed player who joins after all is taken off that list once their Join
+//    is done, drop-ins into the running game included: they have an ent.Player
+//    again, and the next reload's removingPlayers would give its units and items
+//    to the host and delete it. The list lives in memory only (Game.options.multi
+//    and our cache; no save holds it), so no save carries a stale entry.
 // 5. Game.update gates checkPlayersReady on `isMulti` (which can skip a
 //    1-player host session) and can run before `start()` finishes.
 //
@@ -51,7 +56,7 @@
 //   startServer callback:          readyHostLoaded(this) after Game.start();
 //                                  `playerCount == 1` gameplayStart -> checkPlayersReady
 //   Game.update (op 0):            readyTick(this)
-//   host.onMessage (Join):         readyJoined(client) right after SyncDone send
+//   host.onMessage (Join):         readyJoined(this, client) right after SyncDone send
 //   host.onMessage (ReadyToStart): if (!readyMark(this, client)) return
 //   Game.checkPlayersReady:
 //     op 0:                        if (!readyPrep(this)) return
@@ -1559,13 +1564,14 @@ fn add_fix(code: &mut Bytecode, p: &Plan, g: &Globals, is_latest: RefFun) -> Res
     push_fn(code, vec![p.game_t], p.void_t, r.0, a.finish(), p.dbg_file)
 }
 
-/// readyJoined(c): the host finished handling c's Join (sent SyncDone).
+/// readyJoined(game, c): the host finished handling c's Join (sent SyncDone).
 /// Records `c` in `synced` and its UID in `seen_u` (so a short Join + drop
-/// between two update frames is immediately known as having left).
-fn add_joined(code: &mut Bytecode, p: &Plan, g: &Globals) -> Result<RefFun> {
+/// between two update frames is immediately known as having left), and takes
+/// the UID off `playersRemoved`: a late joiner never reaches readyMark.
+fn add_joined(code: &mut Bytecode, p: &Plan, g: &Globals, removed: RefFun) -> Result<RefFun> {
     let cls_t = code.globals[p.cwt_cls.0];
-    let mut r = Regs(vec![p.nc_t]);
-    let c = Reg(0);
+    let mut r = Regs(vec![p.game_t, p.nc_t]);
+    let (game, c) = (Reg(0), Reg(1));
     let (synced, seen_u, cls, cw, u, uid, b, n, v) = (
         r.r(p.arr_t),
         r.r(p.arr_t),
@@ -1646,6 +1652,12 @@ fn add_joined(code: &mut Bytecode, p: &Plan, g: &Globals) -> Result<RefFun> {
         },
         "end",
     );
+    a.op(Opcode::Call2 {
+        dst: v,
+        fun: removed,
+        arg0: game,
+        arg1: uid,
+    });
     a.op(Opcode::GetGlobal {
         dst: seen_u,
         global: g.seen_u,
@@ -1671,7 +1683,14 @@ fn add_joined(code: &mut Bytecode, p: &Plan, g: &Globals) -> Result<RefFun> {
     });
     a.label("end");
     a.op(Opcode::Ret { ret: v });
-    push_fn(code, vec![p.nc_t], p.void_t, r.0, a.finish(), p.dbg_file)
+    push_fn(
+        code,
+        vec![p.game_t, p.nc_t],
+        p.void_t,
+        r.0,
+        a.finish(),
+        p.dbg_file,
+    )
 }
 
 /// readySendTo(game, c): true if c sent an accepted ReadyToStart AND is the
@@ -3198,7 +3217,7 @@ fn apply(code: &mut Bytecode, p: Plan) -> Result<()> {
     let skip = add_skip(code, &p, &g)?;
     let hold = add_hold(code, &p, &g, is_latest)?;
     let tick = add_tick(code, &p, &g, fix, removed, all_ready)?;
-    let joined = add_joined(code, &p, &g)?;
+    let joined = add_joined(code, &p, &g, removed)?;
     let send_to = add_send_to(code, &p, &g, is_latest)?;
 
     // 0a. Game.gameOver backup restart: copy playersRemoved onto rebuilt multi.
@@ -3292,14 +3311,15 @@ fn apply(code: &mut Bytecode, p: Plan) -> Result<()> {
         bail!("the hasGameplayStarted test moved");
     };
     *offset -= n;
-    // Join case: readyJoined(client) right after sendMessage(SyncDone).
+    // Join case: readyJoined(this, client) right after sendMessage(SyncDone).
     insert_ops(
         f,
         p.join_done_at,
-        vec![Opcode::Call1 {
+        vec![Opcode::Call2 {
             dst: v,
             fun: joined,
-            arg0: Reg(1),
+            arg0: Reg(0),
+            arg1: Reg(1),
         }],
     );
 
@@ -3428,13 +3448,24 @@ mod tests {
         pub(super) const COUNT: usize = 15;
     }
 
-    /// Patches a copy of the installed game (skipped when absent): only
+    /// Both installed images (absent ones are skipped).
+    fn both() -> Vec<Vec<u8>> {
+        [HLBOOT, r"D:\Steam\steamapps\common\Wartales\sdlboot.dat"]
+            .iter()
+            .filter_map(|p| std::fs::read(p).ok())
+            .collect()
+    }
+
+    #[test]
+    fn patches_installed_game() {
+        both().into_iter().for_each(patches_image);
+    }
+
+    /// Patches a copy of an installed image: only
     /// gameOver restart, Game.dispose, startServer, its callback, Game.update,
     /// host.onMessage and checkPlayersReady change, the new functions are well
     /// typed, the image round-trips, and a second pass changes nothing.
-    #[test]
-    fn patches_installed_game() {
-        let Some(image) = game() else { return };
+    fn patches_image(image: Vec<u8>) {
         let orig = read(&image);
         let p = plan(&orig).expect("plan");
         let touched = [
@@ -3716,7 +3747,7 @@ mod tests {
             };
             self.owners.insert(c, pl);
             if self.patched() {
-                self.call(self.fun(k::JOINED), vec![V::R(c)]);
+                self.call(self.fun(k::JOINED), vec![V::R(self.game), V::R(c)]);
             }
         }
         /// The connection drops: hxbit takes it out of host.clients.
@@ -4339,6 +4370,50 @@ mod tests {
         assert_eq!(s.events, [Ev::Start, Ev::Send(a)]);
     }
 
+    /// B and C are absent at the load, B drops in once the game runs, the host
+    /// reloads: B is no longer listed as removed (removingPlayers would give B's
+    /// units and items to the host), the start waits for B, C stays listed.
+    #[test]
+    fn reload_keeps_a_dropped_in_player() {
+        for image in both() {
+            let orig = read(&image);
+            let mut code = read(&image);
+            patch_ready_start(&mut code);
+            let p = plan(&orig).expect("plan");
+            let nf = orig.functions.len();
+            let mut s = Sim::new(&code, &p, &["host", "a", "b", "c"], Some(nf));
+            let r = s.removed;
+            s.list(r).push(V::S("b".into()));
+            s.list(r).push(V::S("c".into()));
+            let a = s.connect("a");
+            s.ready(a);
+            assert!(s.started());
+            assert_eq!(s.list(r).len(), 2, "both were absent at the start");
+            // gameplayStart -> removingPlayers takes the listed players out.
+            let players = s.players;
+            s.list(players).truncate(2);
+            let b = s.connect("b");
+            assert_eq!(s.list(r).clone(), [V::S("c".into())]);
+            s.ready(b);
+            s.frame();
+            assert_eq!(s.list(r).clone(), [V::S("c".into())]);
+
+            s.events.clear();
+            let clients = s.clients;
+            s.list(clients).clear();
+            s.owners.clear();
+            let multi = s.obj();
+            s.reload_host(multi);
+            let (a, b) = (s.connect("a"), s.connect("b"));
+            s.ready(a);
+            assert!(!s.started(), "started while B was still loading");
+            s.ready(b);
+            assert_eq!(s.get(multi, p.multi_removed.0), V::R(r));
+            assert_eq!(s.list(r).clone(), [V::S("c".into())]);
+            assert_eq!(s.events, [Ev::Start, Ev::Send(a), Ev::Send(b)]);
+        }
+    }
+
     /// An absent player who came back before the reload is taken off the
     /// remembered playersRemoved list when it sends ReadyToStart.
     #[test]
@@ -4475,9 +4550,9 @@ mod tests {
         assert_eq!(s.events[3..], [Ev::Send(j2)]);
     }
 
-    /// The start goes only to clients whose ReadyToStart was accepted: R
-    /// (removed in the lobby, back and synced, outside the wait) is still
-    /// loading when A's ReadyToStart starts; R's own takes the late path.
+    /// The start goes only to clients whose ReadyToStart was accepted: R,
+    /// removed in the lobby, came back and is still loading when A is ready.
+    /// Its Join gave it its player back, so the start waits for R too.
     #[test]
     fn start_goes_only_to_ready_clients() {
         let Some((orig, code)) = images() else { return };
@@ -4489,10 +4564,69 @@ mod tests {
         let r = s.connect("r");
         s.frame();
         s.ready(a);
-        assert!(s.started());
-        assert_eq!(s.events, [Ev::Start, Ev::Send(a)]);
+        assert!(!s.started(), "started while R was still loading");
         s.ready(r);
-        assert_eq!(s.events[2..], [Ev::Send(r)]);
+        assert_eq!(s.events, [Ev::Start, Ev::Send(a), Ev::Send(r)]);
+    }
+
+    /// R, removed in the lobby, holds nothing up while absent. Once its Join is
+    /// done the start waits for R as for any other player -
+    /// for its ReadyToStart, for a reconnect's, and not at all once it is gone.
+    #[test]
+    fn a_removed_player_who_rejoins_is_waited_for_like_the_others() {
+        for image in both() {
+            let orig = read(&image);
+            let mut code = read(&image);
+            patch_ready_start(&mut code);
+            let p = plan(&orig).expect("plan");
+            let nf = orig.functions.len();
+            for case in ["never back", "ready first", "drops", "drops last", "reconnects"] {
+                let mut s = Sim::new(&code, &p, &["host", "a", "r"], Some(nf));
+                let removed = s.removed;
+                s.list(removed).push(V::S("r".into()));
+                let a = s.connect("a");
+                s.frame();
+                if case == "never back" {
+                    s.ready(a);
+                    assert_eq!(s.events, [Ev::Start, Ev::Send(a)], "{case}");
+                    assert_eq!(s.list(removed).clone(), [V::S("r".into())]);
+                    continue;
+                }
+                let r = s.connect("r");
+                s.frame();
+                assert!(s.list(removed).is_empty(), "{case}");
+                match case {
+                    "ready first" => {
+                        s.ready(r);
+                        assert!(!s.started(), "{case}: A is still loading");
+                        s.ready(a);
+                        assert_eq!(s.events, [Ev::Start, Ev::Send(a), Ev::Send(r)]);
+                    }
+                    "drops" => {
+                        s.drop_client(r);
+                        s.frame();
+                        s.ready(a);
+                        assert_eq!(s.events, [Ev::Start, Ev::Send(a)], "{case}");
+                    }
+                    "drops last" => {
+                        s.ready(a);
+                        assert!(!s.started(), "{case}: R is still loading");
+                        s.drop_client(r);
+                        s.frame();
+                        assert_eq!(s.events, [Ev::Start, Ev::Send(a)], "{case}");
+                    }
+                    _ => {
+                        s.drop_client(r);
+                        let r2 = s.connect("r");
+                        s.ready(a);
+                        s.frame();
+                        assert!(!s.started(), "{case}: R2 is still loading");
+                        s.ready(r2);
+                        assert_eq!(s.events, [Ev::Start, Ev::Send(a), Ev::Send(r2)]);
+                    }
+                }
+            }
+        }
     }
 
     /// Overlapping connections for the same UID in host.clients:

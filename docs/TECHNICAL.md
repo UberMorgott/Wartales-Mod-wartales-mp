@@ -274,7 +274,11 @@ master encodes its endpoint (`ip:port`, re-discovered via UPnP then STUN for
 each code, since the address can change) and, when the SDR bridge is up, its
 Steam account plus a key, into one Crockford-base32 code. A guest entering
 that code tries the routes in order: a proxy-link over TCP to the endpoint
-(3 s to connect, 5 s for the first answer), then a stream over the SDR bridge
+(3 s to connect, 5 s for the first answer), beside it a search on the local
+network when the host shares the guest's public address (`punch/lan.rs`: a UDP
+broadcast on the host's port from every interface, 2 s, with a hash of the code
+instead of the code; a host found this way is joined and its relay reached at its
+LAN address), then a stream over the SDR bridge
 to that Steam id (8 s per command) — well inside the game's own 20 s — and
 from then on both games see one lobby. The guest's game then
 connects to the host's relay directly (direct transport) or, when the host's

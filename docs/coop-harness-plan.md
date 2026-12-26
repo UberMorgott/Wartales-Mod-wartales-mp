@@ -14,6 +14,10 @@ The test seam is compiled **only** when the `harness` Cargo feature is enabled (
 - **Hardlinked game copies (`tools/harness/setup.ps1`):**
   - Creates `D:\WartalesTest\{A,B}` via NTFS hardlinks to the read-only game files (same volume, zero extra GB) plus private copies of writable state (`save\`, `prefs.sav`, `console.json`, `cache\`, and test `winmm.dll`). The real Steam folder is never modified.
   - Each run isolates `LOCALAPPDATA` under `D:\WartalesTest\runs\<stamp>\{A,B}` for separate `shim.log`, `wartales-mp.log`, patched `hlboot.dat`/`sdlboot.dat` copies, and harness files.
+- **Join-route modes** (set in the shell before `coop.ps1 start`; both instances inherit them):
+  - `WARTALES_MP_TEST_PUNCH=1` — no direct TCP route; joins use the UDP punch route.
+  - `WARTALES_MP_TEST_LAN=1` — both players behind one router without hairpin: a dial to the public address lands on the guest itself, a punch gets no answer, only the LAN search finds the host. `=off` — the LAN search finds nobody either.
+  - `WARTALES_MP_TEST_LATE_LEAVE=1` — each `lobby/create` becomes create, create, late leave of the first.
 - **Note on Steam SDR:** two instances on one Steam account cannot SDR to themselves; loopback tests exercise the direct transport. Steam invites / SDR require two separate Steam accounts/machines.
 
 ## Quick Start (Co-op Loopback)
@@ -47,7 +51,7 @@ Commands write `<seq> <verb> [arg]` and receive `<seq> <result>` (`ok`, `dispatc
 | Category | Verbs |
 | --- | --- |
 | **State & capture** | `dump` (full JSON state: `lobby`, `mode`, `place`, `pos`, `battle`, `army`, `inv`, `chestItems`, `loot`, `gwins`, `mwins`, `meLock`, `locked`, `hudbar`, `invc`, `chestc`, `upg`, `gev`, `bkids`), `snap <name>`, `camtrace <n>`, `ud <key> [val]` |
-| **Lobby & session** | `host [saveName]`, `solo <saveFile>`, `newgame`, `intro`, `slot`, `join <code>\|auto`, `start`, `welcome`, `backup <n>`, `give <n>`, `savelist`, `listdigest` |
+| **Lobby & session** | `host [saveName]`, `continue`, `solo <saveFile>`, `newgame`, `intro`, `slot`, `join <code>\|auto`, `start`, `welcome`, `backup <n>`, `give <n>`, `savelist`, `listdigest` |
 | **Navigation & world** | `enter <placeId>` (use this instead of `console enter` so sub-places keep parent/region), `leave`, `camp`, `walk <x> <y>`, `act <sub>\|?`, `inspect <sub>` |
 | **Battle & units** | `endturn`, `learn <i> <skillId>`, `equip <i> <slot> <kind>`, `job <traitId>`, `sheet [i]`, `tree [y]`, `skills <y>`, `ping <x> <y>`, `pingu <k>` |
 | **Activities & UI** | `play <Activity> <sub>`, `choose`, `tutorial`, `pick <k>`, `talk`, `craft`, `confirm`, `forgehit <k>`, `song`, `lpstop`, `inv`, `paths`, `put <idx> <n>`, `take <idx> <n>`, `upsel <k>`, `upgo`, `upclose` |

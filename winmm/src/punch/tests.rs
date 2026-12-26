@@ -280,6 +280,36 @@ fn test_punch_reset_ends_stale_stream() {
     round_trip(&fwd, b"after the reset");
 }
 
+/// One tunnel cannot open streams without end, the others still get theirs,
+/// and nor can it by restarting over and over.
+#[test]
+fn test_streams_are_bounded() {
+    let host = open_s(0, &echo(), &[]);
+    let (greedy, guest) = (open_s(0, "", &[]), open_s(0, "", &[]));
+    let fwd = greedy.dial(&local(&host)).unwrap();
+    let held: Vec<_> = (0..tunnel::MAX_STREAMS + 8)
+        .map(|_| TcpStream::connect(&fwd).unwrap())
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while host.st().streams.len() < tunnel::MAX_STREAMS {
+        assert!(Instant::now() < deadline, "streams within the bound failed");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(500)); // the refused OPENs come again
+    assert_eq!(host.st().streams.len(), tunnel::MAX_STREAMS);
+    round_trip(&guest.dial(&local(&host)).unwrap(), b"the other guest");
+    drop(held);
+
+    let ga: SocketAddr = local(&guest).parse().unwrap();
+    for n in 0..u32::try_from(tunnel::MAX_GONE).unwrap() {
+        host.st().gone.insert((ga, n), Instant::now());
+    }
+    let before = host.st().streams.len();
+    let _c = TcpStream::connect(guest.dial(&local(&host)).unwrap()).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(host.st().streams.len() <= before, "opened past MAX_GONE");
+}
+
 /// Roles swap: the former host dials the former guest, whose tunnel it serves.
 #[test]
 fn test_punch_role_swap() {
@@ -382,6 +412,56 @@ fn test_punch_lossy_link() {
     let fwd = guest.dial(&shim).unwrap();
     round_trip(&fwd, b"over a bad line");
     round_trip(&fwd, &b"0123456789abcdef".repeat(64 * 1024)); // 1 MiB
+}
+
+/// Failed accepts, a game that hung up early or a short lack of resources, do
+/// not end the forwarder; a listener that stays broken does, without spinning.
+#[test]
+fn test_accept_errors_keep_the_forwarder() {
+    let s = open_s(0, "", &[]);
+    let ln = TcpListener::bind((LOOPBACK, 0)).unwrap();
+    let _game = TcpStream::connect(ln.local_addr().unwrap()).unwrap();
+    // WSAECONNRESET without end, WSAENOBUFS twice, then the connection.
+    let mut errs = vec![10054; 3 * ACCEPT_TRIES as usize];
+    errs.extend([10055, 10055]);
+    let mut errs = errs.into_iter();
+    let (mut accepted, mut broken) = (false, 0);
+    let served = std::cell::Cell::new(0);
+    let start = Instant::now();
+    s.accept_loop(
+        || {
+            if let Some(e) = errs.next() {
+                return Err(io::Error::from_raw_os_error(e));
+            }
+            if !accepted {
+                accepted = true;
+                return ln.accept().map(|(c, _)| c);
+            }
+            broken += 1;
+            Err(io::Error::from_raw_os_error(10038)) // WSAENOTSOCK
+        },
+        |_| served.set(served.get() + 1),
+    );
+    assert_eq!((served.get(), broken), (1, ACCEPT_TRIES));
+    assert!(
+        start.elapsed() >= ACCEPT_RETRY * (ACCEPT_TRIES - 1),
+        "spinning"
+    );
+}
+
+/// A flood of punches fills no memory and hides no address we punch toward.
+#[test]
+fn test_heard_is_capped() {
+    let s = open_s(0, "", &[]);
+    let from = |n: usize| SocketAddr::from(([198, 51, 100, 7], u16::try_from(n + 1).unwrap()));
+    for n in 0..MAX_HEARD + 50 {
+        s.hear(from(n));
+    }
+    assert_eq!(s.st().heard.len(), MAX_HEARD);
+    let host = from(MAX_HEARD + 99);
+    s.st().targets.insert(host, Instant::now() + BUDGET);
+    s.hear(host);
+    assert!(s.st().heard.contains_key(&host));
 }
 
 #[test]

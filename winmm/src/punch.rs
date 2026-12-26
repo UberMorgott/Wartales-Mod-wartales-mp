@@ -24,11 +24,13 @@
 //! the socket and runs the KCP timers; per stream one thread copies TCP->KCP and
 //! one KCP->TCP, all under one mutex. Queues are bounded by the KCP windows.
 
+pub mod lan;
 mod tunnel;
 
 use std::collections::HashMap;
 use std::fmt;
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
+use std::io;
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
@@ -55,6 +57,12 @@ const HEARD_FRESH: Duration = Duration::from_secs(30);
 const STUN_WAIT: Duration = Duration::from_millis(3500);
 /// Caps the tunnels a host serves at once.
 const MAX_GUESTS: usize = 8;
+/// Caps the addresses remembered for HEARD_FRESH: anyone can send us a punch.
+const MAX_HEARD: usize = 1024;
+/// How long a forwarder waits after an accept error that is its own, and how
+/// many in a row end it: one minute, the same rule as the relay's listener.
+const ACCEPT_RETRY: Duration = Duration::from_millis(if cfg!(test) { 5 } else { 500 });
+const ACCEPT_TRIES: u32 = 120;
 
 // Punch packets are 8 bytes: never STUN (20+ bytes) nor KCP (24+ bytes).
 const PUNCH_MSG: &[u8] = b"WMPPUNCH";
@@ -78,6 +86,9 @@ enum Waiter {
     },
 }
 
+/// Answers a LAN query (lan::answer).
+type LanFn = dyn Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync;
+
 #[derive(Default)]
 struct State {
     fixed: Option<SocketAddr>,
@@ -95,6 +106,7 @@ struct State {
     keep_tx: Option<[u8; 12]>,           // its pending transaction
     mapped: Option<SocketAddr>,          // last address STUN saw
     threads: Vec<JoinHandle<()>>,        // joined by close
+    lan: Option<Arc<LanFn>>,             // host role: who answers LAN queries
 }
 
 /// The helper's UDP socket.
@@ -172,7 +184,7 @@ impl Socket {
         }
         let log = self.log.clone();
         st.threads.retain(|h| !h.is_finished());
-        st.threads.push(std::thread::spawn(move || {
+        let r = std::thread::Builder::new().spawn(move || {
             if let Err(p) = catch_unwind(AssertUnwindSafe(f)) {
                 let msg = p
                     .downcast_ref::<&str>()
@@ -180,12 +192,21 @@ impl Socket {
                     .or_else(|| p.downcast_ref::<String>().cloned());
                 logf!(log, "punch: thread panicked: {}", msg.unwrap_or_default());
             }
-        }));
+        });
+        match r {
+            Ok(h) => st.threads.push(h),
+            Err(e) => logf!(self.log, "punch: cannot start a thread: {e}"),
+        }
     }
 
     /// Returned by endpoint instead of asking STUN (the loopback harness).
     pub fn set_fixed(&self, a: SocketAddr) {
         self.st().fixed = Some(a);
+    }
+
+    /// Answers the LAN queries with f, on the owner thread: f must not block.
+    pub fn set_lan(&self, f: impl Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync + 'static) {
+        self.st().lan = Some(Arc::new(f));
     }
 
     /// The socket's local address.
@@ -228,6 +249,12 @@ impl Socket {
         st.mapped.is_some() || st.fixed.is_some()
     }
 
+    /// The address STUN last saw us at, without asking again.
+    pub fn mapped(&self) -> Option<IpAddr> {
+        let st = self.st();
+        st.fixed.or(st.mapped).map(|a| a.ip().to_canonical())
+    }
+
     /// The owner thread, the only reader of the socket: STUN answers and punch
     /// packets are handled here, KCP goes to its stream; it also runs the timers.
     fn run(&self) {
@@ -246,6 +273,8 @@ impl Socket {
                     self.send(PONG_MSG, from);
                 } else if pkt == PONG_MSG {
                     self.hear(from);
+                } else if lan::is_query(pkt) {
+                    self.on_lan_query(pkt, from);
                 } else if tunnel::is_kcp(pkt) {
                     self.on_kcp(pkt, from);
                 } else if let Some(conv) = tunnel::reset_conv(pkt) {
@@ -264,13 +293,28 @@ impl Socket {
         }
     }
 
+    /// Only a local network is answered: nobody else has a use for it.
+    fn on_lan_query(&self, pkt: &[u8], from: SocketAddr) {
+        let f = self.st().lan.clone();
+        let answer = f.and_then(|f| f(pkt));
+        if let Some(a) = answer.filter(|_| lan::is_local(from.ip(), lan::adapters)) {
+            logf!(self.log, "punch: LAN query for our join code from {from}");
+            self.send(&a, from);
+        }
+    }
+
     fn send(&self, b: &[u8], to: SocketAddr) {
         let _ = self.udp.send_to(b, to); // UDP: a lost packet is the next tick's job
     }
 
     fn hear(&self, from: SocketAddr) {
         let mut st = self.st();
-        if st.heard.insert(from, Instant::now()).is_none() {
+        // A flood must not push out the addresses we wait for or serve.
+        let known = st.heard.contains_key(&from)
+            || st.targets.contains_key(&from)
+            || st.peers.contains_key(&from);
+        if (known || st.heard.len() < MAX_HEARD) && st.heard.insert(from, Instant::now()).is_none()
+        {
             logf!(self.log, "punch: {from} answers");
         }
         if let Some(p) = st.peers.get_mut(&from) {
@@ -522,24 +566,73 @@ impl Socket {
         st.fwds.insert(ha, addr);
         let me = self.me();
         self.spawn(&mut st, move || {
-            for c in ln.incoming() {
-                let Ok(c) = c else { return };
-                let _ = c.set_nodelay(true); // Go's default
-                let me2 = me.clone();
-                me.spawn(&mut me.st(), move || me2.stream(c, ha)); // refused once closed
-                if me.st().closed {
-                    return;
-                }
-            }
+            me.accept_loop(
+                || ln.accept().map(|(c, _)| c),
+                |c| {
+                    let me2 = me.clone();
+                    me.spawn(&mut me.st(), move || me2.stream(c, ha)); // refused once closed
+                },
+            );
+            me.st().fwds.remove(&ha); // the next dial opens another one
         });
         logf!(self.log, "punch: joining over {addr}");
         Ok(addr.to_string())
     }
 
+    /// Serves every connection accept brings, until close or until the listener
+    /// stays broken.
+    fn accept_loop(
+        &self,
+        mut accept: impl FnMut() -> io::Result<TcpStream>,
+        serve: impl Fn(TcpStream),
+    ) {
+        let mut failed = 0;
+        loop {
+            let r = accept();
+            if self.st().closed {
+                return;
+            }
+            let pause = match r {
+                Ok(c) => {
+                    failed = 0;
+                    let _ = c.set_nodelay(true); // Go's default
+                    serve(c);
+                    continue;
+                }
+                // The game hung up before it was accepted: the listener is fine.
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    Duration::from_millis(1)
+                }
+                Err(e) => {
+                    failed += 1;
+                    if failed == 1 || failed == ACCEPT_TRIES {
+                        logf!(self.log, "punch: accept failed ({failed} in a row): {e}");
+                    }
+                    if failed == ACCEPT_TRIES {
+                        return;
+                    }
+                    ACCEPT_RETRY
+                }
+            };
+            std::thread::sleep(pause);
+        }
+    }
+
     /// Splices one forwarder connection into the tunnel to ha.
     fn stream(&self, c: TcpStream, ha: SocketAddr) {
         if let Err(e) = self.tunnel(ha) {
-            logf!(self.log, "punch: redial {ha} failed: {e:#}");
+            logf!(
+                self.log,
+                "punch: redial {ha} failed: {}",
+                code::mask(&format!("{e:#}"))
+            );
             close_tcp(&c);
             return;
         }
@@ -600,7 +693,7 @@ impl fmt::Display for NoAnswerError {
             return write!(
                 f,
                 "No answer from the host at {}, and no STUN server answered this PC (UDP blocked?). \
-                 Use a Steam invitation, or the host forwards port {} (TCP and UDP).",
+                 If you both play on Steam, use a Steam invitation; otherwise the host forwards port {} (TCP and UDP).",
                 self.host,
                 code::DEFAULT_PORT
             );
@@ -614,7 +707,7 @@ impl fmt::Display for NoAnswerError {
         if self.self_.is_some_and(|r| r.mapping == Mapping::Symmetric) {
             f.write_str(
                 " Your network changes its port for every destination (symmetric NAT), so this may still fail: \
-                 a Steam invitation works on any network.",
+                 if you both play on Steam, a Steam invitation works on any network.",
             )?;
         }
         Ok(())
