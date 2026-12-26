@@ -125,6 +125,9 @@
 //       pay <q> <Item>  a cost of one Item of quality q (-1: any) paid by me through
 //                       PlayerInventory.useList(checkChest = true), as a heal or a
 //                       craft pays; prints "harness: pay true|false" (its callback).
+//       nochest         remove the "Chest" tool from Game.inst.state.get_camp()
+//                       (silent: true) and suppress camp_chest's auto-re-add if
+//                       present; acks "ok removed" or "ok none" (nogame without camp).
 //       job <traitId>   the first unit of me with a job (else its first unit):
 //                       removeTrait(old job), addTrait(id), as JobSelector does.
 //       learn <i> <id>  Unit.learnSkill(id) of getUnits()[i] (dump army order).
@@ -504,6 +507,18 @@ struct Ctx {
     shield: Shield,
     /// `fiefdump` / `fiefbuild` / `fieftax` / `fiefleave`.
     fief: FiefH,
+    /// `nochest`: remove `"Chest"` from `st.player.Camp` and suppress
+    /// `camp_chest`'s auto-re-add (`mpCampChest`, if that pass ran).
+    nochest: NoChest,
+}
+
+/// `nochest` verb references.
+struct NoChest {
+    get_camp: (RefFun, RefType),
+    get_tool: (RefFun, RefType),
+    remove_tool: RefFun,
+    ref_bool_t: RefType,
+    mp_camp_chest: Option<usize>,
 }
 
 /// Fief harness verbs: dump state/slots/tooltips, build a slot, set taxes, leave FiefMode.
@@ -2228,6 +2243,47 @@ fn plan(code: &Bytecode) -> Result<Ctx> {
                 text_field: typed(code, text_t, "text", str_t)?,
             }
         },
+        nochest: {
+            let camp_t = obj_type(code, "st.player.Camp")?;
+            let grid_t = obj_type(code, "st.player.GridData")?;
+            if !is_sub(code, camp_t, grid_t) {
+                bail!("st.player.Camp is not a subclass of st.player.GridData");
+            }
+            let tool_t = obj_type(code, "st.item.Tool")?;
+            let get_camp = mfn(state_t, "get_camp", &[state_t], camp_t)?;
+            let gt = method(code, grid_t, "getTool")?;
+            let ref_bool_t = *fun_args(code, gt)
+                .get(2)
+                .context("GridData.getTool: no arg 2")?;
+            if !matches!(code.types[ref_bool_t.0], Type::Ref(x) if x == bool_t) {
+                bail!("GridData.getTool: arg 2 is not ref<bool>");
+            }
+            want_sig(
+                code,
+                gt.findex,
+                &[grid_t, str_t, ref_bool_t],
+                tool_t,
+                "GridData.getTool",
+            )?;
+            let remove_tool = mfn(grid_t, "removeTool", &[grid_t, tool_t, ref_bool_t], void_t)?;
+            let gi_upd = method(code, game_inv.1, "update")?;
+            let mp_camp_chest = gi_upd.ops.iter().find_map(|o| match o {
+                Opcode::Call1 { fun, .. }
+                    if fname(code, *fun).is_empty()
+                        && sig(code, *fun).ok() == Some((vec![camp_t], void_t)) =>
+                {
+                    fun_index(code, *fun).ok()
+                }
+                _ => None,
+            });
+            NoChest {
+                get_camp: (get_camp, camp_t),
+                get_tool: (gt.findex, tool_t),
+                remove_tool,
+                ref_bool_t,
+                mp_camp_chest,
+            }
+        },
     })
 }
 
@@ -3531,6 +3587,10 @@ fn build(
     let s_take = gs("take ");
     let s_gift = gs("gift ");
     let s_pay = gs("pay ");
+    let s_nochest = gs("nochest");
+    let s_chest = gs("Chest");
+    let s_ok_removed = gs("ok removed");
+    let s_ok_none = gs("ok none");
     let s_noauth = gs("noauth");
     let s_refused = gs("refused");
     let s_png = gs(".png");
@@ -3837,6 +3897,12 @@ fn build(
         r.r(c.fief.mode_t),
         r.r(c.fief.mode_window.1),
     );
+    let (nc_camp, nc_tool, nc_rb) = (
+        r.r(c.nochest.get_camp.1),
+        r.r(c.nochest.get_tool.1),
+        r.r(c.nochest.ref_bool_t),
+    );
+    let nochest_g = c.nochest.mp_camp_chest.map(|_| add_global(code, c.bool_t));
 
     let mut a = Asm::new();
     // --- state machine, outside the trap
@@ -5801,6 +5867,42 @@ fn build(
     a.gg(res, s_ok);
     a.go("ack");
     a.label("not_pay");
+
+    // verb: nochest  (remove "Chest" from Game.inst.state.get_camp() and
+    // suppress camp_chest's auto-re-add if present)
+    verb(&mut a, s_nochest, "not_nochest", None);
+    a.gg(res, s_nogame);
+    a.gg(gcls, c.game_g);
+    a.fld(g, gcls, c.game_inst);
+    a.if_null(g, "ack");
+    a.fld(gst, g, c.g.state);
+    a.if_null(gst, "ack");
+    a.call(nc_camp, c.nochest.get_camp.0, &[gst]);
+    a.if_null(nc_camp, "ack");
+    if let Some(g_nc) = nochest_g {
+        a.op(Opcode::Bool {
+            dst: b,
+            value: ValBool(true),
+        });
+        a.op(Opcode::SetGlobal {
+            global: g_nc,
+            src: b,
+        });
+    }
+    a.gg(s, s_chest);
+    a.op(Opcode::Null { dst: nc_rb });
+    a.call(nc_tool, c.nochest.get_tool.0, &[nc_camp, s, nc_rb]);
+    a.gg(res, s_ok_none);
+    a.if_null(nc_tool, "ack");
+    a.op(Opcode::Bool {
+        dst: b,
+        value: ValBool(true),
+    });
+    a.op(Opcode::Ref { dst: nc_rb, src: b });
+    a.call(void, c.nochest.remove_tool, &[nc_camp, nc_tool, nc_rb]);
+    a.gg(res, s_ok_removed);
+    a.go("ack");
+    a.label("not_nochest");
 
     // verbs: put <idx> <n> (own inventory -> chest panel), take <idx> <n> (chest
     // panel -> own inventory): MoveTo(dst, n) as the slot api's authority
@@ -8172,6 +8274,26 @@ fn build(
             },
         ],
     );
+    if let (Some(fi), Some(g_nc)) = (c.nochest.mp_camp_chest, nochest_g) {
+        let f = &mut code.functions[fi];
+        let skip = new_reg(f, c.bool_t);
+        let v = new_reg(f, c.void_t);
+        insert_ops(
+            f,
+            0,
+            vec![
+                Opcode::GetGlobal {
+                    dst: skip,
+                    global: g_nc,
+                },
+                Opcode::JFalse {
+                    cond: skip,
+                    offset: 1,
+                },
+                Opcode::Ret { ret: v },
+            ],
+        );
+    }
     Ok(tick)
 }
 
@@ -8338,6 +8460,9 @@ mod tests {
             p.g.get_is_coop,
             p.upg.unit_there,
             p.upg.ping,
+            p.nochest.get_camp.0,
+            p.nochest.get_tool.0,
+            p.nochest.remove_tool,
         ] {
             assert!(tick
                 .ops
