@@ -152,6 +152,10 @@ function Game-Proc([string]$run, [string]$i) {
 
 function Mod-Dir([string]$run, [string]$i) { return Join-Path $run "$i\wartales-mp" }
 
+function Get-CmdLabel([string]$Line) {
+    $Line -replace '(?is)^(join|codereply|codepaste)\s.*$', '$1 [hidden]'
+}
+
 # Sends one harness command line to instance $i, waits for its ack; returns the
 # result word, or the dump JSON (saved as <run>\<i>-dump-<seq>.json) for 'dump'.
 function Send-Cmd([string]$run, [string]$i, [string]$line) {
@@ -162,17 +166,18 @@ function Send-Cmd([string]$run, [string]$i, [string]$line) {
     [IO.File]::WriteAllText($tmp, "$seq $line")
     [IO.File]::Move($tmp, (Join-Path $h 'cmd.txt'), $true)
     $ack = Join-Path $h 'ack.txt'
+    $label = Get-CmdLabel $line
     $deadline = (Get-Date).AddSeconds([Math]::Min($TimeoutSec, 30))
     while ($true) {
         if (Test-Path -LiteralPath $ack) {
             $a = (Get-Content -LiteralPath $ack -Raw -ErrorAction SilentlyContinue)
             if ($a -and $a.StartsWith("$seq ")) { break }
         }
-        if ((Get-Date) -gt $deadline) { throw "${i}: no ack for '$line' (seq $seq)" }
+        if ((Get-Date) -gt $deadline) { throw "${i}: no ack for '$label' (seq $seq)" }
         Start-Sleep -Milliseconds 100
     }
     $result = $a.Substring($seq.Length + 1).Trim()
-    if ($result -ne 'ok' -and -not $result.StartsWith('ok ') -and $result -ne 'dispatched') { throw "${i}: '$line' failed: $result (see shim.log)" }
+    if ($result -ne 'ok' -and -not $result.StartsWith('ok ') -and $result -ne 'dispatched') { throw "${i}: '$label' failed: $result (see shim.log)" }
     if ($line -eq 'dump') {
         $out = Join-Path $run ("{0}-dump-{1}.json" -f $i, $seq)
         Copy-Item -LiteralPath (Join-Path $h 'state.json') -Destination $out
@@ -270,12 +275,14 @@ switch ($Action) {
                 $l = "join $code"
             }
             $r = Send-Cmd $run $i $l
+            $l = Get-CmdLabel $l
             if ($l -in 'dump', 'fiefdump') { $r } else { Write-Host "${i}: '$l' -> $r" }
         }
     }
     'wait' {
         $run = Run-Dir
         $cond = [scriptblock]::Create($Until)
+        if ($Until -match 'lobby\.code') { $Until = 'lobby code matched' }
         $deadline = (Get-Date).AddSeconds($TimeoutSec)
         foreach ($i in $Inst) {
             while ($true) {

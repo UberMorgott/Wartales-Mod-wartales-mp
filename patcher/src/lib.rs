@@ -68,6 +68,7 @@ mod jit_globals;
 mod jit_names;
 mod job_confirm;
 mod job_xp;
+mod click_codes;
 mod join_error;
 mod loading_draw;
 mod lock_diag;
@@ -277,6 +278,7 @@ pub fn patch_image(image: &[u8]) -> Result<Vec<u8>> {
     tavern_resume::patch_tavern_resume(&mut code);
     mod_version::patch_mod_version(&mut code);
     join_error::patch_join_error(&mut code);
+    click_codes::patch(&mut code).context("join code UI")?;
     alive_bind::patch_alive_bind(&mut code);
     net_flush::patch_net_flush(&mut code);
     net_guard::patch_net_guard(&mut code);
