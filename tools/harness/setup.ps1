@@ -62,6 +62,8 @@ foreach ($inst in $Instances) {
         $name = $_.Name
         if ($skipTop -contains $name) { return }
         foreach ($p in $skipLike) { if ($name -like $p) { return } }
+        # Skip non-vanilla mod paks (e.g. res1.pak) that can break CDB load on fresh instances.
+        if ($name -match '^res\d+\.pak$') { return }
         if ($_.PSIsContainer) {
             if ($copyDirs -contains $name) {
                 Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $dst $name) -Recurse -Force

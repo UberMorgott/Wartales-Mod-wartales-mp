@@ -160,7 +160,7 @@ function Send-Cmd([string]$run, [string]$i, [string]$line) {
     $seq = [string][DateTimeOffset]::Now.ToUnixTimeMilliseconds()
     $tmp = Join-Path $h 'cmd.tmp'
     [IO.File]::WriteAllText($tmp, "$seq $line")
-    Move-Item -LiteralPath $tmp -Destination (Join-Path $h 'cmd.txt') -Force
+    [IO.File]::Move($tmp, (Join-Path $h 'cmd.txt'), $true)
     $ack = Join-Path $h 'ack.txt'
     $deadline = (Get-Date).AddSeconds([Math]::Min($TimeoutSec, 30))
     while ($true) {
