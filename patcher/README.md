@@ -136,7 +136,8 @@ gates effects on `fief.level > 0` and persistent `FiefPlaceData` readiness via
 `getData(..., &false)`, runs the root + built-place effects pass with
 `clearSelfEffectCache` also clearing `mapApps` unconditionally, rebuilds open
 Fief windows, and updates local objects and (independently deferred) view
-without broadcast RPCs. Moves `Fief.onRest`'s `updateEffects` after mercenary
+without broadcast RPCs. An exception in the effects pass is printed as `mp: fief
+effects flush failed: ...` and rethrown. Moves `Fief.onRest`'s `updateEffects` after mercenary
 garrison assignment, and extends `FiefCounterDisplay.update` to also dirty the
 UI when `needs` changes. No new RPCs, save fields, or changes to DLC ownership
 checks.
@@ -972,6 +973,13 @@ rebuilt only when round/slots/unit state change.
 `entrypoint` op 0 (HashLink v7's SSA JIT hardcodes pointer-typed `OGetGlobal`).
 `jit_names` inserts a `Nop` between a `NullCheck` and a call to a patch-added
 function whose first argument was checked, preventing a JIT NULL-name hash crash.
+Two more shapes are miscompiled, and `asm.rs` (`no_jit_unsafe_shapes_in_either_image`)
+rejects them in every function of both fully patched images. `overlapping_loops`:
+an inner loop must not jump back to the outer loop's head from above its own last
+back edge (registers live across the loop are freed too early); leave it to a
+label after that edge and jump to the outer head from there. `uninit_catch_regs`:
+a register written inside a `Trap` and read from its handler on must be written
+on every path before the `Trap`.
 
 **Trade caravan sync** (`src/caravan_sync.rs`): fixes invisible roaming trade
 caravans on co-op clients. (A) In `ent.roaming.Caravan.update`, when
