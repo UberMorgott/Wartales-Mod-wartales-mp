@@ -33,6 +33,9 @@ pub(super) const DIRECT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// game's own 20 s timeout even after a direct attempt.
 const SDR_CALL_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// Outlasts a search that started just now, so its end is seen, not cut off.
+const LAN_END: Duration = punch::lan::WAIT.saturating_add(Duration::from_millis(500));
+
 /// How long the LAN search goes first: a host on the same network answers
 /// within milliseconds, and its address beats a detour over the router.
 const LAN_HEAD_START: Duration = Duration::from_millis(300);
@@ -200,7 +203,7 @@ impl Server {
             if self.self_links.load(Ordering::SeqCst) != self_links && !lan.shared() {
                 lan = self.lan_search(c, args, true);
             }
-            while let Some(a) = lan.poll(punch::lan::WAIT) {
+            while let Some(a) = lan.poll(LAN_END) {
                 if let Some(v) = self.lan_route(a, key, &mut try_route, &mut failures) {
                     return Ok(v);
                 }
