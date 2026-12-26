@@ -2717,6 +2717,91 @@ fn add_party_use(
     push_fn(code, args, t.void, g.0, a.finish(), m.dbg_file)
 }
 
+/// Test harness: `pay(inv, item, quality)`, a with-chest cost of one `item`; its
+/// callback prints "harness: pay true|false".
+#[cfg(feature = "harness")]
+pub(crate) fn add_harness_pay(code: &mut Bytecode, println: RefFun) -> Result<RefFun> {
+    let t = types(code)?;
+    let m = consume_refs(code, &t)?;
+    let f = inv_fns(code, &t, &m)?;
+    let done = add_noop_cb(code, &t, &f, m.dbg_file)?;
+    let (yes, no) = (
+        job_xp::str_global(code, t.str_, "harness: pay true"),
+        job_xp::str_global(code, t.str_, "harness: pay false"),
+    );
+    let fi = fun_index(code, done)?;
+    let g = &mut code.functions[fi];
+    let (v, msg) = (Reg(1), new_reg(g, t.str_));
+    g.ops = vec![
+        Opcode::GetGlobal {
+            dst: msg,
+            global: yes,
+        },
+        Opcode::JTrue {
+            cond: Reg(0),
+            offset: 1,
+        },
+        Opcode::GetGlobal {
+            dst: msg,
+            global: no,
+        },
+        Opcode::Call1 {
+            dst: v,
+            fun: println,
+            arg0: msg,
+        },
+        Opcode::Ret { ret: v },
+    ];
+    g.debug_info = Some(vec![(m.dbg_file, 1); g.ops.len()]);
+    let args = vec![m.inv_t, t.str_, m.null_i32];
+    let mut r = Regs(args.clone());
+    let (v, n, ty, arr, list, e, b, cb) = (
+        r.r(t.void),
+        r.r(t.i32_),
+        r.r(m.type_t),
+        r.r(m.arr_t),
+        r.r(m.list_t),
+        r.r(m.entry_t),
+        r.r(t.bool_),
+        r.r(f.cb_t),
+    );
+    let (zero, one) = (int_const(code, 0), int_const(code, 1));
+    let mut a = Asm::new();
+    a.op(Opcode::Type {
+        dst: ty,
+        ty: m.entry_t,
+    });
+    a.op(Opcode::Int { dst: n, ptr: zero });
+    a.call(arr, m.alloc, &[ty, n]);
+    a.call(list, m.wrap, &[arr]);
+    a.op(Opcode::New { dst: e });
+    a.op(Opcode::Int { dst: n, ptr: one });
+    for (field, src) in [
+        (m.entry_item, Reg(1)),
+        (m.entry_count, n),
+        (m.entry_quality, Reg(2)),
+    ] {
+        a.op(Opcode::SetField { obj: e, field, src });
+    }
+    a.call(n, m.push, &[list, e]);
+    a.op(Opcode::Bool {
+        dst: b,
+        value: ValBool(true),
+    });
+    a.op(Opcode::StaticClosure { dst: cb, fun: done });
+    let use_list = code.functions[m.use_list_fi].findex;
+    a.op(Opcode::Call4 {
+        dst: v,
+        fun: use_list,
+        arg0: Reg(0),
+        arg1: list,
+        arg2: b,
+        arg3: cb,
+    });
+    a.op(Opcode::Ret { ret: v });
+    push_fn(code, args, t.void, r.0, a.finish(), m.dbg_file)
+}
+
 /// `(Bool) -> Void` that does nothing (useList's callback for partyUse).
 fn add_noop_cb(code: &mut Bytecode, t: &T, f: &InvFns, dbg_file: usize) -> Result<RefFun> {
     let ret = Reg(1);
