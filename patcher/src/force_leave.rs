@@ -190,7 +190,8 @@
 //      GameMode.setWindow(dlg), which removes the current window: that ended
 //      the host's song at once); a client gets it through Window.alive (D).
 //      PlaceView.setFocus gets `if (flFocus(this, e, cb)) return;`: while this
-//      machine runs a minigame (flMinigame) the camera stays and cb runs at once.
+//      machine runs a minigame (flMinigame) the camera stays and cb runs at once;
+//      a focus that closes meanwhile is released when it ends (flUnfocus).
 //      GameMode.setWindow gets `if (flSetWin(this, w)) return;`: while this
 //      machine runs a minigame, a non-minigame window of another player's action
 //      (Game.getActionPlayer() != me) is hidden (windowRoot + window,
@@ -3668,14 +3669,156 @@ fn add_set_win(
     )
 }
 
+/// `flUnfocus(view)`, run from Controller.waitGameAlive (re-run every frame): the
+/// dialog that closed while this machine's minigame ran (flFocus) gives its focus
+/// back once the minigame ended, through the vanilla setFocus(null, null): camera,
+/// close-up, huds, Leave button and `focusElement`, which flWhy waits on. Dropped
+/// when the focus is gone, changing already, or the view is not the mode any more.
+fn add_unfocus(code: &mut Bytecode, p: &Plan, minigame: RefFun) -> Result<RefFun> {
+    let set_focus = code.functions[p.focus_fi].findex;
+    let me_f = next_findex(code)?;
+    let t = &p.t;
+    let mut r = Regs(vec![p.view_t]);
+    let (gc, g, b, mode, fe, v) = (
+        r.r(p.g_cls.1),
+        r.r(p.game_t),
+        r.r(t.bool_),
+        r.r(p.g_mode.1),
+        r.r(p.v_focus.1),
+        r.r(t.void),
+    );
+    let (e, cb) = (r.r(p.focus_args[1]), r.r(p.focus_args[2]));
+    let wait = WaitRegs::new(&mut r, p);
+    let mut a = Asm::new();
+    a.op(Opcode::GetThis {
+        dst: fe,
+        field: p.v_focus.0,
+    });
+    a.jmp(Opcode::JNull { reg: fe, offset: 0 }, "ret");
+    a.op(Opcode::GetGlobal {
+        dst: gc,
+        global: p.g_cls.0,
+    });
+    a.op(Opcode::Field {
+        dst: g,
+        obj: gc,
+        field: p.g_inst,
+    });
+    a.jmp(Opcode::JNull { reg: g, offset: 0 }, "ret");
+    a.op(Opcode::Field {
+        dst: mode,
+        obj: g,
+        field: p.g_mode.0,
+    });
+    a.jmp(
+        Opcode::JNotEq {
+            a: mode,
+            b: Reg(0),
+            offset: 0,
+        },
+        "ret",
+    );
+    a.op(Opcode::Call1 {
+        dst: b,
+        fun: minigame,
+        arg0: g,
+    });
+    a.jmp(Opcode::JFalse { cond: b, offset: 0 }, "free");
+    wait.push(&mut a, p, g, me_f, "ret");
+    a.jmp(Opcode::JAlways { offset: 0 }, "ret");
+    a.label("free");
+    a.op(Opcode::GetThis {
+        dst: b,
+        field: p.v_entering,
+    });
+    a.jmp(Opcode::JTrue { cond: b, offset: 0 }, "ret");
+    a.op(Opcode::Null { dst: e });
+    a.op(Opcode::Null { dst: cb });
+    a.op(Opcode::Call3 {
+        dst: v,
+        fun: set_focus,
+        arg0: Reg(0),
+        arg1: e,
+        arg2: cb,
+    });
+    a.label("ret");
+    a.op(Opcode::Ret { ret: v });
+    let f = push_fn(code, vec![p.view_t], t.void, r.0, a.finish(), p.dbg_file)?;
+    if f != me_f {
+        bail!("flUnfocus: findex {} != {}", f.0, me_f.0);
+    }
+    Ok(f)
+}
+
+/// Registers of `game.ctrl.waitGameAlive.push(fun.bind(this))`.
+struct WaitRegs {
+    ctrl: Reg,
+    lst: Reg,
+    cb: Reg,
+    n: Reg,
+}
+
+impl WaitRegs {
+    fn new(r: &mut Regs, p: &Plan) -> Self {
+        WaitRegs {
+            ctrl: r.r(p.g_ctrl.1),
+            lst: r.r(p.arr_t),
+            cb: r.r(p.alive_cl_t),
+            n: r.r(p.t.i32_),
+        }
+    }
+
+    fn push(&self, a: &mut Asm, p: &Plan, g: Reg, fun: RefFun, none: &'static str) {
+        let WaitRegs { ctrl, lst, cb, n } = *self;
+        a.op(Opcode::Field {
+            dst: ctrl,
+            obj: g,
+            field: p.g_ctrl.0,
+        });
+        a.jmp(
+            Opcode::JNull {
+                reg: ctrl,
+                offset: 0,
+            },
+            none,
+        );
+        a.op(Opcode::Field {
+            dst: lst,
+            obj: ctrl,
+            field: p.c_wait_alive.0,
+        });
+        a.jmp(
+            Opcode::JNull {
+                reg: lst,
+                offset: 0,
+            },
+            none,
+        );
+        a.op(Opcode::InstanceClosure {
+            dst: cb,
+            fun,
+            obj: Reg(0),
+        });
+        a.op(Opcode::Call2 {
+            dst: n,
+            fun: p.arr_push,
+            arg0: lst,
+            arg1: cb,
+        });
+    }
+}
+
 /// `flFocus(view, e, cb) -> Bool`, at op 0 of PlaceView.setFocus (the dialog
 /// camera move, on the host for any player's talk and on a client through
 /// setFocusElement__impl): while this machine runs a minigame the camera stays
 /// on it and `cb` runs at once (its window then goes through flSetWin / flDefer).
-fn add_focus(code: &mut Bytecode, p: &Plan, minigame: RefFun) -> Result<RefFun> {
+/// A focus this call would have dropped (e == null) is dropped later (flUnfocus).
+fn add_focus(code: &mut Bytecode, p: &Plan, minigame: RefFun, unfocus: RefFun) -> Result<RefFun> {
     let t = &p.t;
     let mut r = Regs(p.focus_args.clone());
     let (gc, g, b, v) = (r.r(p.g_cls.1), r.r(p.game_t), r.r(t.bool_), r.r(t.void));
+    let fe = r.r(p.v_focus.1);
+    let wait = WaitRegs::new(&mut r, p);
     let mut a = Asm::new();
     a.op(Opcode::GetGlobal {
         dst: gc,
@@ -3693,6 +3836,20 @@ fn add_focus(code: &mut Bytecode, p: &Plan, minigame: RefFun) -> Result<RefFun> 
         arg0: g,
     });
     a.jmp(Opcode::JFalse { cond: b, offset: 0 }, "no");
+    a.jmp(
+        Opcode::JNotNull {
+            reg: Reg(1),
+            offset: 0,
+        },
+        "cb",
+    );
+    a.op(Opcode::GetThis {
+        dst: fe,
+        field: p.v_focus.0,
+    });
+    a.jmp(Opcode::JNull { reg: fe, offset: 0 }, "cb");
+    wait.push(&mut a, p, g, unfocus, "cb");
+    a.label("cb");
     a.jmp(
         Opcode::JNull {
             reg: Reg(2),
@@ -7220,6 +7377,7 @@ struct Added {
     mine: RefFun,
     show: RefFun,
     set_win: RefFun,
+    unfocus: RefFun,
     focus: RefFun,
     self_locked: RefFun,
     hold: RefFun,
@@ -7358,7 +7516,8 @@ fn apply(code: &mut Bytecode, p: &Plan) -> Result<Added> {
     guard_hook(&mut code.functions[p.alive_fi], p.t.bool_, p.t.void, defer);
     let show = add_show(code, p, minigame)?;
     let set_win = add_set_win(code, p, minigame, mine, show)?;
-    let focus = add_focus(code, p, minigame)?;
+    let unfocus = add_unfocus(code, p, minigame)?;
+    let focus = add_focus(code, p, minigame, unfocus)?;
     let self_locked = add_self_locked(code, p)?;
     // the Controller whose waitGameAlive holds flPump (a replaced one gets its own)
     let pumping = add_global(code, p.g_ctrl.1);
@@ -7549,6 +7708,7 @@ fn apply(code: &mut Bytecode, p: &Plan) -> Result<Added> {
         mine,
         show,
         set_win,
+        unfocus,
         focus,
         self_locked,
         hold,
@@ -7608,8 +7768,8 @@ pub(crate) fn patch_force_leave(code: &mut Bytecode) {
     match apply(code, &p) {
         Ok(a) => {
             eprintln!(
-                "patched force leave: PlaceView.update -> fn@{} (why fn@{}, log fn@{}, text fn@{}, notify fn@{}, windows fn@{}, dialog fn@{}, minigame fn@{} (mine fn@{}), activity fn@{}, release fn@{}), setWindow -> fn@{} / setFocus -> fn@{} (show fn@{}) during a minigame, talk/chest gate fn@{}, mode switch hold fn@{} (hold fn@{}, pump fn@{}, activity record fn@{} / end fn@{}), Window.alive defers to fn@{} during a minigame, tryClose -> fn@{}, leave -> fn@{}",
-                a.update.0, a.why.0, a.log.0, a.text.0, a.notify.0, a.closable.0, a.dialog.0, a.minigame.0, a.mine.0, a.activity.0, a.release.0, a.set_win.0, a.focus.0, a.show.0, a.self_locked.0, a.sync_held.0, a.hold.0, a.pump.0, a.act_rec.0, a.act_end.0, a.defer.0, a.refused.0, a.paused.0
+                "patched force leave: PlaceView.update -> fn@{} (why fn@{}, log fn@{}, text fn@{}, notify fn@{}, windows fn@{}, dialog fn@{}, minigame fn@{} (mine fn@{}), activity fn@{}, release fn@{}), setWindow -> fn@{} / setFocus -> fn@{} (show fn@{}, unfocus fn@{}) during a minigame, talk/chest gate fn@{}, mode switch hold fn@{} (hold fn@{}, pump fn@{}, activity record fn@{} / end fn@{}), Window.alive defers to fn@{} during a minigame, tryClose -> fn@{}, leave -> fn@{}",
+                a.update.0, a.why.0, a.log.0, a.text.0, a.notify.0, a.closable.0, a.dialog.0, a.minigame.0, a.mine.0, a.activity.0, a.release.0, a.set_win.0, a.focus.0, a.show.0, a.unfocus.0, a.self_locked.0, a.sync_held.0, a.hold.0, a.pump.0, a.act_rec.0, a.act_end.0, a.defer.0, a.refused.0, a.paused.0
             );
             if let Some(t) = a.tav {
                 eprintln!(
@@ -7653,9 +7813,9 @@ mod tests {
         let patched = write(&code);
         let back = read(&patched);
 
-        // Appended only: 33 functions (+ their types), 15 globals.
+        // Appended only: 34 functions (+ their types), 15 globals.
         let nf = orig.functions.len();
-        assert_eq!(back.functions.len(), nf + 33);
+        assert_eq!(back.functions.len(), nf + 34);
         assert_eq!(&back.types[..orig.types.len()], &orig.types[..]);
         let ng = orig.globals.len();
         assert_eq!(&back.globals[..ng], &orig.globals[..]);
@@ -7703,6 +7863,7 @@ mod tests {
             added.defer,
             added.show,
             added.set_win,
+            added.unfocus,
             added.focus,
             added.self_locked,
             added.hold,
@@ -8306,6 +8467,127 @@ mod tests {
         assert_eq!(s.run(added.minigame, vec![game]), V::B(false));
         assert_eq!(s.run(added.defer, vec![dialog]), V::B(false));
         assert!(s.c.take("push").is_empty());
+    }
+
+    /// A dialog that closes (setFocus(null, cb)) while this machine's minigame
+    /// runs: cb runs at once, the camera stays, and the focus is dropped once the
+    /// minigame ends (flWhy reads a set focusElement as "dialog open" for good).
+    #[test]
+    fn dialog_closed_during_a_minigame_releases_the_focus() {
+        for path in [
+            crate::asm::testutil::HLBOOT,
+            r"D:\Steam\steamapps\common\Wartales\sdlboot.dat",
+        ] {
+            if let Ok(image) = std::fs::read(path) {
+                check_focus(&image);
+            }
+        }
+    }
+
+    fn check_focus(image: &[u8]) {
+        use crate::testsim::{Sim, V};
+        let mut code = read(image);
+        let p = plan(&code).expect("plan");
+        let n = code.functions.len();
+        let added = apply(&mut code, &p).expect("apply");
+        let set_focus = code.functions[p.focus_fi].findex;
+        let (base, push, done) = (p.base_check, p.arr_push, p.println);
+        let (v_focus, v_entering) = (p.v_focus.0, p.v_entering);
+        let mut s = Sim::new(
+            &code,
+            n,
+            move |c, f, a| {
+                if f == done {
+                    c.log.push(("cb", vec![]));
+                    Some(V::Null)
+                } else if f == base {
+                    Some(V::B(c.key_get(&a[1], "cls") == a[0]))
+                } else if f == push {
+                    c.log.push(("push", a.to_vec()));
+                    Some(V::I(1))
+                } else if f == set_focus {
+                    c.log.push(("setFocus", a[1..].to_vec()));
+                    c.set(&a[0], v_focus, a[1].clone());
+                    c.set(&a[0], v_entering, V::B(true));
+                    Some(V::Null)
+                } else {
+                    None
+                }
+            },
+            |_, pi, _| panic!("virtual call {pi}"),
+        );
+        s.c.globals
+            .insert(p.act_win_cls.0 .0, V::S("ActivityWindow".into()));
+        let c = &mut s.c;
+        // a unit-less minigame window: this machine's own
+        let act = c.obj(&[]);
+        let win = c.obj(&[(p.o_visible, V::B(true))]);
+        c.key_set(&win, "cls".into(), V::S("ActivityWindow".into()));
+        c.key_set(&win, "dactivity".into(), act);
+        let list = c.arr(p.a_len, p.a_raw.0, vec![win.clone()]);
+        let ui_list = c.arr(p.a_len, p.a_raw.0, vec![]);
+        let npc = c.obj(&[]);
+        let view = c.obj(&[(p.m_windows.0, list), (v_focus, npc.clone())]);
+        let gui = c.obj(&[(p.u_windows.0, ui_list)]);
+        let waits = c.arr(p.a_len, p.a_raw.0, vec![]);
+        let ctrl = c.obj(&[(p.c_wait_alive.0, waits)]);
+        let me = c.obj(&[]);
+        let game = c.obj(&[
+            (p.g_me.0, me),
+            (p.g_mode.0, view.clone()),
+            (p.g_gui.0, gui),
+            (p.g_ctrl.0, ctrl),
+        ]);
+        let cls = c.obj(&[(p.g_inst, game.clone())]);
+        c.globals.insert(p.g_cls.0 .0, cls);
+        let cb = V::Fun(done);
+        let queued = |s: &mut Sim| {
+            let q = s.c.take("push");
+            assert_eq!(q.len(), 1, "focus release not queued");
+            let V::Clo(f, o) = q[0][1].clone() else {
+                panic!("not a closure")
+            };
+            assert_eq!(*o, view);
+            f
+        };
+
+        // another element's focus: cb at once, nothing to release
+        let r = s.run(added.focus, vec![view.clone(), npc.clone(), cb.clone()]);
+        assert_eq!(r, V::B(true));
+        assert_eq!(s.c.take("cb").len(), 1);
+        assert!(s.c.take("push").is_empty());
+
+        // the dialog closes: cb at once, the camera stays, the release waits
+        let r = s.run(added.focus, vec![view.clone(), V::Null, cb.clone()]);
+        assert_eq!(r, V::B(true));
+        assert_eq!(s.c.take("cb").len(), 1);
+        assert_eq!(s.c.get(&view, v_focus), npc);
+        let unfocus = queued(&mut s);
+        s.run(unfocus, vec![view.clone()]);
+        assert_eq!(queued(&mut s), unfocus, "still waits for the minigame");
+        assert!(s.c.take("setFocus").is_empty());
+
+        // the minigame ended: vanilla setFocus(null, null), once
+        s.c.set(&win, p.w_removed, V::B(true));
+        s.run(unfocus, vec![view.clone()]);
+        assert_eq!(s.c.take("setFocus"), vec![vec![V::Null, V::Null]]);
+        assert_eq!(s.c.get(&view, v_focus), V::Null);
+        s.run(unfocus, vec![view.clone()]);
+        assert!(s.c.log.is_empty());
+
+        // a focus change already runs, or the view is no longer the mode
+        s.c.set(&view, v_focus, npc.clone());
+        s.run(unfocus, vec![view.clone()]);
+        s.c.set(&view, v_entering, V::B(false));
+        s.c.set(&game, p.g_mode.0, V::Null);
+        s.run(unfocus, vec![view.clone()]);
+        assert!(s.c.log.is_empty());
+        s.c.set(&game, p.g_mode.0, view.clone());
+
+        // no minigame: vanilla setFocus runs
+        let r = s.run(added.focus, vec![view.clone(), V::Null, cb]);
+        assert_eq!(r, V::B(false));
+        assert!(s.c.log.is_empty());
     }
 
     /// Regression: client-initiated ActivityGather (FishOutside / MineOutside /
