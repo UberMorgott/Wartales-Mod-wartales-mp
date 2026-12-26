@@ -4,7 +4,8 @@
 #       [-Save save000] [-OpenGL] [-WhatIf] [-Root D:\WartalesTest]
 #
 # Safe to dot-source for pure helper self-checks (`Get-LootSignature`,
-# `Get-ChestCount`, `Get-ChestIndex`) without running any case.
+# `Get-ChestCount`, `Get-ChestIndex`, `Get-InvMap`, `Get-InvDelta`) without
+# running any case.
 #
 # chest:      Guest seeds 5 IronOre, puts 3 into camp chest (`put`), host takes
 #             3 (`take`); asserts inventory/chest counts on A & B and shim.log
@@ -15,7 +16,7 @@
 #             debrief loot on A & B, then exercises two debrief-close paths via
 #             NetConfirm (Path 1: A closes, B accepts via `netconfirm`; Path 2:
 #             second RatInvasion win + simultaneous A/B `debriefclose`) back to
-#             world.World.
+#             world.World, asserting Path 2 gold & inv deltas match Path 1.
 # confession: Camp, trigger pending confession + `talk`, both in world.Confession,
 #             save via Save-CurrentDat (never touches fixtures\), stop, cold
 #             reload saved .dat: both reach world.camp.CampMode (issue #9).
@@ -83,6 +84,36 @@ function Get-LootSignature([string]$Loot) {
     if ($items.Count -eq 0) { return '' }
     $items.Sort([StringComparer]::Ordinal)
     return ($items -join ';')
+}
+
+function Get-InvMap($Dump) {
+    $map = [hashtable]::new([StringComparer]::Ordinal)
+    if (-not $Dump -or -not $Dump.inv) { return $map }
+    foreach ($m in [regex]::Matches([string]$Dump.inv, '\{([^{}]*)\}')) {
+        $body = $m.Groups[1].Value
+        if ($body -match '\bk\s*:\s*([^:,\s}]+)') {
+            $k = $Matches[1]
+            $cnt = if ($body -match '\bcount\s*:\s*(\d+)') { [int]$Matches[1] } else { 1 }
+            $map[$k] = $(if ($map.ContainsKey($k)) { $map[$k] } else { 0 }) + $cnt
+        }
+    }
+    return $map
+}
+
+function Get-InvDelta($Before, $After) {
+    $keys = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    if ($Before) { foreach ($k in $Before.Keys) { [void]$keys.Add([string]$k) } }
+    if ($After)  { foreach ($k in $After.Keys)  { [void]$keys.Add([string]$k) } }
+    $sorted = [System.Collections.Generic.List[string]]::new($keys)
+    $sorted.Sort([StringComparer]::Ordinal)
+    $parts = [System.Collections.Generic.List[string]]::new()
+    foreach ($k in $sorted) {
+        $b = if ($Before -and $Before.ContainsKey($k)) { [int]$Before[$k] } else { 0 }
+        $a = if ($After -and $After.ContainsKey($k)) { [int]$After[$k] } else { 0 }
+        $d = $a - $b
+        if ($d -ne 0) { $parts.Add("${k}:${d}") }
+    }
+    return ($parts -join ';')
 }
 
 # --- Regression Cases ---
@@ -240,6 +271,10 @@ $script:RegressCases = [ordered]@{
             Assert-True ($sigA -ceq $sigB) "rats: A & B debrief loot identical (A='$sigA', B='$sigB')"
 
             # Path 1 (main path): only A closes Debrief -> NetConfirm opens on A & B -> B accepts via netconfirm
+            $p1BeforeA = Get-Dump 'A'; $p1BeforeB = Get-Dump 'B'
+            $p1BeforeInvA = Get-InvMap $p1BeforeA
+            $p1BeforeInvB = Get-InvMap $p1BeforeB
+
             $ackA = Invoke-Cmd 'A' 'debriefclose'
             Assert-True ($ackA -match '^ok\b') "rats(path1): A debriefclose returned ok (got '$ackA')"
             Wait-Inst 'A' '([string]$s.gwins -match "ui\.win\.NetConfirm")' 20
@@ -254,6 +289,12 @@ $script:RegressCases = [ordered]@{
             Wait-Inst 'A' '$s.mode -eq "world.World" -and -not $s.isLoading -and ([string]$s.gwins -notmatch "ui\.win\.(Debrief|NetConfirm)")' 60
             Wait-Inst 'B' '$s.mode -eq "world.World" -and -not $s.isLoading -and ([string]$s.gwins -notmatch "ui\.win\.(Debrief|NetConfirm)")' 60
 
+            $p1AfterA = Get-Dump 'A'; $p1AfterB = Get-Dump 'B'
+            $p1GoldDeltaA = if ($WhatIf) { 0 } else { [int]$p1AfterA.gold - [int]$p1BeforeA.gold }
+            $p1GoldDeltaB = if ($WhatIf) { 0 } else { [int]$p1AfterB.gold - [int]$p1BeforeB.gold }
+            $p1InvDeltaA  = Get-InvDelta $p1BeforeInvA (Get-InvMap $p1AfterA)
+            $p1InvDeltaB  = Get-InvDelta $p1BeforeInvB (Get-InvMap $p1AfterB)
+
             # Path 2 (simultaneous close by A and B): second RatInvasion win, immediate A + B debriefclose
             [void](Invoke-Cmd 'A' 'console battle b RatInvasion')
             Wait-Inst 'A' '$s.mode -eq "battle.Battle" -and -not $s.isLoading' 90
@@ -262,6 +303,10 @@ $script:RegressCases = [ordered]@{
             [void](Invoke-Cmd 'A' 'console win')
             Wait-Inst 'A' '([string]$s.gwins -match "ui\.win\.Debrief") -and ($null -ne $s.loot) -and -not $s.isLoading' 60
             Wait-Inst 'B' '([string]$s.gwins -match "ui\.win\.Debrief") -and ($null -ne $s.loot) -and -not $s.isLoading' 60
+
+            $p2BeforeA = Get-Dump 'A'; $p2BeforeB = Get-Dump 'B'
+            $p2BeforeInvA = Get-InvMap $p2BeforeA
+            $p2BeforeInvB = Get-InvMap $p2BeforeB
 
             $ackA2 = Invoke-Cmd 'A' 'debriefclose'
             $ackB2 = Invoke-Cmd 'B' 'debriefclose'
@@ -302,6 +347,17 @@ $script:RegressCases = [ordered]@{
             Assert-True $ncOk 'rats(path2): at least one netconfirm click returned ok'
             Wait-Inst 'A' '$s.mode -eq "world.World" -and -not $s.isLoading -and ([string]$s.gwins -notmatch "ui\.win\.(Debrief|NetConfirm)")' 60
             Wait-Inst 'B' '$s.mode -eq "world.World" -and -not $s.isLoading -and ([string]$s.gwins -notmatch "ui\.win\.(Debrief|NetConfirm)")' 60
+
+            $p2AfterA = Get-Dump 'A'; $p2AfterB = Get-Dump 'B'
+            $p2GoldDeltaA = if ($WhatIf) { 0 } else { [int]$p2AfterA.gold - [int]$p2BeforeA.gold }
+            $p2GoldDeltaB = if ($WhatIf) { 0 } else { [int]$p2AfterB.gold - [int]$p2BeforeB.gold }
+            $p2InvDeltaA  = Get-InvDelta $p2BeforeInvA (Get-InvMap $p2AfterA)
+            $p2InvDeltaB  = Get-InvDelta $p2BeforeInvB (Get-InvMap $p2AfterB)
+
+            Assert-True ($p2GoldDeltaA -eq $p1GoldDeltaA) "rats(path2): A gold delta matches path1 (path1=$p1GoldDeltaA, path2=$p2GoldDeltaA)"
+            Assert-True ($p2GoldDeltaB -eq $p1GoldDeltaB) "rats(path2): B gold delta matches path1 (path1=$p1GoldDeltaB, path2=$p2GoldDeltaB)"
+            Assert-True ($p2InvDeltaA -ceq $p1InvDeltaA) "rats(path2): A inv delta matches path1 (path1='$p1InvDeltaA', path2='$p2InvDeltaA')"
+            Assert-True ($p2InvDeltaB -ceq $p1InvDeltaB) "rats(path2): B inv delta matches path1 (path1='$p1InvDeltaB', path2='$p2InvDeltaB')"
         }
     }
 
