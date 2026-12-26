@@ -148,6 +148,9 @@
 //                       dump `upg`: net (hosted window) / sel / cost / btn / slots.
 //       debriefclose    the open Debrief: left click on closeBtn through
 //                       Element.tryClick; ack "ok rpc" when sent to the host.
+//       netconfirm      the topmost open ui.win.NetConfirm: left click on
+//                       Confirm.yes through Element.tryClick; ack "ok rpc"
+//                       when sent to the host.
 //       pingcell        ping an empty cell on the middle row of the battle grid.
 //       ping <x> <y> / pingu <k>  Controller.ping at world units, or on
 //                       battle.state.units[k]; dump `gev` (Game.globalEvent
@@ -158,8 +161,9 @@
 //     a shim.log line.
 //   An exception: "harness: error <exc>" and ack "<seq> error".
 //
-// `harnessFind(t)`: the first open window of runtime type `t` in
-// TitleScreen.inst.ui, Game.inst.globalUI or Game.inst.mode (BaseUI.windows).
+// `harnessFind(t)` / `harnessFindTop(t)`: the first (or topmost, len-1..0) open
+// window of runtime type `t` in TitleScreen.inst.ui, Game.inst.globalUI or
+// Game.inst.mode (BaseUI.windows).
 //
 // `harnessUid(me)`, after mpman.Api.getUser's `makeSteamUser` (the local
 // player, built once): both games run on one Steam account and would join as
@@ -386,6 +390,8 @@ struct Ctx {
     debrief_win_t: RefType,
     debrief: (RefField, RefType),
     debrief_close_btn: RefField,
+    net_confirm_t: RefType,
+    confirm_yes: RefField,
     loot: (RefField, RefType),
     all_items: RefFun,
     /// dump `gold`: GameState.get_inventory() -> GlobalInventory, get_gold().
@@ -1168,6 +1174,15 @@ fn plan(code: &Bytecode) -> Result<Ctx> {
     if !is_sub(code, debrief_close_btn.1, elem_t) {
         bail!("Debrief.closeBtn is not an Element");
     }
+    let net_confirm_t = obj_type(code, "ui.win.NetConfirm")?;
+    let confirm_win_t = obj_type(code, "ui.win.Confirm")?;
+    if !is_sub(code, net_confirm_t, confirm_win_t) {
+        bail!("ui.win.NetConfirm is not a ui.win.Confirm");
+    }
+    let confirm_yes = field(code, confirm_win_t, "yes")?;
+    if !is_sub(code, confirm_yes.1, elem_t) {
+        bail!("Confirm.yes is not an Element");
+    }
     let inv_t = obj_type(code, "st.Inventory")?;
     let loot = typed(code, debrief.1, "loot", inv_t)?;
     let gu = method(code, state_t, "getUnits")?;
@@ -1387,6 +1402,8 @@ fn plan(code: &Bytecode) -> Result<Ctx> {
         debrief_win_t,
         debrief,
         debrief_close_btn: debrief_close_btn.0,
+        net_confirm_t,
+        confirm_yes: confirm_yes.0,
         loot: (loot, inv_t),
         all_items: mfn(inv_t, "getAllItems", &[inv_t], arr_t)?,
         global_inv: {
@@ -2310,9 +2327,10 @@ fn lbl(prefix: &str, n: &mut usize) -> &'static str {
     Box::leak(format!("{prefix}{n}").into_boxed_str())
 }
 
-/// `harnessFind(want: Type) -> ui.Window`: the first open window whose runtime
-/// type is `want`, or null.
-fn build_find(code: &mut Bytecode, c: &Ctx) -> Result<RefFun> {
+/// `harnessFind(want: Type) -> ui.Window` (or `harnessFindTop` when `reverse`
+/// is true, scanning each window list topmost-first from `len - 1` down to `0`):
+/// open window whose runtime type is `want`, or null.
+fn build_find(code: &mut Bytecode, c: &Ctx, reverse: bool) -> Result<RefFun> {
     let k0 = int_const(code, 0);
     let mut r = Regs(vec![]);
     let want = r.r(c.type_t);
@@ -2327,10 +2345,14 @@ fn build_find(code: &mut Bytecode, c: &Ctx) -> Result<RefFun> {
     let raw = r.r(c.arr_arr.1);
     let n = r.r(c.i32_t);
     let ix = r.r(c.i32_t);
+    let zero = reverse.then(|| r.r(c.i32_t));
     let d = r.r(c.dyn_t);
     let t = r.r(c.type_t);
     let w = r.r(c.win_t);
     let mut a = Asm::new();
+    if let Some(zero) = zero {
+        a.int(zero, k0);
+    }
     let mut k = 0;
     // One search of `owner.windows`; falls through when nothing matched.
     let search = |a: &mut Asm, owner: Reg, k: &mut usize| {
@@ -2340,22 +2362,41 @@ fn build_find(code: &mut Bytecode, c: &Ctx) -> Result<RefFun> {
         a.if_null(arr, next);
         a.fld(n, arr, c.arr_len);
         a.fld(raw, arr, c.arr_arr.0);
-        a.int(ix, k0);
-        a.loop_head(top);
-        a.jmp(
-            Opcode::JSGte {
-                a: ix,
-                b: n,
-                offset: 0,
-            },
-            next,
-        );
-        a.op(Opcode::GetArray {
-            dst: d,
-            array: raw,
-            index: ix,
-        });
-        a.op(Opcode::Incr { dst: ix });
+        if let Some(zero) = zero {
+            a.op(Opcode::Mov { dst: ix, src: n });
+            a.loop_head(top);
+            a.op(Opcode::Decr { dst: ix });
+            a.jmp(
+                Opcode::JSLt {
+                    a: ix,
+                    b: zero,
+                    offset: 0,
+                },
+                next,
+            );
+            a.op(Opcode::GetArray {
+                dst: d,
+                array: raw,
+                index: ix,
+            });
+        } else {
+            a.int(ix, k0);
+            a.loop_head(top);
+            a.jmp(
+                Opcode::JSGte {
+                    a: ix,
+                    b: n,
+                    offset: 0,
+                },
+                next,
+            );
+            a.op(Opcode::GetArray {
+                dst: d,
+                array: raw,
+                index: ix,
+            });
+            a.op(Opcode::Incr { dst: ix });
+        }
         a.if_null(d, top);
         a.op(Opcode::GetType { dst: t, src: d });
         a.jmp(
@@ -3431,6 +3472,7 @@ fn build(
     code: &mut Bytecode,
     c: &Ctx,
     find: RefFun,
+    find_top: RefFun,
     fief_find: RefFun,
     fief_dump: RefFun,
     pay: RefFun,
@@ -3573,6 +3615,7 @@ fn build(
     let s_upgo = gs("upgo");
     let s_upclose = gs("upclose");
     let s_debriefclose = gs("debriefclose");
+    let s_netconfirm = gs("netconfirm");
     let s_pingu = gs("pingu ");
     let s_pingcell = gs("pingcell");
     let s_ping = gs("ping ");
@@ -6233,6 +6276,30 @@ fn build(
     a.go("ack");
     a.label("not_debriefclose");
 
+    // verb: netconfirm  (left click on topmost ui.win.NetConfirm.yes via Element.tryClick)
+    verb(&mut a, s_netconfirm, "not_netconfirm", None);
+    a.gg(res, s_nowindow);
+    a.op(Opcode::Type {
+        dst: ty,
+        ty: c.net_confirm_t,
+    });
+    a.call(win, find_top, &[ty]);
+    a.if_null(win, "ack");
+    a.op(Opcode::SafeCast { dst: cfw, src: win });
+    a.gg(res, s_noelem);
+    a.fld(upel, cfw, c.confirm_yes);
+    a.if_null(upel, "ack");
+    a.gg(res, s_refused);
+    a.fld(b, upel, c.upg.enable);
+    a.if_false(b, "ack");
+    // tryClick is false exactly when the click became an RPC
+    a.call(b, c.upg.try_click, &[upel]);
+    a.gg(res, s_rpc);
+    a.if_false(b, "ack");
+    a.gg(res, s_ok);
+    a.go("ack");
+    a.label("not_netconfirm");
+
     // An empty interior cell exercises the non-unit branch of pingCell.
     verb(&mut a, s_pingcell, "not_pingcell", None);
     let grid = r.r(c.upg.grid.1);
@@ -8399,11 +8466,12 @@ fn build(
 fn apply(code: &mut Bytecode, c: Ctx) -> Result<()> {
     let pay = party_inventory::add_harness_pay(code, c.println)?;
     let uid = build_uid(code, &c)?;
-    let find = build_find(code, &c)?;
+    let find = build_find(code, &c, false)?;
+    let find_top = build_find(code, &c, true)?;
     let collect = build_collect(code, &c)?;
     let fief_find = build_fief_find(code, &c)?;
     let fief_dump = build_fiefdump(code, &c, find, collect)?;
-    let tick = build(code, &c, find, fief_find, fief_dump, pay)?;
+    let tick = build(code, &c, find, find_top, fief_find, fief_dump, pay)?;
     let (gu_fi, at, me) = c.get_user;
     insert_ops(
         &mut code.functions[gu_fi],
@@ -8525,7 +8593,8 @@ mod tests {
         patch_harness(&mut code);
         let back = read(&write(&code));
         let n = back.functions.len();
-        let [uid, find, collect, fief_find, fief_dump, cam, cb, ecb, tick] = [
+        let [uid, find, find_top, collect, fief_find, fief_dump, cam, cb, ecb, tick] = [
+            n - 10,
             n - 9,
             n - 8,
             n - 7,
@@ -8540,6 +8609,7 @@ mod tests {
         for (f, traps) in [
             (uid, 0),
             (find, 0),
+            (find_top, 0),
             (collect, 0),
             (fief_find, 0),
             (fief_dump, 0),
@@ -8659,6 +8729,33 @@ mod tests {
                     && tick.regs[obj.0 as usize] == p.debrief_win_t
         )));
         assert!(back.strings.iter().any(|s| s.as_str() == "debriefclose"));
+        assert!(back.strings.iter().any(|s| s.as_str() == "netconfirm"));
+        // harnessFindTop scans topmost-first (len - 1 down to 0, Decr + JSLt + GetType)
+        assert!(find_top.ops.iter().any(|o| matches!(o, Opcode::Decr { .. })));
+        assert!(find_top.ops.iter().any(|o| matches!(o, Opcode::JSLt { .. })));
+        assert!(!find_top.ops.iter().any(|o| matches!(o, Opcode::Incr { .. })));
+        assert!(find_top
+            .ops
+            .iter()
+            .any(|o| matches!(o, Opcode::GetType { .. })));
+        let nc_call = tick
+            .ops
+            .windows(2)
+            .position(|w| {
+                matches!(w[0], Opcode::Type { ty, .. } if ty == p.net_confirm_t)
+                    && matches!(w[1], Opcode::Call1 { fun, .. } if fun == find_top.findex)
+            })
+            .expect("netconfirm calls harnessFindTop(ui.win.NetConfirm)");
+        let nc_tail = &tick.ops[nc_call..(nc_call + 18).min(tick.ops.len())];
+        assert!(nc_tail.iter().any(|op| matches!(
+            op,
+            Opcode::Field { obj, field, .. }
+                if *field == p.confirm_yes
+                    && tick.regs[obj.0 as usize] == p.craft.confirm_t
+        )));
+        assert!(nc_tail
+            .iter()
+            .any(|op| crate::diag::call_of(op).is_some_and(|(f, _)| f == p.upg.try_click)));
         assert!(tick
             .ops
             .iter()

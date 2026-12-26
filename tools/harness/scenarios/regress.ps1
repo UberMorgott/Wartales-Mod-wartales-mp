@@ -12,8 +12,10 @@
 # rats:       RatInvasion fight (`console battle b RatInvasion`), `endturn` by
 #             current unit owner for <Rounds> rounds, verifies summons via
 #             `There are AvB units`, `console win`, verifies non-empty identical
-#             debrief loot on A & B, closes debrief (`debriefclose` + `confirm`)
-#             back to world.World.
+#             debrief loot on A & B, then exercises two debrief-close paths via
+#             NetConfirm (Path 1: A closes, B accepts via `netconfirm`; Path 2:
+#             second RatInvasion win + simultaneous A/B `debriefclose`) back to
+#             world.World.
 # confession: Camp, trigger pending confession + `talk`, both in world.Confession,
 #             save via Save-CurrentDat (never touches fixtures\), stop, cold
 #             reload saved .dat: both reach world.camp.CampMode (issue #9).
@@ -229,28 +231,69 @@ $script:RegressCases = [ordered]@{
             Assert-True ([bool]$sigA) "rats: debrief loot non-empty (raw='$($sa.loot)')"
             Assert-True ($sigA -ceq $sigB) "rats: A & B debrief loot identical (A='$sigA', B='$sigB')"
 
-            $ackA = Invoke-Cmd 'A' 'debriefclose' -AllowFail
-            Sleep-Step 1
-            [void](Invoke-Cmd 'A' 'confirm' -AllowFail)
-            $ackB = Invoke-Cmd 'B' 'debriefclose' -AllowFail
-            Sleep-Step 1
-            foreach ($i in 'A', 'B') { [void](Invoke-Cmd $i 'confirm' -AllowFail) }
-            Assert-True (($ackA -match '^ok\b') -or ($ackB -match '^ok\b')) `
-                "rats: debriefclose succeeded on A ('$ackA') or B ('$ackB')"
-            if (-not $WhatIf) {
-                $deadline = (Get-Date).AddSeconds(10)
+            # Path 1 (main path): only A closes Debrief -> NetConfirm opens on A & B -> B accepts via netconfirm
+            $ackA = Invoke-Cmd 'A' 'debriefclose'
+            Assert-True ($ackA -match '^ok\b') "rats(path1): A debriefclose returned ok (got '$ackA')"
+            Wait-Inst 'A' '([string]$s.gwins -match "ui\.win\.NetConfirm")' 20
+            Wait-Inst 'B' '([string]$s.gwins -match "ui\.win\.NetConfirm")' 20
+            $ackB = Invoke-Cmd 'B' 'netconfirm'
+            Assert-True ($ackB -match '^ok\b') "rats(path1): B netconfirm returned ok (got '$ackB')"
+            if ($WhatIf) {
+                Write-Host "[WhatIf] if A still has ui.win.NetConfirm in gwins: cmd A 'netconfirm' -AllowFail"
+            } elseif ([string](Get-Dump 'A').gwins -match 'ui\.win\.NetConfirm') {
+                [void](Invoke-Cmd 'A' 'netconfirm' -AllowFail)
+            }
+            Wait-Inst 'A' '$s.mode -eq "world.World" -and -not $s.isLoading -and ([string]$s.gwins -notmatch "ui\.win\.(Debrief|NetConfirm)")' 60
+            Wait-Inst 'B' '$s.mode -eq "world.World" -and -not $s.isLoading -and ([string]$s.gwins -notmatch "ui\.win\.(Debrief|NetConfirm)")' 60
+
+            # Path 2 (simultaneous close by A and B): second RatInvasion win, immediate A + B debriefclose
+            [void](Invoke-Cmd 'A' 'console battle b RatInvasion')
+            Wait-Inst 'A' '$s.mode -eq "battle.Battle" -and -not $s.isLoading' 90
+            Wait-Inst 'B' '$s.mode -eq "battle.Battle" -and -not $s.isLoading' 90
+            foreach ($i in 'A', 'B') { [void](Invoke-Cmd $i 'tutorial' -AllowFail) }
+            [void](Invoke-Cmd 'A' 'console win')
+            Wait-Inst 'A' '([string]$s.gwins -match "ui\.win\.Debrief") -and ($null -ne $s.loot) -and -not $s.isLoading' 60
+            Wait-Inst 'B' '([string]$s.gwins -match "ui\.win\.Debrief") -and ($null -ne $s.loot) -and -not $s.isLoading' 60
+
+            $ackA2 = Invoke-Cmd 'A' 'debriefclose'
+            $ackB2 = Invoke-Cmd 'B' 'debriefclose'
+            Assert-True ($ackA2 -match '^ok\b' -and $ackB2 -match '^ok\b') `
+                "rats(path2): simultaneous debriefclose returned ok on A ('$ackA2') and B ('$ackB2')"
+
+            $sawNetConfirm = $WhatIf.IsPresent
+            $ncOk = $WhatIf.IsPresent
+            if ($WhatIf) {
+                Write-Host '[WhatIf] wait up to 20s for A or B ui.win.NetConfirm in gwins; loop up to 12x (2s) clicking netconfirm on whichever has it'
+            } else {
+                $deadline = (Get-Date).AddSeconds(20)
                 while ((Get-Date) -lt $deadline) {
                     $da = Get-Dump 'A'; $db = Get-Dump 'B'
-                    if ($da.mode -eq 'world.World' -and $db.mode -eq 'world.World') { break }
-                    foreach ($pair in @(@('A', $da), @('B', $db))) {
-                        $wins = "$([string]$pair[1].gwins),$([string]$pair[1].mwins)"
-                        if ($wins -match 'ui\.win\.Confirm') { [void](Invoke-Cmd $pair[0] 'confirm' -AllowFail) }
+                    if (([string]$da.gwins -match 'ui\.win\.NetConfirm') -or ([string]$db.gwins -match 'ui\.win\.NetConfirm')) {
+                        $sawNetConfirm = $true
+                        break
                     }
                     Start-Sleep -Seconds 1
                 }
+                for ($iter = 0; $sawNetConfirm -and $iter -lt 12; $iter++) {
+                    $da = Get-Dump 'A'; $db = Get-Dump 'B'
+                    $aHas = ([string]$da.gwins -match 'ui\.win\.NetConfirm')
+                    $bHas = ([string]$db.gwins -match 'ui\.win\.NetConfirm')
+                    if (-not $aHas -and -not $bHas) { break }
+                    if ($aHas) {
+                        $r = Invoke-Cmd 'A' 'netconfirm' -AllowFail
+                        if ($r -match '^ok\b') { $ncOk = $true }
+                    }
+                    if ($bHas) {
+                        $r = Invoke-Cmd 'B' 'netconfirm' -AllowFail
+                        if ($r -match '^ok\b') { $ncOk = $true }
+                    }
+                    Start-Sleep -Seconds 2
+                }
             }
-            Wait-Inst 'A' '$s.mode -eq "world.World" -and -not $s.isLoading -and ([string]$s.gwins -notmatch "ui\.win\.Debrief")' 60
-            Wait-Inst 'B' '$s.mode -eq "world.World" -and -not $s.isLoading -and ([string]$s.gwins -notmatch "ui\.win\.Debrief")' 60
+            Assert-True $sawNetConfirm 'rats(path2): A or B opened ui.win.NetConfirm after simultaneous debriefclose'
+            Assert-True $ncOk 'rats(path2): at least one netconfirm click returned ok'
+            Wait-Inst 'A' '$s.mode -eq "world.World" -and -not $s.isLoading -and ([string]$s.gwins -notmatch "ui\.win\.(Debrief|NetConfirm)")' 60
+            Wait-Inst 'B' '$s.mode -eq "world.World" -and -not $s.isLoading -and ([string]$s.gwins -notmatch "ui\.win\.(Debrief|NetConfirm)")' 60
         }
     }
 
