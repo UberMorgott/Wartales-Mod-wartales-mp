@@ -1,10 +1,10 @@
 # Automated release verification checklist (background-only harness verbs, no mouse input).
 #
 #   .\tools\harness\scenarios\release.ps1 [-Case up,i17,...] [-OpenGL] [-WhatIf]
-#       [-Root D:\WartalesTest] [-Save save006] [-FiefSave <path>] [-SoloSave <path>]
+#       [-Root D:\WartalesTest] [-Save save000] [-FiefSave <path>] [-SoloSave <path>]
 #
 # Safe to dot-source for pure helper self-checks (`Test-LogScan`, `Get-InvCount`,
-# `Get-InvIndex`, `New-DamagedSaveSet`) without running any case.
+# `Get-InvIndex`, `New-DamagedSaveSet`, `Assert-FiefMatch`) without running any case.
 
 [CmdletBinding()]
 param(
@@ -20,7 +20,7 @@ param(
     [switch]$OpenGL,
     [switch]$WhatIf,
     [string]$Root = 'D:\WartalesTest',
-    [string]$Save = 'save006',
+    [string]$Save = 'save000',
     [string]$FiefSave = '',
     [string]$SoloSave = ''
 )
@@ -41,6 +41,7 @@ $script:FatalPatterns = @(
     "Can't register"
     'skipped:'
     'harness: error'
+    'mp: fief effects flush failed:'
 )
 
 $script:LogAllowlist = @(
@@ -151,6 +152,35 @@ function New-DamagedSaveSet([string]$SrcPath, [string]$OutDir) {
     }
     [IO.File]::WriteAllBytes((Join-Path $out 'inflate.dat'), $d)
     return $out
+}
+
+function Assert-FiefMatch($Fa, $Fb, [string]$Tag) {
+    if ($WhatIf) {
+        Write-Host "[WhatIf] assert ($Tag): A & B fiefdump match on fiefPlaceId, hasPlaceData, hasSlotObj, hasPlaceObj, taxes, counters"
+        return
+    }
+    Assert-True ($Fa.hasFief -eq $true -and $Fb.hasFief -eq $true) "${Tag}: both A & B haveFief"
+    Assert-True ($Fa.level -eq $Fb.level -and $Fa.districts.Count -eq $Fb.districts.Count) "${Tag}: level ($($Fa.level)/$($Fb.level)) and district count match"
+    foreach ($da in @($Fa.districts)) {
+        $db = @($Fb.districts) | Where-Object { $_.id -eq $da.id } | Select-Object -First 1
+        Assert-True ($null -ne $db) "${Tag}: B missing district $($da.id)"
+        Assert-True ($db.mainPlaceTaxes -eq $da.mainPlaceTaxes) "${Tag}: $($da.id) mainPlaceTaxes A=$($da.mainPlaceTaxes) B=$($db.mainPlaceTaxes)"
+        Assert-True ($db.slots.Count -eq $da.slots.Count) "${Tag}: $($da.id) slot count match"
+        foreach ($sa in @($da.slots)) {
+            $sb = @($db.slots) | Where-Object { $_.id -eq $sa.id } | Select-Object -First 1
+            Assert-True ($null -ne $sb) "${Tag}: B missing slot $($da.id)/$($sa.id)"
+            Assert-True ($sb.fiefPlaceId -eq $sa.fiefPlaceId) "${Tag}: $($da.id)/$($sa.id) fiefPlaceId A='$($sa.fiefPlaceId)' B='$($sb.fiefPlaceId)'"
+            Assert-True ($sb.hasPlaceData -eq $sa.hasPlaceData) "${Tag}: $($da.id)/$($sa.id) hasPlaceData A=$($sa.hasPlaceData) B=$($sb.hasPlaceData)"
+            Assert-True ($sb.hasSlotObj -eq $sa.hasSlotObj) "${Tag}: $($da.id)/$($sa.id) hasSlotObj A=$($sa.hasSlotObj) B=$($sb.hasSlotObj)"
+            Assert-True ($sb.hasPlaceObj -eq $sa.hasPlaceObj) "${Tag}: $($da.id)/$($sa.id) hasPlaceObj A=$($sa.hasPlaceObj) B=$($sb.hasPlaceObj)"
+            Assert-True ($sb.taxes -eq $sa.taxes) "${Tag}: $($da.id)/$($sa.id) taxes A=$($sa.taxes) B=$($sb.taxes)"
+        }
+    }
+    Assert-True ($Fb.counters.Count -eq $Fa.counters.Count) "${Tag}: counter count A=$($Fa.counters.Count) B=$($Fb.counters.Count)"
+    foreach ($ca in @($Fa.counters)) {
+        $cb = @($Fb.counters) | Where-Object { $_.cid -eq $ca.cid } | Select-Object -First 1
+        Assert-True ($null -ne $cb -and $cb.value -eq $ca.value -and $cb.needs -eq $ca.needs) "${Tag}: counter $($ca.cid) A=($($ca.value)/$($ca.needs)) B=($($cb.value)/$($cb.needs))"
+    }
 }
 
 # --- Safety, process & harness helpers ---
@@ -378,13 +408,15 @@ function With-SaveBackup {
 
 function Seed-Save([string]$Name = $Save, [string]$Inst = 'A') {
     $dst = Join-Path $Root "$Inst\save\$Name.dat"
-    $fix = Join-Path $Root "fixtures\coop-$Name.dat"
+    $candidates = @((Join-Path $Root "fixtures\coop-$Name.dat"))
+    if ($Name -eq 'save000') { $candidates += (Join-Path $Root 'fixtures\coop-vanilla-49946.dat') }
+    if ($Inst -ne 'A') { $candidates += (Join-Path $Root "A\save\$Name.dat") }
     if ($WhatIf) {
-        Write-Host "[WhatIf] seed $dst from $fix if absent"
+        Write-Host "[WhatIf] seed $dst from $($candidates[0]) if absent"
         return
     }
     if (-not (Test-Path -LiteralPath $dst)) {
-        $src = if (Test-Path -LiteralPath $fix) { $fix } elseif ($Inst -ne 'A' -and (Test-Path -LiteralPath (Join-Path $Root "A\save\$Name.dat"))) { Join-Path $Root "A\save\$Name.dat" } else { '' }
+        $src = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
         if ($src) {
             New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dst) | Out-Null
             Copy-Item -LiteralPath $src -Destination $dst -Force
@@ -524,6 +556,16 @@ function Save-NewSoloDat {
         Start-Sleep -Milliseconds 500
     }
     throw "No new/updated .dat in $saveDir after console save"
+}
+
+function Invoke-BattleSdrag([string]$Inst = 'A') {
+    $off = Get-LogCount $Inst 'shim.log'
+    $ack = Invoke-Cmd $Inst 'sdrag'
+    Assert-True ($ack -eq 'ok') "$Inst sdrag returned ok (got '$ack')"
+    $d = Get-Dump $Inst
+    Assert-True ($null -ne $d.sdrag) "$Inst dump.sdrag non-null after sdrag"
+    $errLines = @((Get-LogLines $Inst 'shim.log' $off) | Where-Object { $_ -match 'harness: error' })
+    Assert-True ($errLines.Count -eq 0) "$Inst shim.log has no harness: error after sdrag"
 }
 
 function Open-UpgradeConverter([string]$Inst) {
@@ -717,6 +759,7 @@ $script:Cases = [ordered]@{
                 $a2 = Get-Dump 'A'; $b2 = Get-Dump 'B'
                 Assert-True ($a2.bkids -le $a0.bkids -and $b2.bkids -le $b0.bkids) "$pinger ping expired on A & B"
             }
+            Invoke-BattleSdrag 'A'
             [void](Invoke-Cmd 'A' 'console win')
             Sleep-Step 10
         }
@@ -911,19 +954,22 @@ $script:Cases = [ordered]@{
     'saves' = {
         With-SaveBackup {
             $saveDir = Join-Path $Root 'A\save'
-            $prebuilt = 'D:\TMP\temp\saves-check\coop-save006'
             $coopDir = Join-Path $script:TmpDir 'saves\coop'
-            if (-not $WhatIf -and
-                (Test-Path -LiteralPath (Join-Path $prebuilt 'good.dat')) -and
-                (Test-Path -LiteralPath (Join-Path $prebuilt 'sign.dat')) -and
-                (Test-Path -LiteralPath (Join-Path $prebuilt 'inflate.dat'))) {
+            $prebuilt = @('D:\TMP\temp\saves-check\coop-vanilla-49946', 'D:\TMP\temp\saves-check\coop-save006') |
+                Where-Object {
+                    (Test-Path -LiteralPath (Join-Path $_ 'good.dat')) -and
+                    (Test-Path -LiteralPath (Join-Path $_ 'sign.dat')) -and
+                    (Test-Path -LiteralPath (Join-Path $_ 'inflate.dat'))
+                } | Select-Object -First 1
+            if (-not $WhatIf -and $prebuilt) {
                 $coopDir = $prebuilt
             } elseif ($WhatIf) {
                 Write-Host "[WhatIf] prepare coop damaged save set -> $coopDir"
             } else {
                 $coopSrc = @(
-                    (Join-Path $Root 'fixtures\coop-save006.dat'),
                     (Join-Path $Root "fixtures\coop-$Save.dat"),
+                    (Join-Path $Root 'fixtures\coop-vanilla-49946.dat'),
+                    (Join-Path $Root 'fixtures\coop-save006.dat'),
                     (Join-Path $script:TmpDir "save-bak-A\$Save.dat")
                 ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
                 if (-not $coopSrc) { throw "No co-op source save found for damaged-save set" }
@@ -988,54 +1034,140 @@ $script:Cases = [ordered]@{
     'fief' = {
         $fiefPath = $FiefSave
         if (-not $fiefPath) {
-            $found = Get-ChildItem -LiteralPath (Join-Path $Root 'fixtures') -Filter '*fief*.dat' -File -ErrorAction SilentlyContinue | Select-Object -First 1
+            $found = Get-ChildItem -LiteralPath (Join-Path $Root 'fixtures') -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -like '*fief*.dat' -or $_.Name -like '*903*.dat' } | Select-Object -First 1
             if ($found) { $fiefPath = $found.FullName }
         }
-        if (-not $fiefPath -and -not $WhatIf) {
-            return @{ Status = 'SKIP'; Detail = 'No developed Fief save fixture; pass -FiefSave <path>' }
-        }
-        if (-not $fiefPath) { $fiefPath = '<FiefSave>' }
         With-SaveBackup {
-            $dst = Join-Path $Root 'A\save\save901.dat'
-            if ($WhatIf) {
-                Write-Host "[WhatIf] copy $fiefPath -> $dst"
+            if ($fiefPath) {
+                $dst = Join-Path $Root 'A\save\save903.dat'
+                if ($WhatIf) {
+                    Write-Host "[WhatIf] copy $fiefPath -> $dst"
+                } else {
+                    if (-not (Test-Path -LiteralPath $fiefPath)) { throw "FiefSave not found: $fiefPath" }
+                    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dst) | Out-Null
+                    Copy-Item -LiteralPath $fiefPath -Destination $dst -Force
+                }
+                $null = Start-CoopSession 'save903'
             } else {
-                if (-not (Test-Path -LiteralPath $fiefPath)) { throw "FiefSave not found: $fiefPath" }
-                New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dst) | Out-Null
-                Copy-Item -LiteralPath $fiefPath -Destination $dst -Force
+                # No prebuilt save903 copy found: build level-2 5-district Fief state in throwaway save
+                Seed-Save $Save
+                $null = Start-CoopSession $Save
+                $f0 = Get-FiefDump 'A'
+                Assert-True ($f0.hasFief -eq $true -and $f0.districts.Count -ge 5) 'base save has Fief with 5 districts'
+                if ($WhatIf -or $f0.level -lt 2) {
+                    foreach ($step in @(
+                        'fiefbuild Fief_District0 D0_s0 0',
+                        'fiefbuild Fief_District0 D0_s1 0',
+                        'fiefbuild Fief_District0 D0_s2 0'
+                    )) {
+                        [void](Invoke-Cmd 'A' $step -AllowFail)
+                        Sleep-Step 2
+                    }
+                    foreach ($goal in @(
+                        'TutoFirstBuilding',
+                        'Mission2_ProductionBuild',
+                        'Mission2_ProductionBuild_2',
+                        'Mission3_Tax',
+                        'Mission4_Pop',
+                        'Mission5_NewDistrict',
+                        'FiefGoalHidden_LvlUp1',
+                        'FiefGoalHidden_LvlUp2'
+                    )) {
+                        [void](Invoke-Cmd 'A' "console fiefGoalComplete $goal")
+                    }
+                    Sleep-Step 3
+                    foreach ($step in @(
+                        'fiefbuild Fief_District1 D1_s0 0',
+                        'fiefbuild Fief_District1 D1_s1 0',
+                        'fiefbuild Fief_District0 D0_s3 0',
+                        'fiefbuild Fief_District0 D0_s4 0'
+                    )) {
+                        [void](Invoke-Cmd 'A' $step -AllowFail)
+                        Sleep-Step 2
+                    }
+                }
             }
-            $null = Start-CoopSession 'save901'
+
+            $da = Get-Dump 'A'
+            if ($WhatIf -or $da.mode -ne 'st.player.fief.FiefMode') {
+                if (-not $WhatIf -and $da.mode -ne 'world.World') {
+                    [void](Invoke-Cmd 'A' 'console quit' -AllowFail)
+                    Wait-Inst 'A' '$s.mode -eq "world.World"' 60
+                }
+                [void](Invoke-Cmd 'A' 'enter IR1FiefdomMain')
+                Wait-Inst 'A' '$s.mode -eq "st.player.fief.FiefMode" -and -not $s.isLoading -and -not $s.fading' 90
+                Wait-Inst 'B' '$s.mode -eq "st.player.fief.FiefMode" -and -not $s.isLoading -and -not $s.fading' 90
+            }
+
             $fa = Get-FiefDump 'A'; $fb = Get-FiefDump 'B'
-            Assert-True ($fa.hasFief -eq $true -and $fb.hasFief -eq $true) 'A & B both haveFief'
-            Assert-True ($fa.level -eq $fb.level -and $fa.districts.Count -eq $fb.districts.Count) 'A & B fief level and district count match'
-            $dId = ''; $sId = ''
-            if ($WhatIf) {
-                $dId = '<district>'; $sId = '<slot>'
-            } else {
-                foreach ($d in @($fa.districts)) {
-                    $sl = @($d.slots) | Where-Object { $_.canBuild -eq $true -and -not $_.fiefPlaceId } | Select-Object -First 1
-                    if ($sl) { $dId = $d.id; $sId = $sl.id; break }
+            Assert-True ($fa.inFief -eq $true -and $fb.inFief -eq $true) 'A & B both inFief'
+            Assert-True ($fa.level -ge 2 -and $fa.districts.Count -ge 5) 'Fief developed (level >= 2, >= 5 districts)'
+            Assert-FiefMatch $fa $fb 'fief baseline'
+
+            # 1) fiefbuild Fief_District1 D1_s2 (fallback to first buildable empty slot if already occupied)
+            $buildD = 'Fief_District1'; $buildS = 'D1_s2'
+            if (-not $WhatIf) {
+                $d1 = @($fa.districts) | Where-Object { $_.id -eq $buildD } | Select-Object -First 1
+                $s2 = if ($d1) { @($d1.slots) | Where-Object { $_.id -eq $buildS } | Select-Object -First 1 } else { $null }
+                if (-not ($s2 -and $s2.canBuild -eq $true -and -not $s2.fiefPlaceId)) {
+                    $buildD = ''; $buildS = ''
+                    foreach ($d in @($fa.districts)) {
+                        $sl = @($d.slots) | Where-Object { $_.canBuild -eq $true -and -not $_.fiefPlaceId } | Select-Object -First 1
+                        if ($sl) { $buildD = $d.id; $buildS = $sl.id; break }
+                    }
                 }
             }
-            Assert-True ($dId -and $sId) 'found buildable empty fief slot'
-            [void](Invoke-Cmd 'A' "fiefbuild $dId $sId 0")
+            Assert-True ($buildD -and $buildS) 'found buildable empty slot (Fief_District1 D1_s2)'
+            [void](Invoke-Cmd 'A' "fiefbuild $buildD $buildS 0")
             Sleep-Step 5
-            $fa2 = Get-FiefDump 'A'; $fb2 = Get-FiefDump 'B'
-            if ($WhatIf) {
-                Assert-True $true 'B built slot fiefPlaceId + hasPlaceData matches A'
-                Assert-True $true 'B counters (cid, value, needs) match A'
-                Assert-True $true 'B slot scene graph (hasSlotObj, hasPlaceObj, slotObjChildren > 0) matches A'
-            } else {
-                $saSlot = (@($fa2.districts) | Where-Object { $_.id -eq $dId }).slots | Where-Object { $_.id -eq $sId } | Select-Object -First 1
-                $sbSlot = (@($fb2.districts) | Where-Object { $_.id -eq $dId }).slots | Where-Object { $_.id -eq $sId } | Select-Object -First 1
-                Assert-True ($saSlot -and $sbSlot -and $saSlot.fiefPlaceId -and $sbSlot.fiefPlaceId -eq $saSlot.fiefPlaceId -and $sbSlot.hasPlaceData -eq $true) 'B built slot fiefPlaceId + hasPlaceData matches A'
-                Assert-True ($fb2.counters.Count -gt 0 -and $fb2.counters.Count -eq $fa2.counters.Count) 'B fief counters present and same count as A'
-                foreach ($ca in @($fa2.counters)) {
-                    $cb = @($fb2.counters) | Where-Object { $_.cid -eq $ca.cid } | Select-Object -First 1
-                    Assert-True ($cb -and $cb.value -eq $ca.value -and $cb.needs -eq $ca.needs) "counter $($ca.cid) value/needs matches A"
-                }
-                Assert-True ($sbSlot.hasSlotObj -eq $saSlot.hasSlotObj -and $sbSlot.hasPlaceObj -eq $saSlot.hasPlaceObj -and $sbSlot.slotObjChildren -gt 0) 'B built slot scene graph matches A with children > 0'
+            $fa = Get-FiefDump 'A'; $fb = Get-FiefDump 'B'
+            Assert-FiefMatch $fa $fb 'after fiefbuild'
+            if (-not $WhatIf) {
+                $sbBuilt = ((@($fb.districts) | Where-Object { $_.id -eq $buildD }).slots | Where-Object { $_.id -eq $buildS } | Select-Object -First 1)
+                Assert-True ($sbBuilt -and $sbBuilt.fiefPlaceId -and $sbBuilt.hasPlaceData -eq $true -and $sbBuilt.hasSlotObj -eq $true -and $sbBuilt.hasPlaceObj -eq $true) "B sees built plot $buildD/$buildS with place & slot objects"
             }
+
+            # 2) fieftax Fief_District0 3
+            [void](Invoke-Cmd 'A' 'fieftax Fief_District0 3')
+            Sleep-Step 5
+            $fa = Get-FiefDump 'A'; $fb = Get-FiefDump 'B'
+            Assert-FiefMatch $fa $fb 'after fieftax'
+            if (-not $WhatIf) {
+                $d0a = @($fa.districts) | Where-Object { $_.id -eq 'Fief_District0' } | Select-Object -First 1
+                $d0b = @($fb.districts) | Where-Object { $_.id -eq 'Fief_District0' } | Select-Object -First 1
+                Assert-True ($d0a.mainPlaceTaxes -eq 3 -and $d0b.mainPlaceTaxes -eq 3) 'Fief_District0 taxes == 3 on A & B'
+            }
+
+            # 3) fiefprod <district> <slot> <itemId>
+            $prodD = 'Fief_District1'; $prodS = 'D1_s1'; $prodItem = 'AlchemicResidue'
+            if (-not $WhatIf) {
+                $foundProd = $false
+                foreach ($pair in @(@('Fief_Place_Apothecary', 'AlchemicResidue'), @('Fief_Place_Forge', 'RawMaterials'))) {
+                    foreach ($d in @($fa.districts)) {
+                        $sl = @($d.slots) | Where-Object { $_.fiefPlaceId -eq $pair[0] -and $_.hasPlaceData -eq $true } | Select-Object -First 1
+                        if ($sl) { $prodD = $d.id; $prodS = $sl.id; $prodItem = $pair[1]; $foundProd = $true; break }
+                    }
+                    if ($foundProd) { break }
+                }
+                Assert-True $foundProd 'found production building slot for fiefprod'
+            }
+            [void](Invoke-Cmd 'A' "fiefprod $prodD $prodS $prodItem")
+            Sleep-Step 5
+            $fa = Get-FiefDump 'A'; $fb = Get-FiefDump 'B'
+            Assert-FiefMatch $fa $fb 'after fiefprod'
+            Assert-True ($fb.counters.Count -gt 0) 'B fief counters populated'
+
+            # 4) sdrag in battle (verifies fix/jit-loops sdrag loop without harness: error)
+            [void](Invoke-Cmd 'A' 'fiefleave')
+            Wait-Inst 'A' '$s.mode -eq "world.World" -and -not $s.isLoading' 60
+            Wait-Inst 'B' '$s.mode -eq "world.World" -and -not $s.isLoading' 60
+            [void](Invoke-Cmd 'A' 'console battle b RatInvasion')
+            Wait-Inst 'A' '$s.mode -eq "battle.Battle" -and -not $s.isLoading' 90
+            Wait-Inst 'B' '$s.mode -eq "battle.Battle" -and -not $s.isLoading' 90
+            Invoke-BattleSdrag 'A'
+            [void](Invoke-Cmd 'A' 'console win')
+            Sleep-Step 10
         }
     }
 
