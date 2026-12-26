@@ -471,6 +471,7 @@ switch ($Action) {
             $p = Game-Proc $run $i
             if (-not $p) { Write-Host "$i not running"; continue }
             $p.Kill() # TerminateProcess: a crash, no shutdown code runs
+            if (-not $p.WaitForExit(10000)) { throw "${i}: still running after kill (pid $($p.Id))" }
             Write-Host "${i}: terminated (pid $($p.Id))"
         }
     }

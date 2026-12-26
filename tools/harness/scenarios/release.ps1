@@ -42,6 +42,7 @@ $script:FatalPatterns = @(
     'skipped:'
     'harness: error'
     'mp: fief effects flush failed:'
+    'net: .*not started'
 )
 
 $script:LogAllowlist = @(
@@ -784,8 +785,10 @@ $script:Cases = [ordered]@{
                 $aLines = Get-LogLines 'A' 'wartales-mp.log'
                 $bLogPrev = (Get-LogLines 'B' 'wartales-mp.log.1') -join "`n"
                 $bLogCur  = (Get-LogLines 'B' 'wartales-mp.log') -join "`n"
+                $bShim    = (Get-LogLines 'B' 'shim.log') -join "`n"
                 $aOk = (($aLines -join "`n") -match 'rejoined lobby') -or (@($aLines | Where-Object { $_ -match 'joined lobby' }).Count -ge 2)
                 Assert-True $aOk 'A logged rejoin after drop'
+                Assert-True ($bShim -notmatch 'not started') 'B shim.log has no net not started after restart'
                 Assert-True (($bLogPrev -match 'master: route punch .+ WORKS') -and ($bLogPrev -match 'punch: tunnel to .+ open')) 'B rotated wartales-mp.log.1 has 1st punch route & tunnel'
                 Assert-True (($bLogCur -match 'master: route punch .+ WORKS') -and ($bLogCur -match 'punch: tunnel to .+ open')) 'B current wartales-mp.log has rejoin punch route & tunnel'
                 Stop-Started
