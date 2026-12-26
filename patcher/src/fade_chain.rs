@@ -624,7 +624,7 @@ mod tests {
         sim.c.put("env", "dispose", game.clone());
         sim.call(chain, vec![*ctx]);
         assert_eq!(sim.c.take("old").len(), 1);
-        assert!(sim.c.take("capture").is_empty(), "input captured for good");
+        assert!(sim.c.take("capture").is_empty(), "captured on a dead game");
         assert_eq!(sim.c.get(&game, p.fading), V::B(false));
         assert_eq!(sim.c.get(&game, fp_f), V::Null, "fade on a dead game");
         sim.c.put("env", "dispose", V::Null);
