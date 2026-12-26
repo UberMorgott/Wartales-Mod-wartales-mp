@@ -169,7 +169,9 @@ Install the mod on every player's machine. **All players need the same version**
 
 **Through Steam:** the host creates a co-op game. Once Steam is ready, friends can select **Join Game** in the Steam friends list without waiting for an invitation. Normal invitations still work. Try this first; it usually needs no router configuration.
 
-**By code.** Click the lobby code to copy it. It has **12 symbols** on the default port, **15** on a custom port or **20** with NAT hole punching. Send it privately to your friend, who can paste it into Join by code with Ctrl+V. The code also works for reconnects and later games hosted in the same session. Restart Wartales to change it. Both players should update the mod before joining. This method needs a reachable direct connection to the host (hole punching may find one through the router). If everyone has Steam, you can also use an invitation.
+**By code.** On both Steam and GOG, the host sees **12 symbols** on the default port, **15** on a custom port or **20** with NAT hole punching. Steam sends the 16 or 25 symbols for invitations automatically. They never appear in the lobby.
+
+Click the lobby code to copy it and send it privately to your friend. They can paste it into Join by code with Ctrl+V. The code also works for reconnects and later games hosted in the same session. Restart Wartales to change it. Both players should update the mod before joining. This method needs a reachable direct connection to the host (hole punching may find one through the router). If everyone has Steam, you can also use an invitation.
 
 **Windows Firewall:** the direct route of a code join needs inbound connections to **Wartales.exe** on the host. Allow access if Windows asks. If the prompt was dismissed, the host can add the rules in a command prompt run as administrator (put the game folder in place of `<full path>`):
 

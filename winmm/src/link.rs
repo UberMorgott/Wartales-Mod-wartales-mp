@@ -136,7 +136,8 @@ fn err_text(args: Option<&RawValue>) -> String {
 
 /// A guest as seen by the host's master.
 pub struct Peer {
-    pub(crate) ip: Option<std::net::IpAddr>,
+    /// Only unkeyed links need the manual-code budget. Set after hello validation.
+    pub(crate) code_source: Option<std::net::SocketAddr>,
     user: User,
     out: Queue,
     sdr: bool,
@@ -288,7 +289,11 @@ fn serve_link(
         u.steam.clear();
     }
     let peer = Arc::new(Peer {
-        ip: c.peer_addr().map(|a| a.ip()),
+        code_source: if sdr || u.key != 0 {
+            None
+        } else {
+            Some(c.peer_addr().unwrap_or_else(|| ([0, 0, 0, 0], 0).into()))
+        },
         user: u,
         out: out.clone(),
         sdr,

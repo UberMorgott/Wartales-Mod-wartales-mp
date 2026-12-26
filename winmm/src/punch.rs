@@ -88,7 +88,7 @@ enum Waiter {
 }
 
 /// Answers a LAN query (lan::answer).
-type LanFn = dyn Fn(&[u8], IpAddr) -> Option<Vec<u8>> + Send + Sync;
+type LanFn = dyn Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync;
 
 #[derive(Default)]
 struct State {
@@ -207,7 +207,7 @@ impl Socket {
     }
 
     /// Answers the LAN queries with f, on the owner thread: f must not block.
-    pub fn set_lan(&self, f: impl Fn(&[u8], IpAddr) -> Option<Vec<u8>> + Send + Sync + 'static) {
+    pub fn set_lan(&self, f: impl Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync + 'static) {
         self.st().lan = Some(Arc::new(f));
     }
 
@@ -304,7 +304,7 @@ impl Socket {
         if !lan::is_local(from.ip(), lan::adapters) {
             return;
         }
-        if let Some(a) = f.and_then(|f| f(pkt, from.ip())) {
+        if let Some(a) = f.and_then(|f| f(pkt)) {
             logf!(self.log, "punch: LAN query for our join code from {from}");
             self.send(&a, from);
         }

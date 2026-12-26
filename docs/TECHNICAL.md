@@ -14,8 +14,10 @@ through Steam. Guests in the same lobby can use different routes.
 Manual codes carry an IPv4 address and a two-byte random tag. The marker
 identifies the layout. D uses the default TCP port (12 symbols), C carries
 a custom port (15) and P includes TCP and UDP ports for hole punching (20).
-The payload checksum covers the tag. Steam-only invitations still use 16
-symbols, combined invitations 25 and replies 13. If no
+Steam and GOG hosts see only these manual formats in the lobby.
+Reply codes have 13 symbols. Steam handles the invitation data separately
+and does not display it as a lobby code. It uses 16 symbols for SDR alone
+or 25 when the invitation also offers a direct route. If no
 direct/punched path is reachable, use Steam's "Join Game" or a friend
 invitation (SDR); manual codes do not silently fall back to SDR. At game start,
 `start_transport.rs` always queries `instance/get` and `master::start_answer`
@@ -111,10 +113,11 @@ disconnect. A voluntary leave before starting frees the slot. On other routes
 the shared code admits the group and the game ID selects the slot. It does
 not authenticate individual players. No player key is stored on disk.
 
-The host limits failed lookups in a rolling minute to 10 per source IP
-and 60 total, including LAN discovery. Punch connections arrive through
-the same loopback address. Refusals do not extend the wait or interrupt
-an existing connection.
+The host counts distinct wrong manual codes per source IP over a rolling
+minute (10 per IP, 60 total). Punch uses the guest's UDP address. Repeats
+do not extend the window. LAN discovery and links with a verified invitation
+key are exempt. A full global window temporarily blocks new manual codes
+from all addresses without interrupting existing connections.
 
 **Windows Firewall.** SDR uses outbound connections only and needs no
 inbound rule. Joining by code needs inbound connections to

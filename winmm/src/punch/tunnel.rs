@@ -81,6 +81,7 @@ const ASK: &[u8; 8] = b"WMPASK!!";
 const ANSWER: &[u8; 8] = b"WMPYES!!";
 const CHALLENGE_TTL: Duration = Duration::from_secs(5);
 const MAX_PENDING: usize = 256;
+const MAX_PENDING_PER_IP: usize = 16;
 
 pub(super) struct Challenge {
     sent: Instant,
@@ -255,7 +256,16 @@ impl Socket {
     // Cache only the first datagram until the return path is proven. A
     // retransmitted OPEN repeats the challenge if either message was lost.
     fn challenge(&self, st: &mut State, key: Key, pkt: &[u8]) {
-        if st.pending.len() >= MAX_PENDING && !st.pending.contains_key(&key) {
+        let ip = key.0.ip().to_canonical();
+        if !st.pending.contains_key(&key)
+            && (st.pending.len() >= MAX_PENDING
+                || st
+                    .pending
+                    .keys()
+                    .filter(|(a, _)| a.ip().to_canonical() == ip)
+                    .count()
+                    >= MAX_PENDING_PER_IP)
+        {
             return;
         }
         let pending = st.pending.entry(key).or_insert_with(|| {
@@ -415,6 +425,13 @@ impl Socket {
         self.splice(key, Some(c));
     }
 
+    /// splice stores the TCP handle before forwarding any hello bytes.
+    pub(crate) fn udp_peer(&self, relay: SocketAddr) -> Option<std::net::IpAddr> {
+        self.st().streams.iter().find_map(|((from, _), stream)| {
+            (stream.tcp.as_ref()?.local_addr().ok()? == relay).then(|| from.ip())
+        })
+    }
+
     /// Copies both ways between the stream and c (None: the relay was not
     /// reached, so the stream only ends) until either side ends.
     fn splice(&self, key: Key, c: Option<TcpStream>) {
@@ -572,6 +589,44 @@ impl Socket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn punch_source_is_the_udp_peer_of_this_relay_connection() {
+        let host = crate::punch::open(0, "", &[], crate::Log::discard()).unwrap();
+        let relay = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let from = SocketAddr::from(([192, 0, 2, 3], 4242));
+        let mut stream = Stream::new(host.new_kcp(1, from));
+        stream.tcp = Some(TcpStream::connect(relay.local_addr().unwrap()).unwrap());
+        let (_, peer) = relay.accept().unwrap();
+        host.st().streams.insert((from, 1), stream);
+        assert_eq!(host.udp_peer(peer), Some(from.ip()));
+        assert_eq!(host.udp_peer(relay.local_addr().unwrap()), None);
+        host.st().streams.clear();
+        host.close();
+    }
+
+    #[test]
+    fn pending_opens_are_bounded_per_ip() {
+        let host = crate::punch::open(0, "", &[], crate::Log::discard()).unwrap();
+        let mut st = host.st();
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer = udp.local_addr().unwrap();
+        for conv in 1..=24 {
+            host.challenge(&mut st, (peer, conv), &[]);
+        }
+        assert_eq!(st.pending.len(), 16);
+        let key = (peer, 1);
+        let token = st.pending[&key].token;
+        host.challenge(&mut st, key, &[]);
+        assert_eq!(st.pending[&key].token, token);
+        let other = |ip| SocketAddr::from((ip, peer.port() ^ 1));
+        host.challenge(&mut st, (other([127, 0, 0, 1]), 1), &[]);
+        assert_eq!(st.pending.len(), 16);
+        host.challenge(&mut st, (other([127, 0, 0, 2]), 1), &[]);
+        assert_eq!(st.pending.len(), 17);
+        drop(st);
+        host.close();
+    }
 
     #[test]
     fn relay_waits_for_the_return_path() {

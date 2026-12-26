@@ -54,7 +54,7 @@ pub trait Peer: Send + Sync {
     fn game_id(&self) -> String;
     fn name(&self) -> String;
     fn remote(&self) -> bool;
-    fn remote_ip(&self) -> Option<IpAddr> {
+    fn code_source(&self) -> Option<SocketAddr> {
         None
     }
     /// The peer's link rides the SDR bridge (a Steam join).
@@ -96,8 +96,8 @@ impl Peer for link::Peer {
     fn over_sdr(&self) -> bool {
         link::Peer::over_sdr(self)
     }
-    fn remote_ip(&self) -> Option<IpAddr> {
-        self.ip
+    fn code_source(&self) -> Option<SocketAddr> {
+        self.code_source
     }
     fn tunnel(&self) -> bool {
         link::Peer::tunnel(self)
@@ -181,6 +181,9 @@ impl Default for Options {
 impl Puncher for punch::Socket {
     fn ready(&self) -> bool {
         punch::Socket::ready(self)
+    }
+    fn udp_peer(&self, relay: SocketAddr) -> Option<IpAddr> {
+        self.udp_peer(relay)
     }
     fn mapped(&self) -> Option<IpAddr> {
         punch::Socket::mapped(self)
