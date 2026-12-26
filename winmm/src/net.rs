@@ -7,8 +7,9 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
+use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     MessageBoxW, MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_TOPMOST,
@@ -23,6 +24,62 @@ use crate::{applog, logf, modver, nat, punch, relay, sdrbridge, Log};
 const PORT: u16 = 14250;
 const MASTER_ADDR: &str = "127.0.0.1:60442";
 
+/// Owned Windows mutex handle; closes on drop unless forgotten for process lifetime.
+struct MutexHandle(HANDLE);
+
+// SAFETY: a Win32 mutex handle without ownership can be closed from any thread.
+unsafe impl Send for MutexHandle {}
+
+impl Drop for MutexHandle {
+    fn drop(&mut self) {
+        // SAFETY: self.0 is a live handle returned by CreateMutexW.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// Acquires the named session mutex, retrying every `interval` if another
+/// process in this session still holds it (e.g. fast restart during teardown).
+/// Logs the first wait and the takeover once each.
+fn acquire_mutex(
+    name: &str,
+    interval: Duration,
+    stop: &AtomicBool,
+    log: &mut dyn FnMut(&str),
+) -> Option<MutexHandle> {
+    let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    let mut waited = false;
+    loop {
+        // SAFETY: wide is NUL-terminated and outlives the call; default security.
+        let h = unsafe { CreateMutexW(std::ptr::null(), 0, wide.as_ptr()) };
+        if h.is_null() {
+            // SAFETY: reads the calling thread's last error.
+            log(&format!("net: CreateMutexW failed ({})", unsafe {
+                GetLastError()
+            }));
+            return None;
+        }
+        // SAFETY: reads the calling thread's last error, set by CreateMutexW.
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            // Close immediately so this process does not keep the old mutex alive.
+            // SAFETY: h is a valid handle returned by CreateMutexW.
+            unsafe { CloseHandle(h) };
+            if !waited {
+                waited = true;
+                log("net: already running in this session, waiting for it to exit");
+            }
+            if stop.load(Ordering::Relaxed) {
+                return None;
+            }
+            std::thread::sleep(interval);
+            continue;
+        }
+        if waited {
+            log("net: previous session exited, starting now");
+        }
+        return Some(MutexHandle(h));
+    }
+}
+
 /// Starts the network services once per process, in the background. Called
 /// from the DLL's worker thread; never blocks it, never panics into it.
 pub fn start() {
@@ -30,28 +87,22 @@ pub fn start() {
     if STARTED.swap(true, Ordering::SeqCst) {
         return;
     }
-    // One runtime per session, whoever loads us: a second game on the same
-    // profile must not fight over the ports. The handle is deliberately never
-    // closed, so the name stays taken until the process ends.
-    let name: Vec<u16> = mutex_name().encode_utf16().chain([0]).collect();
-    // SAFETY: name is NUL-terminated and outlives the call; default security.
-    let h = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
-    if h.is_null() {
-        // SAFETY: reads the calling thread's last error.
-        shim_log(&format!("net: CreateMutexW failed ({})", unsafe {
-            GetLastError()
-        }));
-        return;
-    }
-    // SAFETY: reads the calling thread's last error, set by CreateMutexW.
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        shim_log("net: already running in this session, not started");
-        return;
-    }
     let spawned = std::thread::Builder::new()
         .name("wartales-mp-net".into())
         .spawn(|| {
-            if let Err(p) = catch_unwind(run) {
+            if let Err(p) = catch_unwind(|| {
+                // One runtime per session, whoever loads us: a second game on the same
+                // profile must not fight over the ports. Once acquired, the handle is
+                // deliberately never closed so the name stays taken until the process ends.
+                let stop = AtomicBool::new(false);
+                let Some(guard) =
+                    acquire_mutex(&mutex_name(), Duration::from_secs(1), &stop, &mut shim_log)
+                else {
+                    return;
+                };
+                std::mem::forget(guard);
+                run();
+            }) {
                 let msg = master::panic_text(&*p);
                 applog::append(&format!("FATAL: network start panicked: {msg}"));
                 shim_log(&format!("net: start panicked: {msg}"));
@@ -540,6 +591,63 @@ mod harness {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mutex_waits_for_previous_session_and_takes_over() {
+        let name = format!(
+            r"Local\wartales-mp-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut noop = |_: &str| {};
+        let first = acquire_mutex(&name, Duration::from_millis(20), &stop, &mut noop)
+            .expect("first acquire");
+
+        let (tx, rx) = mpsc::channel();
+        let logs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let (n2, s2, l2) = (name.clone(), stop.clone(), logs.clone());
+        let worker = std::thread::spawn(move || {
+            let g = acquire_mutex(&n2, Duration::from_millis(30), &s2, &mut |m| {
+                l2.lock().unwrap().push(m.to_string());
+            });
+            let _ = tx.send(g);
+        });
+
+        // While the first process holds the mutex, the waiter stays blocked and logs once.
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(rx.try_recv().is_err(), "must not take over while held");
+        {
+            let got = logs.lock().unwrap();
+            assert_eq!(got.len(), 1, "wait logged once: {got:?}");
+            assert!(got[0].contains("waiting"), "{got:?}");
+        }
+
+        // First process exits: waiter takes over promptly and logs takeover once.
+        drop(first);
+        let second = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("takeover after release")
+            .expect("second handle");
+        worker.join().unwrap();
+        {
+            let got = logs.lock().unwrap();
+            assert_eq!(got.len(), 2, "wait + takeover logged once each: {got:?}");
+            assert!(got[1].contains("starting now"), "{got:?}");
+        }
+
+        // Second holder still blocks a third concurrent instance from taking ports.
+        let stop3 = AtomicBool::new(true);
+        let mut third_logs = Vec::new();
+        assert!(
+            acquire_mutex(&name, Duration::from_millis(20), &stop3, &mut |m| {
+                third_logs.push(m.to_string());
+            })
+            .is_none()
+        );
+        assert_eq!(third_logs.len(), 1);
+        drop(second);
+    }
 
     #[test]
     fn sdr_listener_survives_udp_failure() {
