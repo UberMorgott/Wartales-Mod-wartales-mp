@@ -236,12 +236,8 @@ fn plan(code: &Bytecode) -> Result<Plan> {
             sites.push(cancel_site(code, fi, ser_t, c_host, h_waits, map_get)?);
         }
     }
-    let wt = proto(code, obj_type(code, "lib.ClientWT")?, "processMessage")?;
-    for want in [method(code, client_t, "processMessage")?.findex, wt] {
-        let want = fun_index(code, want)?;
-        if !sites.iter().any(|x| x.fi == want) {
-            bail!("processMessage: fn #{want} not among the patched ones");
-        }
+    if sites.is_empty() {
+        bail!("no NetworkClient.processMessage found");
     }
     let map_set = proto(code, map_t, "set")?;
     let map_remove = proto(code, map_t, "remove")?;
@@ -665,6 +661,23 @@ mod tests {
             assert!(plan(&again).is_err());
             patch_rpc_cancel(&mut again);
             assert!(write(&again) == patched);
+        }
+    }
+
+    /// Each processMessage is checked by its own shape: a mismatch in any one
+    /// of them leaves the whole image as it was.
+    #[test]
+    fn one_unknown_shape_changes_nothing() {
+        for image in images() {
+            for k in 0..2 {
+                let mut code = read(&image);
+                let x = &plan(&code).expect("plan").sites[k];
+                let (fi, at) = (x.fi, x.at);
+                code.functions[fi].ops[at - 1] = Opcode::Nop;
+                let before = write(&code);
+                patch_rpc_cancel(&mut code);
+                assert!(write(&code) == before, "site {k}");
+            }
         }
     }
 
