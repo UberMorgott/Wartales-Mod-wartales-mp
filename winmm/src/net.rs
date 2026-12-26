@@ -2,7 +2,7 @@
 //! threads of the game process (relay, NAT mapper, punch socket, SDR bridge,
 //! master). It lives and dies with the game: no PID watch, no signals.
 
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpListener};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -178,20 +178,27 @@ fn run() {
     crate::rand_bytes(&mut key);
 
     // The UDP socket for join codes behind NAT: same port number as the
-    // relay, its streams end on the relay port over loopback.
+    // relay. Its streams end on a loopback listener of their own, so the relay
+    // can tell a remote guest from this PC's game.
     let servers = if listen_host == "127.0.0.1" {
         &[][..] // harness: loopback only
     } else {
         nat::STUN_SERVERS
     };
-    let ps = match punch::open(port, &format!("127.0.0.1:{port}"), servers, log.clone()) {
-        Ok(ps) => Some(ps),
+    let opened = TcpListener::bind("127.0.0.1:0")
+        .map_err(anyhow::Error::from)
+        .and_then(|ln| {
+            let to = ln.local_addr()?.to_string();
+            Ok((punch::open(port, &to, servers, log.clone())?, ln))
+        });
+    let (ps, tunnels) = match opened {
+        Ok((ps, ln)) => (Some(ps), Some(ln)),
         Err(e) => {
             logf!(
                 log,
                 "punch: no UDP socket ({e:#}); join codes need a reachable TCP port"
             );
-            None
+            (None, None)
         }
     };
 
@@ -249,17 +256,25 @@ fn run() {
     {
         let (rl, ms, errs, stop) = (Arc::new(rl), ms.clone(), errs.clone(), stop.clone());
         let addr = format!("{listen_host}:{port}");
-        service(&log, "relay", move || {
-            // shortcut: the relay's listener stays bound after a fatal error (relay has no close);
-            // its proxy-links are refused then, and the master is gone, so nobody can host.
-            let on_link = move |c: crate::conn::ConnRef| {
-                if stop.load(Ordering::SeqCst) {
-                    c.close();
-                } else {
-                    ms.serve_link(&c);
+        // shortcut: the relay's listeners stay bound after a fatal error (relay has no close);
+        // their proxy-links are refused then, and the master is gone, so nobody can host.
+        let on_link = Arc::new(move |c: crate::conn::ConnRef| {
+            if stop.load(Ordering::SeqCst) {
+                c.close();
+            } else {
+                ms.serve_link(&c);
+            }
+        });
+        if let Some(ln) = tunnels {
+            let (rl, log2, on_link) = (rl.clone(), log.clone(), on_link.clone());
+            service(&log, "relay-tunnels", move || {
+                if let Err(e) = rl.serve_tunnels(&ln, move |c| on_link(c)) {
+                    logf!(log2, "relay: the punch tunnels' listener failed: {e}");
                 }
-            };
-            if let Err(e) = rl.listen_and_serve(&addr, on_link) {
+            });
+        }
+        service(&log, "relay", move || {
+            if let Err(e) = rl.listen_and_serve(&addr, move |c| on_link(c)) {
                 let _ = errs.send(format!("relay: listen {addr}: {e}"));
             }
         });
