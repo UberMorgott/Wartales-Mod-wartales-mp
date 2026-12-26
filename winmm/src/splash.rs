@@ -30,13 +30,14 @@ use windows_sys::Win32::UI::Controls::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, GetClientRect,
-    GetMessageW, GetSystemMetrics, GetWindow, GetWindowRect, GetWindowThreadProcessId,
-    IsWindowVisible, KillTimer, LoadCursorW, MessageBoxW, PostQuitMessage, RegisterClassW,
-    SendMessageW, SetTimer, ShowWindow, SystemParametersInfoW, TranslateMessage, GW_OWNER,
-    IDC_APPSTARTING, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MSG, NONCLIENTMETRICSW,
-    SM_CXSCREEN, SM_CYSCREEN, SPI_GETNONCLIENTMETRICS, SW_SHOWNOACTIVATE, WM_CLOSE, WM_DESTROY,
-    WM_ERASEBKGND, WM_PAINT, WM_PRINTCLIENT, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CHILD,
-    WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_POPUP, WS_VISIBLE,
+    GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindow, GetWindowLongPtrW,
+    GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, KillTimer, LoadCursorW, MessageBoxW,
+    PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowPos,
+    SystemParametersInfoW, TranslateMessage, GWL_EXSTYLE, GW_OWNER, HWND_TOP, IDC_APPSTARTING,
+    MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MSG, NONCLIENTMETRICSW, SM_CXSCREEN,
+    SM_CYSCREEN, SPI_GETNONCLIENTMETRICS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_PAINT, WM_PRINTCLIENT, WM_TIMER, WNDCLASSW, WS_BORDER,
+    WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 use crate::dll::shim_log;
@@ -272,6 +273,28 @@ unsafe extern "system" fn find_game_window(h: HWND, found: LPARAM) -> i32 {
     1
 }
 
+/// Shows the window as an ordinary one: active and on top when the user started
+/// the game, behind the active window when they are busy in another program.
+/// On top without being active it could not be covered: a click on the window
+/// that is already active does not raise it.
+fn show(h: HWND) {
+    // SAFETY: window queries and z-order of our own window.
+    unsafe {
+        let fg = GetForegroundWindow();
+        // After a topmost window ours would become topmost too.
+        let topmost = GetWindowLongPtrW(fg, GWL_EXSTYLE).cast_unsigned() & WS_EX_TOPMOST as usize;
+        let after = if fg.is_null() || topmost != 0 {
+            HWND_TOP
+        } else {
+            fg
+        };
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+        SetWindowPos(h, after, 0, 0, 0, 0, flags);
+        // Windows refuses this while the user works in another program.
+        SetForegroundWindow(h);
+    }
+}
+
 unsafe extern "system" fn wnd_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     // SAFETY: standard window procedure work on our own window.
     unsafe {
@@ -282,7 +305,7 @@ unsafe extern "system" fn wnd_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 if IsWindowVisible(h) == 0
                     && now.wrapping_sub(START_TICK.load(Ordering::Relaxed)) >= SHOW_DELAY_MS
                 {
-                    ShowWindow(h, SW_SHOWNOACTIVATE);
+                    show(h);
                 }
                 if phase == STARTING {
                     let mut found = false;
