@@ -825,7 +825,30 @@ impl Server {
         if let Some(r) = self.forward("instance/get", args) {
             return r.map(Some); // we are a guest: the host's master decides
         }
-        Ok(Some(self.start_answer()))
+        let v = self.start_answer();
+        let id = text(&v, "serverID");
+        self.lobbies().running = if uid::is_steam(&id) {
+            Some(Transport::Sdr)
+        } else if id.starts_with('R') {
+            Some(Transport::Direct)
+        } else {
+            None // refused: no game starts
+        };
+        Ok(Some(v))
+    }
+
+    /// Why p cannot enter the game that already runs: its link cannot carry
+    /// that game's transport (a REFUSE_FIELD value). Its game would load for
+    /// 300 s and fail.
+    fn wrong_transport(&self, p: &PeerRef) -> Option<&'static str> {
+        match self.lobbies().running? {
+            // The relay's address means nothing to a guest without a direct route.
+            Transport::Direct if p.over_sdr() => Some(modcheck::REFUSE_RELAY),
+            Transport::Sdr if p.remote() && !uid::is_steam(&p.game_id()) => {
+                Some(modcheck::REFUSE_STEAM)
+            }
+            _ => None,
+        }
     }
 
     /// The serverID must carry a password field: the client's RelayP2P parser

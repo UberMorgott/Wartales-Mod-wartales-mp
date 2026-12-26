@@ -111,6 +111,9 @@ pub(super) struct Lobbies {
     /// The transport of the latest game (not reconnect) lobby created
     /// locally; the in-game reconnect lobby reuses it (lobby_create).
     pub game_transport: Option<Transport>,
+    /// What the game that started last really runs on (instance/get); None
+    /// until a start, and again once the next game lobby is created.
+    pub running: Option<Transport>,
     packets: i64, // lobby transport packets seen (lobby/chat fan-out)
     packet_bytes: i64,
 }
@@ -450,6 +453,7 @@ impl Server {
                 self.sync_invite(&mut l);
                 if !reconnect {
                     l.game_transport = Some(transport);
+                    l.running = None;
                 }
             }
         }
@@ -487,6 +491,15 @@ impl Server {
         let log = &self.opt.log;
         let lid = text(a, "id");
         let data = a.get("data").cloned();
+        if let Some(why) = self.wrong_transport(p) {
+            logf!(
+                log,
+                "master: {} ({}) cannot join lobby {lid}: the running game's transport is not theirs ({why})",
+                p.name(),
+                p.user_id()
+            );
+            bail!(super::modcheck::refusal(why).unwrap_or(why));
+        }
         let mut l = self.lobbies();
         let Some(lb) = l.by_id.get_mut(&lid) else {
             bail!("Unknown lobby {lid}")
@@ -833,14 +846,14 @@ impl Server {
         let invite = text(a, "invite");
         if let Some(info) = self.lobby_info(&invite) {
             return Ok(if p.remote() {
-                self.with_host_mod(Some(info))
+                self.for_guest(Some(info), p)
             } else {
                 Some(info)
             });
         }
         if p.remote() {
             let id = self.lobbies().codes.get(&code::normalize(&invite)).cloned();
-            return Ok(id.and_then(|id| self.with_host_mod(self.lobby_info(&id))));
+            return Ok(id.and_then(|id| self.for_guest(self.lobby_info(&id), p)));
         }
         let resolve = json!({"shortCode": invite, "filters": {}});
         let raw = to_raw(&resolve);
@@ -858,7 +871,7 @@ impl Server {
         let short = text(a, "shortCode");
         let mapped = self.lobbies().codes.get(&code::normalize(&short)).cloned();
         if p.remote() {
-            return Ok(mapped.and_then(|id| self.with_host_mod(self.lobby_info(&id))));
+            return Ok(mapped.and_then(|id| self.for_guest(self.lobby_info(&id), p)));
         }
         // Our own code (host pasting its own code) resolves locally.
         if let Some(id) = mapped {

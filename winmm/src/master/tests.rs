@@ -2868,6 +2868,78 @@ fn start_answer_follows_the_guests_links() {
     }
 }
 
+/// A player whose link cannot carry the running game is told so before its
+/// game starts loading, and the others still get in.
+#[test]
+fn running_game_refuses_a_link_it_cannot_use() {
+    let sw = Switch::new();
+    let (hm, _hb, link) = cascade_host(&sw, CASCADE_HOST_ID, true);
+    let steam = combined_code("", CASCADE_HOST_ID, 0xdead_beef);
+    let a: std::net::SocketAddr = link.parse().unwrap();
+    let direct = code::encode_direct(code::Endpoint::new(a.ip(), a.port())).unwrap();
+    let refusal = |v: &Value| {
+        let e = v["props"]["data"][MOD_ERROR_FIELD].as_str();
+        e.map_or_default(unhaxe)
+    };
+    let gog = |n: u64| {
+        let (mut g, m, b) = guest_for(&sw, 0x0110_0001_0000_0100 + n, true, |_| {});
+        g.login("Coder", "G1234");
+        (g, m, b)
+    };
+    let (mut host, id) = create_lobby(&hm, CASCADE_HOST_ID);
+    map_code(&hm, &direct, &id);
+    let (mut coder, _m1, _b1) = gog(1);
+    resolve_ok(&mut coder, &direct, &id);
+    coder.call("lobby/join", json!({"id": id, "data": "og"}));
+    let start = host.call("instance/get", json!({}));
+    assert_eq!(start["serverID"], "R127.0.0.1:14250:hpw");
+
+    // The running game's own lobby. SDR: refused; a direct code: let in.
+    let reconnect = json!({"props": {"data": {"isReconnect": "t"}, "maxPlayers": 4}});
+    let id = host.call("lobby/create", reconnect.clone());
+    let id = id.as_str().unwrap();
+    map_code(&hm, &direct, id);
+    let (mut friend, fm, _b2) = guest_for(&sw, 0x0110_0001_0000_0007, true, |_| {});
+    let info = friend.call("lobby/infoInvite", json!({"invite": steam}));
+    assert!(refusal(&info).contains("join by code"), "{info}");
+    assert!(info.get("mpRefuse").is_none(), "{info}");
+    assert!(fm.srv.uplink().is_none(), "the useless link was kept");
+    resolve_ok(&mut friend, &direct, id);
+    friend.call("lobby/join", json!({"id": id, "data": "og"}));
+    // An older guest ignores the field and joins at once.
+    let (p, cl) = link_peer("old", true);
+    let e = hm.srv.lobby_join(&json!({"id": id}), &(p as PeerRef));
+    assert!(e.unwrap_err().to_string().contains("join by code"));
+    cl.close();
+
+    // The next game starts with a Steam guest only, over Steam: a Steam id gets
+    // in over either link, a player without one is refused.
+    let id = host.call("lobby/create", json!({"props": {"maxPlayers": 4}}));
+    let id = id.as_str().unwrap();
+    map_code(&hm, &direct, id);
+    map_code(&hm, &steam, id);
+    let (mut early, _m3, _b3) = gog(2);
+    let info = early.call("lobby/resolveShortCode", json!({"shortCode": direct}));
+    assert_eq!(refusal(&info), "", "nothing runs yet");
+    let (mut second, _m5, _b5) = guest_for(&sw, 0x0110_0001_0000_0009, true, |_| {});
+    second.call("lobby/infoInvite", json!({"invite": steam}));
+    second.call("lobby/join", json!({"id": id, "data": "og"}));
+    let start = host.call("instance/get", json!({}));
+    assert_eq!(start["serverID"], uid::from_steam_id64(CASCADE_HOST_ID));
+    let id = host.call("lobby/create", reconnect);
+    let id = id.as_str().unwrap();
+    map_code(&hm, &direct, id);
+    let info = early.call("lobby/resolveShortCode", json!({"shortCode": direct}));
+    assert!(refusal(&info).contains("without Steam"), "{info}");
+    let (mut third, _m4, _b4) = guest_for(&sw, 0x0110_0001_0000_0008, true, |_| {});
+    let info = third.call("lobby/infoInvite", json!({"invite": steam}));
+    assert_eq!(
+        (info["id"].as_str(), refusal(&info)),
+        (Some(id), String::new())
+    );
+    third.call("lobby/join", json!({"id": id, "data": "og"}));
+}
+
 // ------------------------------------------------------------ one router (#17)
 
 const WAN: [u8; 4] = [203, 0, 113, 7]; // public_endpoint
