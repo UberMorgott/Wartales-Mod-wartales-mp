@@ -1,0 +1,1142 @@
+# Automated release verification checklist (background-only harness verbs, no mouse input).
+#
+#   .\tools\harness\scenarios\release.ps1 [-Case up,i17,...] [-OpenGL] [-WhatIf]
+#       [-Root D:\WartalesTest] [-Save save006] [-FiefSave <path>] [-SoloSave <path>]
+#
+# Safe to dot-source for pure helper self-checks (`Test-LogScan`, `Get-InvCount`,
+# `Get-InvIndex`, `New-DamagedSaveSet`) without running any case.
+
+[CmdletBinding()]
+param(
+    # ValidateScript + comma split: `pwsh -File ... -Case i17,solo` passes one string instead of string[]
+    [ValidateScript({
+        $valid = @('up','i17','punch','i13','inventory','session','host-after-guest','saves','fief','solo')
+        foreach ($item in ($_ -split ',')) {
+            if ($item -notin $valid) { throw "Invalid case '$item'. Allowed: $($valid -join ', ')" }
+        }
+        $true
+    })]
+    [string[]]$Case = @('up','i17','punch','i13','inventory','session','host-after-guest','saves','fief','solo'),
+    [switch]$OpenGL,
+    [switch]$WhatIf,
+    [string]$Root = 'D:\WartalesTest',
+    [string]$Save = 'save006',
+    [string]$FiefSave = '',
+    [string]$SoloSave = ''
+)
+
+$ErrorActionPreference = 'Stop'
+$Case = @($Case | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
+
+$script:Coop = Join-Path (Split-Path -Parent $PSScriptRoot) 'coop.ps1'
+$script:TmpDir = "D:\TMP\temp\wmp-relchk-$PID"
+$script:StartedInsts = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+$script:FrozenInsts  = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+$script:CaseRuns     = [System.Collections.Generic.List[string]]::new()
+$script:CaseInsts    = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+
+$script:FatalPatterns = @(
+    'Access violation'
+    'Null access'
+    "Can't register"
+    'skipped:'
+    'harness: error'
+)
+
+$script:LogAllowlist = @(
+    # Startup patcher log in shim.log naming the vanilla null-access bug it patched (cf. regress.ps1)
+    'tips: patched .*null access'
+)
+# Note: "can't invite a non steam user to a steam lobby" is expected on harness X<n> UIDs
+# and does not match any of the 5 fatal patterns above.
+
+# --- Pure / testable helpers ---
+
+function Assert-True($Cond, [string]$Msg) {
+    if ($WhatIf) {
+        Write-Host "[WhatIf] assert: $Msg"
+        return
+    }
+    if (-not $Cond) { throw "ASSERT: $Msg" }
+}
+
+function Get-InvCount($Dump, [string]$Kind) {
+    if (-not $Dump -or -not $Dump.inv) { return 0 }
+    [int]$sum = 0
+    foreach ($m in [regex]::Matches([string]$Dump.inv, '\{([^{}]*)\}')) {
+        $body = $m.Groups[1].Value
+        if ($body -match '\bk\s*:\s*([^:,\s}]+)' -and $Matches[1] -eq $Kind) {
+            if ($body -match '\bcount\s*:\s*(\d+)') { $sum += [int]$Matches[1] } else { $sum += 1 }
+        }
+    }
+    return $sum
+}
+
+function Get-InvIndex($Dump, [string]$Kind) {
+    if (-not $Dump -or -not $Dump.inv) { return -1 }
+    $ms = [regex]::Matches([string]$Dump.inv, '\{([^{}]*)\}')
+    for ($i = 0; $i -lt $ms.Count; $i++) {
+        $body = $ms[$i].Groups[1].Value
+        if ($body -match '\bk\s*:\s*([^:,\s}]+)' -and $Matches[1] -eq $Kind) { return $i }
+    }
+    return -1
+}
+
+function Get-LogPath([string]$Run, [string]$Inst, [string]$File) {
+    return (Join-Path $Run "$Inst\wartales-mp\$File")
+}
+
+function Test-LogScan([string[]]$Runs, [string[]]$Insts) {
+    $hits = [System.Collections.Generic.List[string]]::new()
+    $fatalRx = ($script:FatalPatterns -join '|')
+    $seenRuns = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $seenInsts = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($run in $Runs) {
+        if (-not $run -or -not $seenRuns.Add($run)) { continue }
+        $seenInsts.Clear()
+        foreach ($inst in $Insts) {
+            if (-not $inst -or -not $seenInsts.Add($inst)) { continue }
+            foreach ($file in 'shim.log', 'wartales-mp.log') {
+                $p = Get-LogPath $run $inst $file
+                if (-not (Test-Path -LiteralPath $p)) { continue }
+                $lines = @(Get-Content -LiteralPath $p)
+                for ($ln = 0; $ln -lt $lines.Count; $ln++) {
+                    $line = $lines[$ln]
+                    if ($line -match $fatalRx) {
+                        $allowed = $false
+                        foreach ($rx in $script:LogAllowlist) {
+                            if ($line -match $rx) { $allowed = $true; break }
+                        }
+                        if (-not $allowed) { $hits.Add("${inst}/${file}:$($ln + 1): $line") }
+                    }
+                }
+            }
+        }
+    }
+    return $hits.ToArray()
+}
+
+function New-DamagedSaveSet([string]$SrcPath, [string]$OutDir) {
+    $src = (Resolve-Path -LiteralPath $SrcPath).Path
+    $out = [IO.Path]::GetFullPath($OutDir, $PWD.ProviderPath)
+    foreach ($p in $src, $out) {
+        if ($p -match '\\steamapps\\') { throw "refusing Steam install path: $p" }
+    }
+    if ($out -match '\\save(\\|$)') { throw "refusing save folder as OutDir: $out" }
+    $b = [IO.File]::ReadAllBytes($src)
+    if ($b.Length -lt 4 -or [Text.Encoding]::ASCII.GetString($b, 0, 4) -ne 'WTA5') {
+        throw "not a WTA5 save: $src"
+    }
+    $chunks = @()
+    $pos = 4
+    while ($pos -lt $b.Length) {
+        if ($pos + 4 -gt $b.Length) { throw "truncated chunk length at $pos" }
+        $n = [BitConverter]::ToInt32($b, $pos)
+        if ($n -le 0 -or $pos + 4 + $n -gt $b.Length) { throw "bad chunk at $pos" }
+        $chunks += , @(($pos + 4), $n)
+        $pos += 4 + $n
+    }
+    if ($chunks.Count -ne 3 -or $chunks[1][1] -ne 20 -or $chunks[2][1] -lt 64) {
+        throw "expected header, 20-byte signature, >=64B data; got $($chunks.Count) chunks"
+    }
+    New-Item -ItemType Directory -Force -Path $out | Out-Null
+    [IO.File]::WriteAllBytes((Join-Path $out 'good.dat'), $b)
+    $s = [byte[]]$b.Clone()
+    $s[$chunks[1][0]] = $s[$chunks[1][0]] -bxor 0xFF
+    [IO.File]::WriteAllBytes((Join-Path $out 'sign.dat'), $s)
+    $d = [byte[]]$b.Clone()
+    for ($i = 0; $i -lt 64; $i++) {
+        $k = $chunks[2][0] + $i
+        $d[$k] = $d[$k] -bxor 0xFF
+    }
+    [IO.File]::WriteAllBytes((Join-Path $out 'inflate.dat'), $d)
+    return $out
+}
+
+# --- Safety, process & harness helpers ---
+
+function Remove-DirSafe([string]$Path, [string]$AllowedRoot) {
+    if (-not $Path -or -not $AllowedRoot) { throw 'Remove-DirSafe: empty path' }
+    $full = [IO.Path]::GetFullPath($Path, $PWD.ProviderPath).TrimEnd('\')
+    $base = [IO.Path]::GetFullPath($AllowedRoot, $PWD.ProviderPath).TrimEnd('\')
+    if (-not $full.StartsWith($base + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Remove-DirSafe: '$full' is outside '$base'"
+    }
+    if ($full -match '\\steamapps\\') { throw "Remove-DirSafe: refusing steamapps path '$full'" }
+    if (-not (Test-Path -LiteralPath $full)) { return }
+    $rootItem = Get-Item -LiteralPath $full -Force
+    if ($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "Remove-DirSafe: refusing reparse point '$full'"
+    }
+    foreach ($sub in @(Get-ChildItem -LiteralPath $full -Recurse -Force -Directory -ErrorAction SilentlyContinue)) {
+        if ($sub.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "Remove-DirSafe: refusing nested reparse point '$($sub.FullName)'"
+        }
+    }
+    [IO.Directory]::Delete($full, $true)
+}
+
+function Clear-SaveDats([string]$SaveDir) {
+    if ($WhatIf) {
+        Write-Host "[WhatIf] clear *.dat in $SaveDir"
+        return
+    }
+    $full = [IO.Path]::GetFullPath($SaveDir, $PWD.ProviderPath).TrimEnd('\')
+    $base = [IO.Path]::GetFullPath($Root, $PWD.ProviderPath).TrimEnd('\')
+    if (-not $full.StartsWith($base + '\', [StringComparison]::OrdinalIgnoreCase) -or $full -match '\\steamapps\\') {
+        throw "Clear-SaveDats: unsafe path '$full'"
+    }
+    if (-not (Test-Path -LiteralPath $full)) {
+        New-Item -ItemType Directory -Force -Path $full | Out-Null
+        return
+    }
+    if ((Get-Item -LiteralPath $full -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "Clear-SaveDats: refusing reparse point '$full'"
+    }
+    foreach ($f in @(Get-ChildItem -LiteralPath $full -Filter '*.dat' -File)) {
+        [IO.File]::Delete($f.FullName)
+    }
+}
+
+function Get-CurrentRun {
+    $cur = Join-Path $Root 'runs\current.txt'
+    if (-not (Test-Path -LiteralPath $cur)) { return '' }
+    return (Get-Content -LiteralPath $cur -Raw).Trim()
+}
+
+function Get-TrackedProc([string]$Run, [string]$Inst) {
+    if (-not $Run) { return $null }
+    $rf = Join-Path $Run 'run.json'
+    if (-not (Test-Path -LiteralPath $rf)) { return $null }
+    $st = Get-Content -LiteralPath $rf -Raw | ConvertFrom-Json
+    $prop = $st.PSObject.Properties[$Inst]
+    if (-not $prop) { return $null }
+    $e = $prop.Value
+    $p = Get-Process -Id $e.pid -ErrorAction SilentlyContinue
+    if ($p -and $p.Path -ieq $e.path -and $p.StartTime.ToUniversalTime().Ticks -eq [long]$e.start) {
+        return $p
+    }
+    return $null
+}
+
+function Sleep-Step([int]$Seconds) {
+    if ($WhatIf) {
+        Write-Host "[WhatIf] sleep ${Seconds}s"
+        return
+    }
+    Start-Sleep -Seconds $Seconds
+}
+
+function Start-Inst([string[]]$Insts, [switch]$Keep) {
+    if ($WhatIf) {
+        $flags = @()
+        if ($Keep) { $flags += '-Keep' }
+        if ($OpenGL) { $flags += '-OpenGL' }
+        $extra = if ($flags.Count) { ' ' + ($flags -join ' ') } else { '' }
+        Write-Host "[WhatIf] coop.ps1 start -Root $Root -Inst $($Insts -join ',')$extra"
+        return
+    }
+    $prevRun = Get-CurrentRun
+    $argsList = @('start', '-Root', $Root, '-Inst', $Insts)
+    if ($Keep) { $argsList += '-Keep' }
+    if ($OpenGL) { $argsList += '-OpenGL' }
+    foreach ($i in $Insts) {
+        [void]$script:StartedInsts.Add($i)
+        [void]$script:CaseInsts.Add($i)
+    }
+    try {
+        & $script:Coop @argsList | Out-Null
+    } finally {
+        $curRun = Get-CurrentRun
+        if ($curRun -and ($Keep -or $curRun -ne $prevRun -or -not $prevRun)) {
+            if (-not $script:CaseRuns.Contains($curRun)) { $script:CaseRuns.Add($curRun) }
+        }
+    }
+}
+
+function Freeze-Inst([string]$Inst) {
+    if ($WhatIf) {
+        Write-Host "[WhatIf] coop.ps1 freeze -Root $Root -Inst $Inst"
+        return
+    }
+    & $script:Coop freeze -Root $Root -Inst $Inst | Out-Null
+    [void]$script:FrozenInsts.Add($Inst)
+}
+
+function Thaw-Inst([string]$Inst) {
+    if ($WhatIf) {
+        Write-Host "[WhatIf] coop.ps1 thaw -Root $Root -Inst $Inst"
+        return
+    }
+    & $script:Coop thaw -Root $Root -Inst $Inst | Out-Null
+    [void]$script:FrozenInsts.Remove($Inst)
+}
+
+function Kill-Inst([string]$Inst) {
+    if ($WhatIf) {
+        Write-Host "[WhatIf] coop.ps1 kill -Root $Root -Inst $Inst"
+        return
+    }
+    [void]$script:FrozenInsts.Remove($Inst)
+    & $script:Coop kill -Root $Root -Inst $Inst | Out-Null
+    [void]$script:StartedInsts.Remove($Inst)
+}
+
+function Stop-Started {
+    if ($WhatIf) {
+        Write-Host '[WhatIf] stop started instances (thaw frozen, WM_CLOSE, wait 15s, kill survivors)'
+        return
+    }
+    if ($script:StartedInsts.Count -eq 0 -and $script:FrozenInsts.Count -eq 0) { return }
+    foreach ($i in @($script:FrozenInsts)) {
+        try { & $script:Coop thaw -Root $Root -Inst $i | Out-Null } catch {}
+    }
+    $script:FrozenInsts.Clear()
+
+    $run = Get-CurrentRun
+    $tracked = @{}
+    foreach ($i in @($script:StartedInsts)) {
+        $p = Get-TrackedProc $run $i
+        if ($p) { $tracked[$i] = $p }
+    }
+    foreach ($i in @($script:StartedInsts)) {
+        try { & $script:Coop close -Root $Root -Inst $i | Out-Null } catch {}
+    }
+    $deadline = (Get-Date).AddSeconds(15)
+    foreach ($i in @($tracked.Keys)) {
+        $ms = [Math]::Max(0, [int]($deadline - (Get-Date)).TotalMilliseconds)
+        if (-not $tracked[$i].WaitForExit($ms)) {
+            try { & $script:Coop kill -Root $Root -Inst $i | Out-Null } catch {}
+            [void]$tracked[$i].WaitForExit(10000)
+        }
+    }
+    $script:StartedInsts.Clear()
+}
+
+function With-Env([hashtable]$Vars, [scriptblock]$Body) {
+    if ($WhatIf) {
+        $desc = ($Vars.Keys | Sort-Object | ForEach-Object { "$_=$(if ($null -eq $Vars[$_]) { '<unset>' } else { $Vars[$_] })" }) -join '; '
+        Write-Host "[WhatIf] env set ($desc)"
+        try { & $Body } finally { Write-Host "[WhatIf] env restore ($($Vars.Keys -join ', '))" }
+        return
+    }
+    $prev = @{}
+    foreach ($k in $Vars.Keys) {
+        $prev[$k] = [Environment]::GetEnvironmentVariable($k, 'Process')
+        [Environment]::SetEnvironmentVariable($k, $Vars[$k], 'Process')
+    }
+    try {
+        & $Body
+    } finally {
+        foreach ($k in $prev.Keys) {
+            [Environment]::SetEnvironmentVariable($k, $prev[$k], 'Process')
+        }
+    }
+}
+
+function With-SaveBackup {
+    param(
+        [scriptblock]$Body,
+        [string[]]$Insts = @('A')
+    )
+    $entries = @()
+    foreach ($inst in $Insts) {
+        $instDir = Join-Path $Root $inst
+        if (-not $WhatIf -and -not (Test-Path -LiteralPath (Join-Path $instDir '.wartales-harness'))) { continue }
+        $entries += @{
+            Inst    = $inst
+            SaveDir = [IO.Path]::GetFullPath((Join-Path $instDir 'save'), $PWD.ProviderPath)
+            BakDir  = Join-Path $script:TmpDir "save-bak-$inst"
+            Existed = $false
+        }
+    }
+    if ($WhatIf) {
+        foreach ($e in $entries) { Write-Host "[WhatIf] backup $($e.SaveDir) -> $($e.BakDir)" }
+        try { & $Body } finally {
+            foreach ($e in $entries) { Write-Host "[WhatIf] restore $($e.SaveDir) from $($e.BakDir)" }
+        }
+        return
+    }
+    New-Item -ItemType Directory -Force -Path $script:TmpDir | Out-Null
+    foreach ($e in $entries) {
+        if (Test-Path -LiteralPath $e.BakDir) { Remove-DirSafe $e.BakDir 'D:\TMP\temp' }
+        $e.Existed = Test-Path -LiteralPath $e.SaveDir
+        if ($e.Existed) { Copy-Item -LiteralPath $e.SaveDir -Destination $e.BakDir -Recurse -Force }
+    }
+    try {
+        & $Body
+    } finally {
+        foreach ($e in $entries) {
+            if (Test-Path -LiteralPath $e.SaveDir) { Remove-DirSafe $e.SaveDir $Root }
+            if ($e.Existed -and (Test-Path -LiteralPath $e.BakDir)) {
+                Copy-Item -LiteralPath $e.BakDir -Destination $e.SaveDir -Recurse -Force
+            }
+            if (Test-Path -LiteralPath $e.BakDir) { Remove-DirSafe $e.BakDir 'D:\TMP\temp' }
+        }
+    }
+}
+
+function Seed-Save([string]$Name = $Save, [string]$Inst = 'A') {
+    $dst = Join-Path $Root "$Inst\save\$Name.dat"
+    $fix = Join-Path $Root "fixtures\coop-$Name.dat"
+    if ($WhatIf) {
+        Write-Host "[WhatIf] seed $dst from $fix if absent"
+        return
+    }
+    if (-not (Test-Path -LiteralPath $dst)) {
+        $src = if (Test-Path -LiteralPath $fix) { $fix } elseif ($Inst -ne 'A' -and (Test-Path -LiteralPath (Join-Path $Root "A\save\$Name.dat"))) { Join-Path $Root "A\save\$Name.dat" } else { '' }
+        if ($src) {
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dst) | Out-Null
+            Copy-Item -LiteralPath $src -Destination $dst -Force
+        }
+    }
+}
+
+function Invoke-Cmd([string]$Inst, [string]$Line, [switch]$AllowFail) {
+    if ($WhatIf) {
+        Write-Host "[WhatIf] cmd $Inst '$Line'"
+        return ''
+    }
+    try {
+        # coop.ps1 writes non-dump acks via Write-Host (stream 6)
+        $out = & $script:Coop cmd -Root $Root -Inst $Inst -Line $Line 6>&1
+        $last = (($out | Select-Object -Last 1) | Out-String).Trim()
+        if ($last -match ' -> (.+)$') { return $Matches[1].Trim() }
+        return $last
+    } catch {
+        if ($AllowFail) { return '' }
+        throw
+    }
+}
+
+function Get-Dump([string]$Inst) {
+    if ($WhatIf) {
+        Write-Host "[WhatIf] dump $Inst"
+        return $null
+    }
+    $raw = & $script:Coop cmd -Root $Root -Inst $Inst -Line 'dump'
+    return (($raw | Out-String) | ConvertFrom-Json)
+}
+
+function Get-FiefDump([string]$Inst) {
+    if ($WhatIf) {
+        Write-Host "[WhatIf] fiefdump $Inst"
+        return $null
+    }
+    $raw = & $script:Coop cmd -Root $Root -Inst $Inst -Line 'fiefdump'
+    return (($raw | Out-String) | ConvertFrom-Json)
+}
+
+function Wait-Inst([string]$Inst, [string]$Until, [int]$TimeoutSec = 120) {
+    if ($WhatIf) {
+        Write-Host "[WhatIf] wait $Inst until ($Until) (${TimeoutSec}s)"
+        return
+    }
+    & $script:Coop wait -Root $Root -Inst $Inst -Until $Until -TimeoutSec $TimeoutSec | Out-Null
+}
+
+function Open-HostSlot([string]$Inst, [string]$SaveName) {
+    [void](Invoke-Cmd $Inst "host $SaveName")
+    if ($WhatIf) {
+        Write-Host "[WhatIf] retry $Inst 'slot' (up to 11x, 4s) and read lobby.code"
+        return 'DRYCODE'
+    }
+    for ($k = 0; ; $k++) {
+        Start-Sleep -Seconds 4
+        try { [void](Invoke-Cmd $Inst 'slot'); break }
+        catch { if ($k -ge 10) { throw } }
+    }
+    $code = (Get-Dump $Inst).lobby.code
+    Assert-True ([bool]$code) "$Inst lobby.code present after host+slot"
+    return [string]$code
+}
+
+function Start-CoopSession([string]$SaveName = $Save) {
+    Start-Inst @('A', 'B')
+    $code = Open-HostSlot 'A' $SaveName
+    [void](Invoke-Cmd 'B' "join $code")
+    Wait-Inst 'B' ('$s.lobby -and $s.lobby.code -eq "' + $code + '"') 60
+    [void](Invoke-Cmd 'A' 'start')
+    # isLoading stays true until WaitConnexionCoop is cleared via welcome (cf. up.ps1)
+    Wait-Inst 'A' '$s.game -and $s.hasGameplayStarted' 180
+    Sleep-Step 8
+    [void](Invoke-Cmd 'A' 'welcome' -AllowFail)
+    Wait-Inst 'A' '$s.game -and $s.hasGameplayStarted -and -not $s.isLoading' 120
+    Wait-Inst 'B' '$s.game -and $s.hasGameplayStarted -and $s.connectedToHost -and -not $s.isLoading' 120
+    return $code
+}
+
+function Save-And-Wait([string]$SaveName = $Save) {
+    $saveFile = Join-Path $Root "A\save\$SaveName.dat"
+    if ($WhatIf) {
+        Write-Host "[WhatIf] A 'console save' and poll $saveFile mtime (15s)"
+        return
+    }
+    $before = if (Test-Path -LiteralPath $saveFile) { (Get-Item -LiteralPath $saveFile).LastWriteTimeUtc } else { [DateTime]::MinValue }
+    [void](Invoke-Cmd 'A' 'console save')
+    $deadline = (Get-Date).AddSeconds(15)
+    $updated = $false
+    while ((Get-Date) -lt $deadline) {
+        if ((Test-Path -LiteralPath $saveFile) -and (Get-Item -LiteralPath $saveFile).LastWriteTimeUtc -gt $before) {
+            $updated = $true
+            break
+        }
+        Start-Sleep -Milliseconds 500
+    }
+    Assert-True $updated "$saveFile mtime advanced after console save"
+}
+
+function Get-LogLines([string]$Inst, [string]$File, [int]$Skip = 0) {
+    if ($WhatIf) { return @() }
+    $p = Get-LogPath (Get-CurrentRun) $Inst $File
+    if (-not (Test-Path -LiteralPath $p)) { return @() }
+    $all = @(Get-Content -LiteralPath $p)
+    if ($Skip -le 0) { return $all }
+    if ($Skip -ge $all.Count) { return @() }
+    return @($all[$Skip..($all.Count - 1)])
+}
+
+function Get-LogCount([string]$Inst, [string]$File) {
+    if ($WhatIf) { return 0 }
+    return (Get-LogLines $Inst $File).Count
+}
+
+function Save-NewSoloDat {
+    $saveDir = Join-Path $Root 'A\save'
+    if ($WhatIf) {
+        Write-Host "[WhatIf] snapshot $saveDir\*.dat -> A 'console save' -> wait new/updated .dat (15s)"
+        return 'save001.dat'
+    }
+    $snap = @{}
+    if (Test-Path -LiteralPath $saveDir) {
+        foreach ($f in @(Get-ChildItem -LiteralPath $saveDir -Filter '*.dat' -File)) {
+            $snap[$f.Name] = $f.LastWriteTimeUtc
+        }
+    }
+    [void](Invoke-Cmd 'A' 'console save')
+    $deadline = (Get-Date).AddSeconds(15)
+    while ((Get-Date) -lt $deadline) {
+        foreach ($f in @(Get-ChildItem -LiteralPath $saveDir -Filter '*.dat' -File -ErrorAction SilentlyContinue)) {
+            if (-not $snap.ContainsKey($f.Name) -or $f.LastWriteTimeUtc -gt $snap[$f.Name]) {
+                return $f.Name
+            }
+        }
+        Start-Sleep -Milliseconds 500
+    }
+    throw "No new/updated .dat in $saveDir after console save"
+}
+
+function Open-UpgradeConverter([string]$Inst) {
+    if ($WhatIf) {
+        Write-Host "[WhatIf] $Inst open UpgradeConverter (act ? -> trainer NPC -> Dialog pick 0..3 -> assert upg)"
+        return
+    }
+    $off = Get-LogCount $Inst 'shim.log'
+    [void](Invoke-Cmd $Inst 'act ?' -AllowFail)
+    Start-Sleep -Seconds 1
+    $elems = [System.Collections.Generic.List[string]]::new()
+    foreach ($ln in (Get-LogLines $Inst 'shim.log' $off)) {
+        if ($ln -match 'harness: elem (\S+)' -and -not $elems.Contains($Matches[1])) {
+            $elems.Add($Matches[1])
+        }
+    }
+    $preferred = @($elems | Where-Object { $_ -match 'Brother|Train|Captain|Leader|Merchant|Npc' })
+    $rest = @($elems | Where-Object { $_ -notmatch 'Brother|Train|Captain|Leader|Merchant|Npc' })
+    foreach ($el in @($preferred + $rest)) {
+        [void](Invoke-Cmd $Inst "act $el" -AllowFail)
+        $dlg = $false
+        for ($t = 0; $t -lt 6; $t++) {
+            Start-Sleep -Seconds 1
+            $d = Get-Dump $Inst
+            if ($null -ne $d.upg) { return }
+            if ((@($d.mwins) -join ',') -match 'ui\.win\.Dialog') { $dlg = $true; break }
+        }
+        if ($dlg) {
+            for ($k = 0; $k -le 3; $k++) {
+                [void](Invoke-Cmd $Inst "pick $k" -AllowFail)
+                Start-Sleep -Seconds 1
+                $d = Get-Dump $Inst
+                if ($null -ne $d.upg) { return }
+                if ((@($d.mwins) -join ',') -notmatch 'ui\.win\.Dialog') { break }
+            }
+        }
+    }
+    Assert-True ($null -ne (Get-Dump $Inst).upg) "$Inst UpgradeConverter opened"
+}
+
+# --- 10 Release Checklist Cases ---
+
+$script:Cases = [ordered]@{
+    'up' = {
+        With-SaveBackup {
+            Seed-Save $Save
+            $null = Start-CoopSession $Save
+            $sa = Get-Dump 'A'; $sb = Get-Dump 'B'
+            Assert-True ($sa.game -and $sa.hasGameplayStarted -and $sa.isMulti -and $sa.isAuth -and $sa.army.Count -gt 0) 'A in co-op gameplay as auth with army'
+            Assert-True ($sb.game -and $sb.hasGameplayStarted -and $sb.isMulti -and (-not $sb.isAuth) -and $sb.connectedToHost -and ($sb.me -ne $sa.me)) 'B in co-op gameplay as guest with distinct uid'
+            $armyBefore = if ($WhatIf) { 0 } else { $sa.army.Count }
+            Save-And-Wait $Save
+            Stop-Started
+            $code2 = Start-CoopSession $Save
+            $sa2 = Get-Dump 'A'; $sb2 = Get-Dump 'B'
+            Assert-True ($sa2.hasGameplayStarted -and $sb2.connectedToHost -and ($sa2.army.Count -eq $armyBefore)) 'cold reload restored gameplay and army count'
+            Kill-Inst 'B'
+            Sleep-Step 3
+            Start-Inst @('B') -Keep
+            [void](Invoke-Cmd 'B' "join $code2")
+            Wait-Inst 'B' '$s.connectedToHost -and $s.hasGameplayStarted -and -not $s.isLoading' 120
+            $aLog = (Get-LogLines 'A' 'wartales-mp.log') -join "`n"
+            Assert-True ($aLog -match 'rejoined lobby|joined lobby') 'A wartales-mp.log recorded B rejoin'
+        }
+    }
+
+    'i17' = {
+        With-SaveBackup {
+            Seed-Save $Save
+            With-Env @{ WARTALES_MP_TEST_LAN = '1'; WARTALES_MP_TEST_LATE_LEAVE = '1' } {
+                $null = Start-CoopSession $Save
+                $bLog = (Get-LogLines 'B' 'wartales-mp.log') -join "`n"
+                Assert-True ($bLog -match 'master: route LAN .+ WORKS') 'B joined via LAN route'
+                $sa = Get-Dump 'A'; $sb = Get-Dump 'B'
+                Assert-True ($sa.game -and $sa.hasGameplayStarted -and -not $sa.isLoading) 'A in gameplay (LAN)'
+                Assert-True ($sb.game -and $sb.hasGameplayStarted -and -not $sb.isLoading -and $sb.connectedToHost) 'B connected in gameplay (LAN)'
+                foreach ($i in 'A', 'B') {
+                    foreach ($f in 'wartales-mp.log', 'shim.log') {
+                        $txt = (Get-LogLines $i $f) -join "`n"
+                        Assert-True ($txt -notmatch 'Unknown lobby') "$i/$f has no Unknown lobby"
+                    }
+                }
+                Stop-Started
+            }
+            With-Env @{ WARTALES_MP_TEST_LAN = 'off'; WARTALES_MP_TEST_LATE_LEAVE = $null } {
+                Start-Inst @('A', 'B')
+                $code = Open-HostSlot 'A' $Save
+                [void](Invoke-Cmd 'B' "join $code" -AllowFail)
+                if ($WhatIf) {
+                    Write-Host '[WhatIf] poll B wartales-mp.log (30s) for hairpin/LAN-miss diagnostics'
+                } else {
+                    $deadline = (Get-Date).AddSeconds(30)
+                    $matched = $false
+                    while ((Get-Date) -lt $deadline) {
+                        $txt = (Get-LogLines 'B' 'wartales-mp.log') -join "`n"
+                        if ($txt -match 'You and the host share the public address' -and
+                            $txt -match 'was not found on your local network' -and
+                            $txt -match 'LAN search: nobody answered') {
+                            $matched = $true
+                            break
+                        }
+                        Start-Sleep -Seconds 1
+                    }
+                    Assert-True $matched 'B wartales-mp.log shows hairpin + LAN-miss diagnostic'
+                }
+                $sb = Get-Dump 'B'
+                Assert-True ((-not $sb.game) -and (-not $sb.lobby)) 'B stayed on title without game or lobby'
+                Stop-Started
+            }
+        }
+    }
+
+    'punch' = {
+        With-SaveBackup {
+            Seed-Save $Save
+            With-Env @{ WARTALES_MP_TEST_PUNCH = '1' } {
+                $code = Start-CoopSession $Save
+                $bLog = (Get-LogLines 'B' 'wartales-mp.log') -join "`n"
+                Assert-True ($bLog -match 'direct route disabled \(WARTALES_MP_TEST_PUNCH\)|direct TCP route disabled') 'direct TCP route disabled'
+                Assert-True ($bLog -match 'master: route punch .+ WORKS') 'B joined via punch route'
+                Assert-True ($bLog -match 'punch: tunnel to .+ open') 'B punch tunnel opened'
+                $sa = Get-Dump 'A'; $sb = Get-Dump 'B'
+                Assert-True ($sa.hasGameplayStarted -and $sb.hasGameplayStarted -and $sb.connectedToHost) 'A & B in gameplay over punch'
+                Kill-Inst 'B'
+                Sleep-Step 3
+                Start-Inst @('B') -Keep
+                [void](Invoke-Cmd 'B' "join $code")
+                Wait-Inst 'B' '$s.connectedToHost -and $s.hasGameplayStarted -and -not $s.isLoading' 120
+                $aLines = Get-LogLines 'A' 'wartales-mp.log'
+                $bLines = Get-LogLines 'B' 'wartales-mp.log'
+                $aOk = (($aLines -join "`n") -match 'rejoined lobby') -or (@($aLines | Where-Object { $_ -match 'joined lobby' }).Count -ge 2)
+                $bOk = (@($bLines | Where-Object { $_ -match 'route punch .+ WORKS' }).Count -ge 2) -or (@($bLines | Where-Object { $_ -match 'punch: tunnel to .+ open' }).Count -ge 2)
+                Assert-True $aOk 'A logged rejoin after drop'
+                Assert-True $bOk 'B established second punch route/tunnel'
+                Stop-Started
+            }
+        }
+    }
+
+    'i13' = {
+        With-SaveBackup {
+            Seed-Save $Save
+            $null = Start-CoopSession $Save
+            [void](Invoke-Cmd 'A' 'console item Gold 10000')
+            [void](Invoke-Cmd 'B' 'console item SwordLegendaryRuin 1')
+            [void](Invoke-Cmd 'A' 'console item SwordLegendaryRuin 1')
+            [void](Invoke-Cmd 'A' 'console quit' -AllowFail)
+            Sleep-Step 10
+            [void](Invoke-Cmd 'A' 'console goto A1TrainingCamp')
+            [void](Invoke-Cmd 'B' 'console goto A1TrainingCamp')
+            Sleep-Step 5
+            [void](Invoke-Cmd 'A' 'enter A1TrainingCamp')
+            Wait-Inst 'A' '$s.place.id -eq "A1TrainingCamp" -and -not $s.isLoading -and -not $s.fading' 90
+            Wait-Inst 'B' '$s.place.id -eq "A1TrainingCamp" -and -not $s.isLoading -and -not $s.fading' 90
+            $goldBefore = if ($WhatIf) { 0 } else { (Get-Dump 'A').gold }
+            foreach ($who in 'B', 'A') {
+                Open-UpgradeConverter $who
+                [void](Invoke-Cmd $who 'upsel 0')
+                Wait-Inst $who '$s.upg -and $s.upg.btn -eq $true' 30
+                [void](Invoke-Cmd $who 'upgo')
+                Wait-Inst $who '$s.upg -and $s.upg.btn -eq $true' 30
+                [void](Invoke-Cmd $who 'upgo')
+                Wait-Inst $who '$s.upg -and $s.upg.btn -eq $true' 30
+                [void](Invoke-Cmd $who 'upclose')
+                Wait-Inst $who '-not $s.upg' 30
+            }
+            $sa = Get-Dump 'A'; $sb = Get-Dump 'B'
+            Assert-True ($null -ne $sa.gold -and $sa.gold -eq $sb.gold -and $sa.gold -lt $goldBefore) 'gold synced and spent after legendary upgrades'
+            Assert-True ((Get-InvCount $sa 'SwordLegendaryRuin') -ge 1 -and (Get-InvCount $sb 'SwordLegendaryRuin') -ge 1) 'both still own SwordLegendaryRuin'
+            if (-not $WhatIf -and $sa.PSObject.Properties['levels'] -and $sb.PSObject.Properties['levels']) {
+                Assert-True (($sa.levels -join ',') -eq ($sb.levels -join ',')) 'legendary levels match on A & B'
+            }
+            foreach ($i in 'A', 'B') {
+                foreach ($f in 'shim.log', 'wartales-mp.log') {
+                    Assert-True (((Get-LogLines $i $f) -join "`n") -notmatch "Can't register") "$i/$f has no Can't register"
+                }
+            }
+            [void](Invoke-Cmd 'A' 'console quit')
+            Wait-Inst 'A' '$s.mode -eq "world.World"' 60
+            Wait-Inst 'B' '$s.mode -eq "world.World"' 60
+            [void](Invoke-Cmd 'A' 'console battle b RatInvasion')
+            Wait-Inst 'A' '$s.mode -eq "battle.Battle" -and -not $s.isLoading' 90
+            Wait-Inst 'B' '$s.mode -eq "battle.Battle" -and -not $s.isLoading' 90
+            $a0 = Get-Dump 'A'; $b0 = Get-Dump 'B'
+            Assert-True ($null -ne $a0.bkids -and $null -ne $b0.bkids) 'baseline bkids present'
+            foreach ($pinger in 'A', 'B') {
+                [void](Invoke-Cmd $pinger 'ping 0 0')
+                $a1 = Get-Dump 'A'; $b1 = Get-Dump 'B'
+                Assert-True ($a1.bkids -gt $a0.bkids -and $b1.bkids -gt $b0.bkids) "$pinger ping raised bkids on A & B"
+                Sleep-Step 4
+                $a2 = Get-Dump 'A'; $b2 = Get-Dump 'B'
+                Assert-True ($a2.bkids -le $a0.bkids -and $b2.bkids -le $b0.bkids) "$pinger ping expired on A & B"
+            }
+            [void](Invoke-Cmd 'A' 'console win')
+            Sleep-Step 10
+        }
+    }
+
+    'inventory' = {
+        With-SaveBackup {
+            Seed-Save $Save
+            $code = Start-CoopSession $Save
+            # Sub-1: disconnected owner -> pay returns false
+            Assert-True ((Get-InvCount (Get-Dump 'A') 'IronOre') -eq 0) 'A starts with 0 IronOre'
+            [void](Invoke-Cmd 'B' 'console item IronOre 1')
+            if ($WhatIf) {
+                Write-Host '[WhatIf] wait B inv IronOre >= 1'
+            } else {
+                $deadline = (Get-Date).AddSeconds(15)
+                while ((Get-Date) -lt $deadline -and (Get-InvCount (Get-Dump 'B') 'IronOre') -lt 1) { Start-Sleep -Seconds 1 }
+                Assert-True ((Get-InvCount (Get-Dump 'B') 'IronOre') -ge 1) 'B has IronOre >= 1'
+            }
+            $bMe = if ($WhatIf) { 'X2' } else { (Get-Dump 'B').me }
+            $aLogOff = Get-LogCount 'A' 'wartales-mp.log'
+            Kill-Inst 'B'
+            if ($WhatIf) {
+                Write-Host '[WhatIf] wait up to 30s for A to see B disconnected'
+            } else {
+                $deadline = (Get-Date).AddSeconds(30)
+                $disc = $false
+                while ((Get-Date) -lt $deadline) {
+                    $sa = Get-Dump 'A'
+                    $bUnits = @($sa.army | Where-Object { $_.owner -eq $bMe })
+                    $unitsOff = ($bUnits.Count -gt 0) -and (@($bUnits | Where-Object { $_.connected -ne $false }).Count -eq 0)
+                    $logOff = ((Get-LogLines 'A' 'wartales-mp.log' $aLogOff) -join "`n") -match 'gone|disconnect|left lobby'
+                    if ($unitsOff -or $logOff) { $disc = $true; break }
+                    Start-Sleep -Seconds 2
+                }
+                Assert-True $disc 'A observed B disconnect'
+            }
+            $off = Get-LogCount 'A' 'shim.log'
+            [void](Invoke-Cmd 'A' 'pay -1 IronOre')
+            Sleep-Step 3
+            $new = (Get-LogLines 'A' 'shim.log' $off) -join "`n"
+            Assert-True (($new -match 'harness: pay false') -and ($new -notmatch 'harness: pay true')) 'disconnected peer IronOre not consumed (pay false)'
+
+            # Sub-2: one unit pays once under concurrent pay while B frozen
+            Start-Inst @('B') -Keep
+            [void](Invoke-Cmd 'B' "join $code")
+            Wait-Inst 'B' '$s.connectedToHost -and $s.hasGameplayStarted -and -not $s.isLoading' 120
+            if (-not $WhatIf -and (Get-InvCount (Get-Dump 'B') 'IronOre') -lt 1) {
+                [void](Invoke-Cmd 'B' 'console item IronOre 1')
+                Start-Sleep -Seconds 2
+            }
+            Assert-True ((Get-InvCount (Get-Dump 'A') 'IronOre') -eq 0 -and (Get-InvCount (Get-Dump 'B') 'IronOre') -eq 1) 'A=0 IronOre, B=1 IronOre before concurrent pay'
+            Freeze-Inst 'B'
+            $off = Get-LogCount 'A' 'shim.log'
+            [void](Invoke-Cmd 'A' 'pay -1 IronOre')
+            [void](Invoke-Cmd 'A' 'pay -1 IronOre')
+            Thaw-Inst 'B'
+            Sleep-Step 4
+            $lines = Get-LogLines 'A' 'shim.log' $off
+            $nTrue  = @($lines | Where-Object { $_ -match 'harness: pay true' }).Count
+            $nFalse = @($lines | Where-Object { $_ -match 'harness: pay false' }).Count
+            Assert-True ($nTrue -eq 1 -and $nFalse -eq 1) "concurrent pay yielded 1 true / 1 false (got $nTrue / $nFalse)"
+
+            # Sub-3: quality kept
+            Assert-True ((Get-InvCount (Get-Dump 'A') 'Alcohol') -eq 0) 'A starts with 0 Alcohol'
+            [void](Invoke-Cmd 'B' 'console item Alcohol 1 false 0')
+            [void](Invoke-Cmd 'B' 'console item Alcohol 1 false 1')
+            Sleep-Step 2
+            $off = Get-LogCount 'A' 'shim.log'
+            [void](Invoke-Cmd 'A' 'pay 0 Alcohol')
+            Sleep-Step 3
+            Assert-True (((Get-LogLines 'A' 'shim.log' $off) -join "`n") -match 'harness: pay true') 'first pay 0 Alcohol -> true'
+            $off = Get-LogCount 'A' 'shim.log'
+            [void](Invoke-Cmd 'A' 'pay 0 Alcohol')
+            Sleep-Step 3
+            Assert-True (((Get-LogLines 'A' 'shim.log' $off) -join "`n") -match 'harness: pay false') 'second pay 0 Alcohol -> false (q1 preserved)'
+            $off = Get-LogCount 'A' 'shim.log'
+            [void](Invoke-Cmd 'A' 'pay 1 Alcohol')
+            Sleep-Step 3
+            Assert-True (((Get-LogLines 'A' 'shim.log' $off) -join "`n") -match 'harness: pay true') 'pay 1 Alcohol -> true (q1 intact)'
+
+            # Sub-4: gift survives receiver crash without duplicate
+            Assert-True ((Get-InvCount (Get-Dump 'A') 'Leather') -eq 0 -and (Get-InvCount (Get-Dump 'B') 'Leather') -eq 0) 'A & B start with 0 Leather'
+            [void](Invoke-Cmd 'A' 'console item Leather 2')
+            if ($WhatIf) {
+                Write-Host '[WhatIf] wait A inv Leather == 2'
+            } else {
+                $deadline = (Get-Date).AddSeconds(15)
+                while ((Get-Date) -lt $deadline -and (Get-InvCount (Get-Dump 'A') 'Leather') -ne 2) { Start-Sleep -Seconds 1 }
+                Assert-True ((Get-InvCount (Get-Dump 'A') 'Leather') -eq 2) 'A has 2 Leather'
+            }
+            $idx = if ($WhatIf) { 0 } else { Get-InvIndex (Get-Dump 'A') 'Leather' }
+            Assert-True ($idx -ge 0) 'Leather slot index found'
+            [void](Invoke-Cmd 'A' "gift $idx 1")
+            Kill-Inst 'B'
+            Sleep-Step 3
+            Start-Inst @('B') -Keep
+            [void](Invoke-Cmd 'B' "join $code")
+            Wait-Inst 'B' '$s.connectedToHost -and $s.hasGameplayStarted -and -not $s.isLoading' 120
+            Sleep-Step 3
+            $sa = Get-Dump 'A'; $sb = Get-Dump 'B'
+            Assert-True (((Get-InvCount $sa 'Leather') + (Get-InvCount $sb 'Leather')) -eq 2) 'total Leather across A + B == 2 (no loss/dup)'
+        }
+    }
+
+    'session' = {
+        With-SaveBackup {
+            Seed-Save $Save
+            Start-Inst @('A')
+            $code = Open-HostSlot 'A' $Save
+            [void](Invoke-Cmd 'A' 'start')
+            Wait-Inst 'A' '$s.game -and $s.hasGameplayStarted' 180
+            Sleep-Step 8
+            [void](Invoke-Cmd 'A' 'welcome' -AllowFail)
+            Wait-Inst 'A' '$s.game -and $s.hasGameplayStarted -and -not $s.isLoading' 120
+            Start-Inst @('B') -Keep
+            [void](Invoke-Cmd 'B' "join $code")
+            Wait-Inst 'B' '$s.connectedToHost -and $s.hasGameplayStarted -and -not $s.isLoading' 120
+            [void](Invoke-Cmd 'A' 'give 1')
+            [void](Invoke-Cmd 'B' 'console item IronOre 3')
+            Sleep-Step 3
+            $sb = Get-Dump 'B'
+            $bUnits = if ($WhatIf) { @('u1') } else { @($sb.army | Where-Object { $_.owner -eq $sb.me } | ForEach-Object { $_.name }) }
+            $bOre = if ($WhatIf) { 3 } else { Get-InvCount $sb 'IronOre' }
+            Assert-True ($bUnits.Count -ge 1 -and $bOre -ge 3) 'B owns >=1 unit and >=3 IronOre'
+            Save-And-Wait $Save
+            Stop-Started
+            $null = Start-CoopSession $Save
+            $sb2 = Get-Dump 'B'
+            if ($WhatIf) {
+                Assert-True $true 'every B unit still owned by B after cold reload'
+            } else {
+                $bOwnedNow = @($sb2.army | Where-Object { $_.owner -eq $sb2.me } | ForEach-Object { $_.name })
+                foreach ($u in $bUnits) {
+                    Assert-True ($bOwnedNow -contains $u) "unit '$u' still owned by B after cold reload"
+                }
+            }
+            Assert-True ((Get-InvCount $sb2 'IronOre') -ge $bOre) 'B kept IronOre across cold reload'
+            # Returning player does not stall start
+            Kill-Inst 'B'
+            Sleep-Step 4
+            Save-And-Wait $Save
+            Stop-Started
+            Start-Inst @('A', 'B')
+            $code3 = Open-HostSlot 'A' $Save
+            [void](Invoke-Cmd 'B' "join $code3")
+            Wait-Inst 'B' ('$s.lobby -and $s.lobby.code -eq "' + $code3 + '"') 60
+            [void](Invoke-Cmd 'A' 'start')
+            Wait-Inst 'A' '$s.game -and $s.hasGameplayStarted' 120
+            Sleep-Step 8
+            [void](Invoke-Cmd 'A' 'welcome' -AllowFail)
+            Wait-Inst 'A' '$s.hasGameplayStarted -and -not $s.isLoading' 120
+            Wait-Inst 'B' '$s.hasGameplayStarted -and -not $s.isLoading' 120
+        }
+    }
+
+    'host-after-guest' = {
+        With-SaveBackup -Insts @('A', 'B', 'C') -Body {
+            Seed-Save $Save 'A'
+            Seed-Save $Save 'B'
+            Start-Inst @('A', 'B')
+            $codeA = Open-HostSlot 'A' $Save
+            [void](Invoke-Cmd 'B' "join $codeA")
+            Wait-Inst 'B' ('$s.lobby -and $s.lobby.code -eq "' + $codeA + '"') 60
+            [void](Invoke-Cmd 'B' 'leavelobby')
+            Wait-Inst 'B' '-not $s.lobby' 30
+            [void](Invoke-Cmd 'B' "host $Save")
+            Wait-Inst 'B' '$s.lobby -and $s.lobby.code' 45
+            $codeB = if ($WhatIf) { 'DRYB' } else { (Get-Dump 'B').lobby.code }
+            Assert-True ($codeB -and $codeB -ne $codeA) 'B hosted own lobby with new code after leaving A'
+            [void](Invoke-Cmd 'B' 'leavelobby')
+            Wait-Inst 'B' '-not $s.lobby' 30
+            # Part 2: frozen A does not block B joining C
+            if ($WhatIf) {
+                Write-Host "[WhatIf] require $Root\C\.wartales-harness"
+            } elseif (-not (Test-Path -LiteralPath (Join-Path $Root 'C\.wartales-harness'))) {
+                throw 'Instance C not set up; run tools\harness\setup.ps1 -Instances A,B,C'
+            }
+            Seed-Save $Save 'C'
+            Start-Inst @('C') -Keep
+            [void](Invoke-Cmd 'B' "join $codeA")
+            Wait-Inst 'B' ('$s.lobby -and $s.lobby.code -eq "' + $codeA + '"') 60
+            Freeze-Inst 'A'
+            $codeC = Open-HostSlot 'C' $Save
+            [void](Invoke-Cmd 'B' 'leavelobby')
+            Wait-Inst 'B' '-not $s.lobby' 30
+            [void](Invoke-Cmd 'B' "join $codeC")
+            Wait-Inst 'B' ('$s.lobby -and $s.lobby.code -eq "' + $codeC + '"') 45
+        }
+    }
+
+    'saves' = {
+        With-SaveBackup {
+            $saveDir = Join-Path $Root 'A\save'
+            $prebuilt = 'D:\TMP\temp\saves-check\coop-save006'
+            $coopDir = Join-Path $script:TmpDir 'saves\coop'
+            if (-not $WhatIf -and
+                (Test-Path -LiteralPath (Join-Path $prebuilt 'good.dat')) -and
+                (Test-Path -LiteralPath (Join-Path $prebuilt 'sign.dat')) -and
+                (Test-Path -LiteralPath (Join-Path $prebuilt 'inflate.dat'))) {
+                $coopDir = $prebuilt
+            } elseif ($WhatIf) {
+                Write-Host "[WhatIf] prepare coop damaged save set -> $coopDir"
+            } else {
+                $coopSrc = @(
+                    (Join-Path $Root 'fixtures\coop-save006.dat'),
+                    (Join-Path $Root "fixtures\coop-$Save.dat"),
+                    (Join-Path $script:TmpDir "save-bak-A\$Save.dat")
+                ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+                if (-not $coopSrc) { throw "No co-op source save found for damaged-save set" }
+                $coopDir = New-DamagedSaveSet $coopSrc $coopDir
+            }
+
+            $soloDir = Join-Path $script:TmpDir 'saves\solo'
+            if ($WhatIf) {
+                if ($SoloSave) {
+                    Write-Host "[WhatIf] New-DamagedSaveSet $SoloSave -> $soloDir"
+                } else {
+                    Write-Host "[WhatIf] generate solo save via A (newgame, intro, console save) -> New-DamagedSaveSet -> $soloDir"
+                }
+            } elseif ($SoloSave) {
+                $soloDir = New-DamagedSaveSet $SoloSave $soloDir
+            } else {
+                Clear-SaveDats $saveDir
+                Start-Inst @('A')
+                [void](Invoke-Cmd 'A' 'newgame')
+                Wait-Inst 'A' '$s.game -and -not $s.isMulti -and $s.mode -eq "world.World"' 120
+                [void](Invoke-Cmd 'A' 'intro')
+                $soloName = Save-NewSoloDat
+                $soloSrc = Join-Path $script:TmpDir 'saves\solo-src.dat'
+                New-Item -ItemType Directory -Force -Path (Split-Path -Parent $soloSrc) | Out-Null
+                Copy-Item -LiteralPath (Join-Path $saveDir $soloName) -Destination $soloSrc -Force
+                Stop-Started
+                $soloDir = New-DamagedSaveSet $soloSrc $soloDir
+            }
+
+            $matrix = @(
+                @{ Op = 'Load';     Verb = 'host save900'; Dir = $coopDir }
+                @{ Op = 'Continue'; Verb = 'continue';     Dir = $coopDir }
+                @{ Op = 'Convert';  Verb = 'host save900'; Dir = $soloDir }
+            )
+            foreach ($row in $matrix) {
+                foreach ($kind in 'good', 'sign', 'inflate') {
+                    Clear-SaveDats $saveDir
+                    $src = Join-Path $row.Dir "$kind.dat"
+                    $dst = Join-Path $saveDir 'save900.dat'
+                    if ($WhatIf) {
+                        Write-Host "[WhatIf] copy $src -> $dst + record SHA256"
+                        $sha = 'DRYSHA'
+                    } else {
+                        Copy-Item -LiteralPath $src -Destination $dst -Force
+                        $sha = (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash
+                    }
+                    Start-Inst @('A')
+                    Wait-Inst 'A' '-not $s.game -and -not $s.isLoading' 60
+                    [void](Invoke-Cmd 'A' $row.Verb -AllowFail)
+                    Sleep-Step 10
+                    $s = Get-Dump 'A'
+                    $loaded = if ($WhatIf) { $kind -eq 'good' } else { [bool]($s.game -or $s.lobby) }
+                    Assert-True ($loaded -eq ($kind -eq 'good')) "saves $($row.Op)/$kind loaded=$loaded (expected $($kind -eq 'good'))"
+                    $shaAfter = if ($WhatIf) { 'DRYSHA' } else { (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash }
+                    Assert-True ($shaAfter -eq $sha) "saves $($row.Op)/$kind save900.dat SHA256 unchanged"
+                    Stop-Started
+                }
+            }
+        }
+    }
+
+    'fief' = {
+        $fiefPath = $FiefSave
+        if (-not $fiefPath) {
+            $found = Get-ChildItem -LiteralPath (Join-Path $Root 'fixtures') -Filter '*fief*.dat' -File -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($found) { $fiefPath = $found.FullName }
+        }
+        if (-not $fiefPath -and -not $WhatIf) {
+            return @{ Status = 'SKIP'; Detail = 'No developed Fief save fixture; pass -FiefSave <path>' }
+        }
+        if (-not $fiefPath) { $fiefPath = '<FiefSave>' }
+        With-SaveBackup {
+            $dst = Join-Path $Root 'A\save\save901.dat'
+            if ($WhatIf) {
+                Write-Host "[WhatIf] copy $fiefPath -> $dst"
+            } else {
+                if (-not (Test-Path -LiteralPath $fiefPath)) { throw "FiefSave not found: $fiefPath" }
+                New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dst) | Out-Null
+                Copy-Item -LiteralPath $fiefPath -Destination $dst -Force
+            }
+            $null = Start-CoopSession 'save901'
+            $fa = Get-FiefDump 'A'; $fb = Get-FiefDump 'B'
+            Assert-True ($fa.hasFief -eq $true -and $fb.hasFief -eq $true) 'A & B both haveFief'
+            Assert-True ($fa.level -eq $fb.level -and $fa.districts.Count -eq $fb.districts.Count) 'A & B fief level and district count match'
+            $dId = ''; $sId = ''
+            if ($WhatIf) {
+                $dId = '<district>'; $sId = '<slot>'
+            } else {
+                foreach ($d in @($fa.districts)) {
+                    $sl = @($d.slots) | Where-Object { $_.canBuild -eq $true -and -not $_.fiefPlaceId } | Select-Object -First 1
+                    if ($sl) { $dId = $d.id; $sId = $sl.id; break }
+                }
+            }
+            Assert-True ($dId -and $sId) 'found buildable empty fief slot'
+            [void](Invoke-Cmd 'A' "fiefbuild $dId $sId 0")
+            Sleep-Step 5
+            $fa2 = Get-FiefDump 'A'; $fb2 = Get-FiefDump 'B'
+            if ($WhatIf) {
+                Assert-True $true 'B built slot fiefPlaceId + hasPlaceData matches A'
+                Assert-True $true 'B counters (cid, value, needs) match A'
+                Assert-True $true 'B slot scene graph (hasSlotObj, hasPlaceObj, slotObjChildren > 0) matches A'
+            } else {
+                $saSlot = (@($fa2.districts) | Where-Object { $_.id -eq $dId }).slots | Where-Object { $_.id -eq $sId } | Select-Object -First 1
+                $sbSlot = (@($fb2.districts) | Where-Object { $_.id -eq $dId }).slots | Where-Object { $_.id -eq $sId } | Select-Object -First 1
+                Assert-True ($saSlot -and $sbSlot -and $saSlot.fiefPlaceId -and $sbSlot.fiefPlaceId -eq $saSlot.fiefPlaceId -and $sbSlot.hasPlaceData -eq $true) 'B built slot fiefPlaceId + hasPlaceData matches A'
+                Assert-True ($fb2.counters.Count -gt 0 -and $fb2.counters.Count -eq $fa2.counters.Count) 'B fief counters present and same count as A'
+                foreach ($ca in @($fa2.counters)) {
+                    $cb = @($fb2.counters) | Where-Object { $_.cid -eq $ca.cid } | Select-Object -First 1
+                    Assert-True ($cb -and $cb.value -eq $ca.value -and $cb.needs -eq $ca.needs) "counter $($ca.cid) value/needs matches A"
+                }
+                Assert-True ($sbSlot.hasSlotObj -eq $saSlot.hasSlotObj -and $sbSlot.hasPlaceObj -eq $saSlot.hasPlaceObj -and $sbSlot.slotObjChildren -gt 0) 'B built slot scene graph matches A with children > 0'
+            }
+        }
+    }
+
+    'solo' = {
+        With-SaveBackup {
+            Start-Inst @('A')
+            [void](Invoke-Cmd 'A' 'newgame')
+            Wait-Inst 'A' '$s.game -and -not $s.isMulti -and $s.mode -eq "world.World"' 120
+            [void](Invoke-Cmd 'A' 'intro')
+            Assert-True ((Get-Dump 'A').army.Count -gt 0) 'solo newgame has army'
+            [void](Invoke-Cmd 'A' 'camp')
+            Wait-Inst 'A' '$s.mode -eq "world.camp.CampMode"' 60
+            [void](Invoke-Cmd 'A' 'camp')
+            Wait-Inst 'A' '$s.mode -eq "world.World"' 60
+            $savedFile = Save-NewSoloDat
+            Stop-Started
+            Start-Inst @('A')
+            [void](Invoke-Cmd 'A' "solo $savedFile")
+            Wait-Inst 'A' '$s.game -and -not $s.isMulti -and -not $s.isLoading' 120
+            Assert-True ((Get-Dump 'A').army.Count -gt 0) 'solo reload has army'
+            Stop-Started
+            Start-Inst @('A')
+            Wait-Inst 'A' '-not $s.game -and -not $s.isLoading' 60
+            $lui = Invoke-Cmd 'A' 'loadui'
+            Assert-True ($lui -eq 'ok') "loadui returned ok (got '$lui')"
+            $lsc = Invoke-Cmd 'A' 'loadscroll 120'
+            if ($WhatIf) {
+                Assert-True $true 'loadscroll 120 returned ok <y> <ch> <h> and scrolled if ch > h'
+            } else {
+                Assert-True ($lsc -match '^ok\s+(\S+)\s+(\S+)\s+(\S+)$') "loadscroll ack format: '$lsc'"
+                $sy = [double]$Matches[1]; $ch = [double]$Matches[2]; $h = [double]$Matches[3]
+                if ($ch -gt $h) { Assert-True ($sy -gt 0) "loadscroll scrolled (y=$sy, ch=$ch, h=$h)" }
+            }
+            Stop-Started
+        }
+    }
+}
+
+# --- Main runner (skipped when dot-sourced) ---
+
+if ($MyInvocation.InvocationName -ne '.') {
+    if ($WhatIf) {
+        Write-Host "[WhatIf] skip startup guard (Root=$Root, OpenGL=$($OpenGL.IsPresent))"
+    } else {
+        $absRoot = [IO.Path]::GetFullPath($Root, $PWD.ProviderPath)
+        if ($absRoot -match '\\steamapps\\') { throw "Refusing Steam install root: $absRoot" }
+        if (-not (Test-Path -LiteralPath (Join-Path $absRoot 'A\.wartales-harness'))) {
+            throw "$absRoot\A\.wartales-harness missing (run tools\harness\setup.ps1)"
+        }
+    }
+
+    $results = [System.Collections.Generic.List[object]]::new()
+    try {
+        foreach ($c in $Case) {
+            Write-Host "=== Case: $c ==="
+            $script:StartedInsts.Clear()
+            $script:FrozenInsts.Clear()
+            $script:CaseRuns.Clear()
+            $script:CaseInsts.Clear()
+            $status = if ($WhatIf) { 'DRY-RUN' } else { 'PASS' }
+            $detail = if ($WhatIf) { 'dry-run' } else { 'ok' }
+            try {
+                $ret = & $script:Cases[$c]
+                if ($ret -is [hashtable] -and $ret.Status) {
+                    $status = $ret.Status
+                    $detail = $ret.Detail
+                }
+            } catch {
+                $status = 'FAIL'
+                $detail = $_.Exception.Message
+            } finally {
+                Stop-Started
+            }
+            if ($WhatIf) {
+                Write-Host "[WhatIf] Test-LogScan ($c): shim.log + wartales-mp.log"
+            } elseif ($status -ne 'SKIP' -and $script:CaseRuns.Count -gt 0 -and $script:CaseInsts.Count -gt 0) {
+                $hits = @(Test-LogScan @($script:CaseRuns) @($script:CaseInsts))
+                if ($hits.Count -gt 0) {
+                    $hitMsg = "log errors ($($hits.Count)): " + (($hits | Select-Object -First 3) -join ' ; ')
+                    $status = 'FAIL'
+                    $detail = if ($detail -and $detail -ne 'ok') { "$detail | $hitMsg" } else { $hitMsg }
+                }
+            }
+            $results.Add([pscustomobject]@{ Case = $c; Status = $status; Detail = $detail })
+        }
+    } finally {
+        if (-not $WhatIf -and (Test-Path -LiteralPath $script:TmpDir)) {
+            Remove-DirSafe $script:TmpDir 'D:\TMP\temp'
+        }
+    }
+
+    Write-Host ''
+    $wCase = [Math]::Max(4, ($results | ForEach-Object { $_.Case.Length } | Measure-Object -Maximum).Maximum)
+    $wStat = [Math]::Max(7, ($results | ForEach-Object { $_.Status.Length } | Measure-Object -Maximum).Maximum)
+    $fmt = "{0,-$wCase}  {1,-$wStat}  {2}"
+    Write-Host ($fmt -f 'Case', 'Status', 'Detail')
+    Write-Host ($fmt -f ('-' * $wCase), ('-' * $wStat), ('-' * 6))
+    foreach ($r in $results) {
+        Write-Host ($fmt -f $r.Case, $r.Status, $r.Detail)
+    }
+
+    if ($results | Where-Object { $_.Status -eq 'FAIL' }) { exit 1 }
+    exit 0
+}

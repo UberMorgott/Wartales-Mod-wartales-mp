@@ -6,9 +6,9 @@
 # so shim.log, wartales-mp.log and the command channel are
 # per instance and land in the run folder by themselves.
 #
-#   coop.ps1 start   [-Inst A,B] [-Keep]  new run folder (-Keep: the current one,
-#                                          e.g. relaunch B), launch, wait for windows;
-#                                          game stdout -> <run>\<i>\console.log
+#   coop.ps1 start   [-Inst A,B] [-Keep] [-OpenGL]  new run folder (-Keep: the current one,
+#                                          e.g. relaunch B), launch (-OpenGL: sdlboot.dat),
+#                                          wait for windows; game stdout -> <run>\<i>\console.log
 #   coop.ps1 cmd     -Inst A -Line 'dump' send a harness command, wait for its ack
 #                                          (verbs: docs/coop-harness-plan.md section 8;
 #                                          'join auto' = join with A's lobby code)
@@ -67,6 +67,7 @@ param(
     [int]$KeyAt = 0,
     [ValidateRange(0, 10000)][int]$Lead = 1000,
     [switch]$Keep,
+    [switch]$OpenGL,
     [string]$Root = 'D:\WartalesTest'
 )
 
@@ -203,8 +204,20 @@ switch ($Action) {
             # The game's stdout/stderr go to a per-instance file, not this console.
             $exe = Join-Path $dir 'Wartales.exe'
             $envs = @{ SteamAppId = $AppId; SteamGameId = $AppId; WARTALES_MP_TEST_INSTANCE = [string](Instance-No $i); LOCALAPPDATA = $la }
-            $p = Start-Process -FilePath $exe -WorkingDirectory $dir -Environment $envs -PassThru -NoNewWindow `
-                -RedirectStandardOutput (Join-Path $la 'console.log') -RedirectStandardError (Join-Path $la 'console.err.log')
+            $spArgs = @{
+                FilePath               = $exe
+                WorkingDirectory       = $dir
+                Environment            = $envs
+                PassThru               = $true
+                NoNewWindow            = $true
+                RedirectStandardOutput = Join-Path $la 'console.log'
+                RedirectStandardError  = Join-Path $la 'console.err.log'
+            }
+            if ($OpenGL) {
+                if (-not (Test-Path -LiteralPath (Join-Path $dir 'sdlboot.dat'))) { throw "$dir\sdlboot.dat missing (-OpenGL)" }
+                $spArgs['ArgumentList'] = @('sdlboot.dat')
+            }
+            $p = Start-Process @spArgs
             $st[$i] = @{ pid = $p.Id; path = $exe; start = $p.StartTime.ToUniversalTime().Ticks }
             Write-Host "$i started: pid $($p.Id), instance $(Instance-No $i), LOCALAPPDATA $la"
             $st | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $run 'run.json')
