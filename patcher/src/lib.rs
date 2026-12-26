@@ -50,6 +50,7 @@ mod forge_mirror;
 mod frame_pacing;
 mod friendly_fire;
 mod gl_samplers;
+mod guest_upgrade;
 #[cfg(feature = "harness")]
 mod harness;
 mod hold_speed;
@@ -262,6 +263,7 @@ pub fn patch_image(image: &[u8]) -> Result<Vec<u8>> {
     loot_all::patch_loot_all(&mut code);
     debrief::patch_debrief(&mut code);
     window_close::patch_window_close(&mut code);
+    guest_upgrade::patch_guest_upgrade(&mut code);
     own_top::patch_own_top(&mut code);
     mode_windows::patch_mode_windows(&mut code);
     stale_lobby::patch_stale_lobby(&mut code);

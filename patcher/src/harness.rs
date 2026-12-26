@@ -13,6 +13,7 @@
 //     for a single host (keep the real display mode and save-list identity).
 //     When enabled, dir =
 //     %LOCALAPPDATA%\wartales-mp\harness\ (the driver creates it), state 2, and
+//     the game is silent (Game.PREFS.globalVol = 0 + Main.updatePrefs()) and
 //     the window goes windowed: Game.PREFS.displayMode = 0 (in memory) +
 //     GraphicsControl.applyDisplayMode(), the options screen's own call.
 //   state 2, every 6th frame, inside a Trap:
@@ -133,6 +134,14 @@
 //                       shield (HealthBars guard counter value; a closed hud is opened
 //                       and the bars synced first), shieldShown (its number's tf.visible),
 //                       guard, taken, reduce.
+//       upsel <k> / upgo / upclose  the open UpgradeConverter (Brotherhood
+//                       legendary upgrade): right click on item slot k, click
+//                       on Upgrade, click on the X, through Element's own click
+//                       path; ack "ok rpc" when the click went to the host.
+//                       dump `upg`: net (hosted window) / sel / cost / btn / slots.
+//       ping <x> <y> / pingu <k>  Controller.ping at world units, or on
+//                       battle.state.units[k]; dump `gev` (Game.globalEvent
+//                       callbacks pending) and `bkids` (battle.world children).
 //       snap <name>     Game.screenshot(dir + name + ".png"): the frame the
 //                       game renders itself (3D + 2D), no window or screen access.
 //     dir+"ack.txt" = "<seq> ok|dispatched|unknown|nogame|nosave|nowindow|noplayer", and
@@ -239,6 +248,8 @@ struct Ctx {
     game_prefs: (RefField, RefType),
     display_mode: RefField,
     apply_display: RefFun,
+    /// Game.PREFS.globalVol and Main.updatePrefs (applies the volumes).
+    mute: (RefField, RefFun),
     title: (RefGlobal, RefType, RefField, RefType),
     title_ui: (RefField, RefType),
     title_join: RefFun,
@@ -424,6 +435,7 @@ struct Ctx {
     screenshot: RefFun,
     /// `craft` / `confirm` / `forgehit`.
     craft: Craft,
+    upg: Upg,
     /// `job`.
     ujob: UJob,
     /// `tutorial`: ui.win.Tutorial and its close (the Continue button).
@@ -726,6 +738,37 @@ struct Craft {
     obj3d_t: RefType,
     shards: RefField,
     validate: RefFun,
+}
+
+/// ui.win.UpgradeConverter (the Brotherhood legendary upgrade) for `upsel` /
+/// `upgo` / `upclose` and the dump's `upg`; Controller.ping, battle.State.units,
+/// Entity.obj, Battle.world, WaitEvent.updateList for `ping` / `pingu` and `pings`.
+struct Upg {
+    t: RefType,
+    sel: RefField,
+    cost: RefField,
+    left: (RefField, RefType),
+    slots: RefField,
+    btn: (RefField, RefType),
+    icon_close: (RefField, RefType),
+    host: (RefField, RefType),
+    enable: RefField,
+    try_click: RefFun,
+    net_button: RefFun,
+    on_right: (RefField, RefType),
+    ping: RefFun,
+    units: RefField,
+    ent_obj: (RefField, RefType),
+    world: (RefField, RefType),
+    kids: RefField,
+    gev: (RefField, RefType),
+    gev_list: RefField,
+    /// An inventory stack {chk, count, k}, its k; st.Item.toQuality (null: not a
+    /// levelled item), st.item.Quality.getOriginalLevel.
+    stack_t: RefType,
+    stack_k: (RefField, RefType),
+    to_quality: (RefFun, RefType),
+    level: RefFun,
 }
 
 /// ui.win.ChooseUnit: `units` (ArrayProxyData of UInf), getDisableReasons,
@@ -1612,6 +1655,54 @@ fn plan(code: &Bytecode) -> Result<Ctx> {
                 obj3d_t,
                 shards: typed(code, fa_t, "metalShards", arr_t)?,
                 validate: mfn(fa_t, "validateStep", &[fa_t, obj3d_t], void_t)?,
+            }
+        },
+        mute: {
+            let v = field_of_virtual(code, game_prefs.1, "globalVol")?;
+            if v.1 != f64_t {
+                bail!("PREFS.globalVol: not a Float");
+            }
+            (v.0, sfn("$Main", "updatePrefs", &[], void_t)?)
+        },
+        upg: {
+            let t = obj_type(code, "ui.win.UpgradeConverter")?;
+            let left = field(code, t, "leftInventory")?;
+            let elem_t = obj_type(code, "ui.comp.Element")?;
+            let ctrl_t = field(code, game_t, "ctrl")?.1;
+            let o3 = obj_type(code, "h3d.scene.Object")?;
+            let gev = field(code, game_t, "globalEvent")?;
+            let stack_t = virtual_type(code, &["chk", "count", "k"])?;
+            let item_t = obj_type(code, "st.Item")?;
+            let quality_t = obj_type(code, "st.item.Quality")?;
+            Upg {
+                stack_t,
+                stack_k: field_of_virtual(code, stack_t, "k")?,
+                to_quality: (mfn(item_t, "toQuality", &[item_t], quality_t)?, quality_t),
+                level: mfn(quality_t, "getOriginalLevel", &[quality_t], null_i32_t)?,
+                t,
+                sel: typed(code, t, "selectedItem", obj_type(code, "st.Item")?)?,
+                cost: typed(code, t, "cost", i32_t)?,
+                left,
+                slots: typed(code, left.1, "slots", arr_t)?,
+                btn: field(code, t, "upgradeBtn")?,
+                icon_close: field(code, win_t, "iconClose")?,
+                host: field(code, win_t, "__host")?,
+                enable: typed(code, elem_t, "enable", bool_t)?,
+                try_click: mfn(elem_t, "tryClick", &[elem_t], bool_t)?,
+                net_button: mfn(elem_t, "netButton", &[elem_t, bool_t], bool_t)?,
+                on_right: field(code, elem_t, "onRightClick")?,
+                ping: mfn(
+                    ctrl_t,
+                    "ping",
+                    &[ctrl_t, f64_t, f64_t, f64_t, player_t],
+                    void_t,
+                )?,
+                units: typed(code, obj_type(code, "battle.State")?, "units", arr_t)?,
+                ent_obj: (typed(code, bunit_t, "obj", o3)?, o3),
+                world: field(code, battle_t, "world")?,
+                kids: typed(code, o3, "children", arr_t)?,
+                gev,
+                gev_list: typed(code, gev.1, "updateList", arr_t)?,
             }
         },
         dynobj_t: prim_type(code, "DynObj", |t| matches!(t, Type::DynObj))?,
@@ -3328,6 +3419,12 @@ fn build(
     let s_craft = gs("craft");
     let s_confirm = gs("confirm");
     let s_forgehit = gs("forgehit ");
+    let s_upsel = gs("upsel ");
+    let s_upgo = gs("upgo");
+    let s_upclose = gs("upclose");
+    let s_pingu = gs("pingu ");
+    let s_ping = gs("ping ");
+    let s_rpc = gs("ok rpc");
     let s_job = gs("job ");
     let s_learn = gs("learn ");
     let s_equip = gs("equip ");
@@ -3460,6 +3557,10 @@ fn build(
     let unit = r.r(c.unit_t);
     let owner = r.r(c.unit_owner.1);
     let gst = r.r(c.state_t);
+    let lvp = r.r(c.arr_t);
+    let lvs = r.r(c.upg.stack_t);
+    let lvk = r.r(c.upg.stack_k.1);
+    let lvq = r.r(c.upg.to_quality.1);
     let list = r.r(c.arr_t);
     let arr = r.r(c.arr_arr.1);
     let n = r.r(c.i32_t);
@@ -3524,6 +3625,22 @@ fn build(
     let cfw = r.r(c.craft.confirm_t);
     let ccw = r.r(c.craft.cc_t);
     let faw = r.r(c.craft.fa_t);
+    let (upw, upl, upel, uprc, upho, upd) = (
+        r.r(c.upg.t),
+        r.r(c.upg.left.1),
+        r.r(c.elem_t),
+        r.r(c.upg.on_right.1),
+        r.r(c.upg.host.1),
+        r.r(c.dyn_t),
+    );
+    let (pbs, pun, pob, pwo, pev, pfz) = (
+        r.r(c.battle_state.1),
+        r.r(c.bunit_t),
+        r.r(c.upg.ent_obj.1),
+        r.r(c.upg.world.1),
+        r.r(c.upg.gev.1),
+        r.r(c.f64_t),
+    );
     let sho = r.r(c.craft.obj3d_t);
     let jb = r.r(c.ujob.job.1);
     let jb2 = r.r(c.ujob.trait_t);
@@ -3684,6 +3801,10 @@ fn build(
     a.int(kk, k0);
     a.setf(gprefs, c.display_mode, kk);
     a.call(void, c.apply_display, &[]);
+    // silent: Game.PREFS.globalVol, as the audio options set it
+    a.op(Opcode::ToSFloat { dst: fl, src: kk });
+    a.setf(gprefs, c.mute.0, fl);
+    a.call(void, c.mute.1, &[]);
     a.label("on");
     // `camtrace <n>`: one shim.log line per frame for n frames, the battle
     // camera as Std.string (x, y, targetX/Y, followSpeed, targetFollowSpeed,
@@ -5651,6 +5772,179 @@ fn build(
     a.go("ack");
     a.label("not_forgehit");
 
+    // verbs on the open UpgradeConverter, each the element's real click path:
+    // upsel <k>  right click on the k-th slot of its item list
+    // upgo       left click on Upgrade
+    // upclose    left click on the X
+    // ack "ok rpc" = Element.netButton sent the click to the host
+    for (cmd, len, next) in [
+        (s_upsel, Some(k6), "not_upsel"),
+        (s_upgo, None, "not_upgo"),
+        (s_upclose, None, "not_upclose"),
+    ] {
+        verb(&mut a, cmd, next, len);
+        a.gg(res, s_nowindow);
+        a.op(Opcode::Type {
+            dst: ty,
+            ty: c.upg.t,
+        });
+        a.call(win, find, &[ty]);
+        a.if_null(win, "ack");
+        a.op(Opcode::SafeCast { dst: upw, src: win });
+        if len.is_some() {
+            a.gg(res, s_unknown);
+            a.call(ni, c.parse_int, &[s]);
+            a.if_null(ni, "ack");
+            a.op(Opcode::SafeCast { dst: ix, src: ni });
+            a.op(Opcode::Null { dst: ni });
+            a.gg(res, s_noelem);
+            a.fld(upl, upw, c.upg.left.0);
+            a.if_null(upl, "ack");
+            a.fld(list, upl, c.upg.slots);
+            a.if_null(list, "ack");
+            a.fld(n, list, c.arr_len);
+            a.jmp(
+                Opcode::JSGte {
+                    a: ix,
+                    b: n,
+                    offset: 0,
+                },
+                "ack",
+            );
+            a.fld(arr, list, c.arr_arr.0);
+            a.op(Opcode::GetArray {
+                dst: d,
+                array: arr,
+                index: ix,
+            });
+            a.op(Opcode::SafeCast { dst: upel, src: d });
+            a.if_null(upel, "ack");
+            a.op(Opcode::Bool {
+                dst: b,
+                value: ValBool(true),
+            });
+            a.call(b, c.upg.net_button, &[upel, b]);
+            a.gg(res, s_rpc);
+            a.jmp(Opcode::JTrue { cond: b, offset: 0 }, "ack");
+            a.fld(uprc, upel, c.upg.on_right.0);
+            a.op(Opcode::CallClosure {
+                dst: void,
+                fun: uprc,
+                args: vec![],
+            });
+            a.gg(res, s_ok);
+        } else {
+            a.gg(res, s_noelem);
+            let f = if next == "not_upgo" {
+                c.upg.btn.0
+            } else {
+                c.upg.icon_close.0
+            };
+            a.op(Opcode::Field {
+                dst: upel,
+                obj: upw,
+                field: f,
+            });
+            a.if_null(upel, "ack");
+            a.gg(res, s_refused);
+            a.fld(b, upel, c.upg.enable);
+            a.if_false(b, "ack");
+            // tryClick is false exactly when the click became an RPC
+            a.call(b, c.upg.try_click, &[upel]);
+            a.gg(res, s_rpc);
+            a.if_false(b, "ack");
+            a.gg(res, s_ok);
+        }
+        a.go("ack");
+        a.label(next);
+    }
+
+    // verbs: ping <x> <y> (world units) / pingu <k> (on battle.state.units[k]):
+    // Controller.ping(x, y, 0, me), the ping key's RPC without the cursor
+    verb(&mut a, s_pingu, "not_pingu", Some(k6));
+    a.gg(res, s_nogame);
+    a.gg(gcls, c.game_g);
+    a.fld(g, gcls, c.game_inst);
+    a.if_null(g, "ack");
+    a.fld(battle, g, c.g.battle);
+    a.if_null(battle, "ack");
+    a.fld(pbs, battle, c.battle_state.0);
+    a.if_null(pbs, "ack");
+    a.gg(res, s_unknown);
+    a.call(ni, c.parse_int, &[s]);
+    a.if_null(ni, "ack");
+    a.op(Opcode::SafeCast { dst: ix, src: ni });
+    a.op(Opcode::Null { dst: ni });
+    a.gg(res, s_noelem);
+    a.fld(list, pbs, c.upg.units);
+    a.if_null(list, "ack");
+    a.fld(n, list, c.arr_len);
+    a.jmp(
+        Opcode::JSGte {
+            a: ix,
+            b: n,
+            offset: 0,
+        },
+        "ack",
+    );
+    a.fld(arr, list, c.arr_arr.0);
+    a.op(Opcode::GetArray {
+        dst: d,
+        array: arr,
+        index: ix,
+    });
+    a.op(Opcode::SafeCast { dst: pun, src: d });
+    a.if_null(pun, "ack");
+    a.fld(pob, pun, c.upg.ent_obj.0);
+    a.if_null(pob, "ack");
+    a.fld(fl, pob, c.np.o3_xy.0);
+    a.fld(fl2, pob, c.np.o3_xy.1);
+    a.go("ping_do");
+    a.label("not_pingu");
+    verb(&mut a, s_ping, "not_ping", Some(k5));
+    a.gg(res, s_nogame);
+    a.gg(gcls, c.game_g);
+    a.fld(g, gcls, c.game_inst);
+    a.if_null(g, "ack");
+    a.gg(res, s_unknown);
+    a.gg(s2, s_sp);
+    a.call(i, c.index_of, &[s, s2, ni]);
+    a.int(kk, k1);
+    a.jmp(
+        Opcode::JSLt {
+            a: i,
+            b: kk,
+            offset: 0,
+        },
+        "ack",
+    );
+    a.int(kk, k0);
+    a.op(Opcode::ToDyn { dst: ni, src: i });
+    a.call(aid, c.substr, &[s, kk, ni]);
+    a.op(Opcode::Null { dst: ni });
+    a.op(Opcode::Incr { dst: i });
+    a.call(s, c.substr, &[s, i, ni]);
+    a.call(ni, c.parse_int, &[aid]);
+    a.if_null(ni, "ack");
+    a.op(Opcode::SafeCast { dst: i, src: ni });
+    a.op(Opcode::ToSFloat { dst: fl, src: i });
+    a.call(ni, c.parse_int, &[s]);
+    a.if_null(ni, "ack");
+    a.op(Opcode::SafeCast { dst: i, src: ni });
+    a.op(Opcode::Null { dst: ni });
+    a.op(Opcode::ToSFloat { dst: fl2, src: i });
+    a.label("ping_do");
+    a.fld(ctrl, g, c.g_ctrl.0);
+    a.if_null(ctrl, "ack");
+    a.fld(me, g, c.g.me.0);
+    a.if_null(me, "ack");
+    a.int(i, k0);
+    a.op(Opcode::ToSFloat { dst: pfz, src: i });
+    a.call(void, c.upg.ping, &[ctrl, fl, fl2, pfz, me]);
+    a.gg(res, s_ok);
+    a.go("ack");
+    a.label("not_ping");
+
     // verb: job <traitId>  (the first unit of game.me that has a job, else its
     // first unit, switches to <traitId> (data.cdb trait ids: Thief, Bard,
     // Blacksmith, Scholar, Woodcutter, Miner, ...), as JobSelector.chooseJob
@@ -6982,6 +7276,93 @@ fn build(
         w.a.label(lend);
         w.lit(code, "]");
     }
+    // the open UpgradeConverter: networked (the host's window or its copy) or
+    // local to this machine, the selected item, cost, Upgrade enabled, slots
+    w.lit(code, ",\"upg\":");
+    w.a.op(Opcode::Type {
+        dst: ty,
+        ty: c.upg.t,
+    });
+    w.a.call(win, find, &[ty]);
+    w.a.if_null(win, "up_none");
+    w.a.op(Opcode::SafeCast { dst: upw, src: win });
+    w.lit(code, "{\"net\":");
+    w.a.fld(upho, upw, c.upg.host.0);
+    w.a.if_null(upho, "up_local");
+    w.lit(code, "true");
+    w.a.go("up_sel");
+    w.a.label("up_local");
+    w.lit(code, "false");
+    w.a.label("up_sel");
+    w.lit(code, ",\"sel\":");
+    w.a.fld(witem, upw, c.upg.sel);
+    w.a.op(Opcode::Null { dst: s });
+    w.a.if_null(witem, "up_selq");
+    w.a.fld(s, witem, c.wset.kind);
+    w.a.label("up_selq");
+    w.str_q(s);
+    // the selected item as "item:uid:level": its object can differ from the
+    // inventory's
+    w.lit(code, ",\"selItem\":\"");
+    w.a.if_null(witem, "up_si");
+    w.a.op(Opcode::Mov { dst: d, src: witem });
+    w.a.call(s2, c.std_string, &[d]);
+    w.cat(s2);
+    w.lit(code, ":");
+    w.a.call(lvq, c.upg.to_quality.0, &[witem]);
+    w.a.if_null(lvq, "up_si");
+    w.a.call(ni, c.upg.level, &[lvq]);
+    w.a.op(Opcode::Mov { dst: d, src: ni });
+    w.a.call(s2, c.std_string, &[d]);
+    w.cat(s2);
+    w.a.label("up_si");
+    w.lit(code, "\"");
+    w.kv(code, "cost", upw, c.upg.cost, i);
+    w.lit(code, ",\"btn\":");
+    w.a.fld(upel, upw, c.upg.btn.0);
+    w.a.op(Opcode::Null { dst: upd });
+    w.a.if_null(upel, "up_btnq");
+    w.a.fld(b, upel, c.upg.enable);
+    w.a.op(Opcode::ToDyn { dst: upd, src: b });
+    w.a.label("up_btnq");
+    w.a.call(s2, c.std_string, &[upd]);
+    w.cat(s2);
+    w.lit(code, ",\"slots\":");
+    w.a.int(n, k0);
+    w.a.fld(upl, upw, c.upg.left.0);
+    w.a.if_null(upl, "up_n");
+    w.a.fld(list, upl, c.upg.slots);
+    w.a.if_null(list, "up_n");
+    w.a.fld(n, list, c.arr_len);
+    w.a.label("up_n");
+    w.val(n);
+    w.lit(code, "}");
+    w.a.go("up_end");
+    w.a.label("up_none");
+    w.lit(code, "null");
+    w.a.label("up_end");
+    // Game.globalEvent's pending callbacks (a ping: its 3 s removal and its
+    // blink) and, in battle, the battle world's children (a ping square is one)
+    w.lit(code, ",\"gev\":");
+    w.a.int(n, k0);
+    w.a.fld(pev, g, c.upg.gev.0);
+    w.a.if_null(pev, "gev_n");
+    w.a.fld(list, pev, c.upg.gev_list);
+    w.a.if_null(list, "gev_n");
+    w.a.fld(n, list, c.arr_len);
+    w.a.label("gev_n");
+    w.val(n);
+    w.lit(code, ",\"bkids\":");
+    w.a.int(n, k0);
+    w.a.fld(battle, g, c.g.battle);
+    w.a.if_null(battle, "bk_n");
+    w.a.fld(pwo, battle, c.upg.world.0);
+    w.a.if_null(pwo, "bk_n");
+    w.a.fld(list, pwo, c.upg.kids);
+    w.a.if_null(list, "bk_n");
+    w.a.fld(n, list, c.arr_len);
+    w.a.label("bk_n");
+    w.val(n);
     // the open NinePuzzle's tiles: x, y of each 3D tile (a move shows here)
     w.lit(code, ",\"np\":");
     w.a.op(Opcode::Type {
@@ -7276,6 +7657,92 @@ fn build(
     w.obj_q(hk);
     w.lit(code, ",\"handN\":");
     w.val(i);
+    // every player's levelled items, "player|item:uid:level" (an upgrade is only
+    // real once both machines show it here)
+    w.lit(code, ",\"levels\":[\"\"");
+    w.a.fld(gst, g, c.g.state);
+    w.a.if_null(gst, "lv_end");
+    w.a.fld(proxy, gst, c.state_players);
+    w.a.if_null(proxy, "lv_end");
+    w.a.fld(parr, proxy, c.proxy_array.0);
+    w.a.op(Opcode::SafeCast {
+        dst: lvp,
+        src: parr,
+    });
+    w.a.if_null(lvp, "lv_end");
+    w.a.int(ix, k0);
+    w.a.loop_head("lv_p");
+    w.a.fld(n, lvp, c.arr_len);
+    w.a.jmp(
+        Opcode::JSGte {
+            a: ix,
+            b: n,
+            offset: 0,
+        },
+        "lv_end",
+    );
+    w.a.fld(arr, lvp, c.arr_arr.0);
+    w.a.op(Opcode::GetArray {
+        dst: d,
+        array: arr,
+        index: ix,
+    });
+    w.a.op(Opcode::Incr { dst: ix });
+    w.a.op(Opcode::SafeCast { dst: oth, src: d });
+    w.a.if_null(oth, "lv_p");
+    w.a.fld(inv, oth, c.player_inv);
+    w.a.if_null(inv, "lv_p");
+    w.a.call(list, c.all_items, &[inv]);
+    w.a.if_null(list, "lv_p");
+    w.a.int(kk, k0);
+    w.a.loop_head("lv_i");
+    w.a.fld(n, list, c.arr_len);
+    w.a.jmp(
+        Opcode::JSGte {
+            a: kk,
+            b: n,
+            offset: 0,
+        },
+        "lv_next",
+    );
+    w.a.fld(arr, list, c.arr_arr.0);
+    w.a.op(Opcode::GetArray {
+        dst: d,
+        array: arr,
+        index: kk,
+    });
+    w.a.op(Opcode::Incr { dst: kk });
+    w.a.if_null(d, "lv_i");
+    w.a.op(Opcode::ToVirtual { dst: lvs, src: d });
+    w.a.op(Opcode::Field {
+        dst: lvk,
+        obj: lvs,
+        field: c.upg.stack_k.0,
+    });
+    w.a.op(Opcode::SafeCast {
+        dst: witem,
+        src: lvk,
+    });
+    w.a.if_null(witem, "lv_i");
+    w.a.call(lvq, c.upg.to_quality.0, &[witem]);
+    w.a.if_null(lvq, "lv_i");
+    w.lit(code, ",\"");
+    w.val(ix);
+    w.lit(code, "|");
+    w.a.op(Opcode::Mov { dst: d, src: witem });
+    w.a.call(s2, c.std_string, &[d]);
+    w.cat(s2);
+    w.lit(code, ":");
+    w.a.call(ni, c.upg.level, &[lvq]);
+    w.a.op(Opcode::Mov { dst: d, src: ni });
+    w.a.call(s2, c.std_string, &[d]);
+    w.cat(s2);
+    w.lit(code, "\"");
+    w.a.go("lv_i");
+    w.a.label("lv_next");
+    w.a.go("lv_p");
+    w.a.label("lv_end");
+    w.lit(code, "]");
     // the post-battle loot pool (open Debrief window): Std.string of the stacks
     w.lit(code, ",\"loot\":");
     w.a.op(Opcode::Type {
