@@ -25,6 +25,10 @@
 //                       get_isAdmin() && canCheat()), restored and the command
 //                       set rebuilt after (also when it throws). Ack "dispatched".
 //       dump            JSON of the game state -> dir+"state.json"
+//       codeclick       run the lobby/reply widget's real click (dump.codeCopy)
+//       codereply <msg> show the guest diagnostic via TitleScreen.message
+//       codepaste <s>   open Join by code and paste in memory (dump.codeInput)
+//       codesubmit      submit that window's current text
 //       listdigest      fingerprint ordered save metadata, without logging it.
 //       savelist        run the title screen's LoadGame.loadGames without loading
 //       host            the newest save (LoadGame.loadGames) through a real
@@ -3463,6 +3467,10 @@ fn build(
     let s_dump = gs("dump");
     let s_host = gs("host");
     let s_continue = gs("continue");
+    let s_click = gs("codeclick");
+    let s_reply = gs("codereply ");
+    let s_paste = gs("codepaste ");
+    let s_submit = gs("codesubmit");
     let s_join = gs("join ");
     let s_newgame = gs("newgame");
     let s_start = gs("start");
@@ -3591,6 +3599,26 @@ fn build(
     let lmode = r.r(c.load_mode_t);
     let lw = r.r(c.load_t);
     let menu = r.r(c.title_continue.0);
+    let clipboard = add_global(code, c.str_t);
+    let box_t = obj_type(code, "ui.comp.LobbyCodeBox")?;
+    let active_box = add_global(code, box_t);
+    let code_box = r.r(box_t);
+    let (container, container_t) = field(code, box_t, "codeContainer")?;
+    let (box_click, click_t) = field(code, container_t, "onClick")?;
+    let element = r.r(container_t);
+    let callback = r.r(click_t);
+    let message = static_fn(code, "ui.win.$TitleScreen", "message")?.findex;
+    let after = r.r(sig(code, message)?.0[1]);
+    let input_t = obj_type(code, "ui.win.InputText")?;
+    let (input, text_t) = field(code, input_t, "input")?;
+    let content = typed(code, text_t, "text", c.str_t)?;
+    let input_win = r.r(input_t);
+    let text_input = r.r(text_t);
+    let open_input = method(code, c.title.3, "joinWithCode2")?.findex;
+    let submit = method(code, input_t, "onResult")?.findex;
+    let paste = method(code, text_t, "inputText")?.findex;
+    let get_clip = static_fn(code, "hxd.$System", "getClipboardText")?.findex;
+    let put_clip = static_fn(code, "hxd.$System", "setClipboardText")?.findex;
     let cur = r.r(c.load_current.1);
     let hdr = r.r(c.save_header.1);
     let multi = r.r(c.header_multi.1);
@@ -4275,6 +4303,77 @@ fn build(
     a.gg(res, s_ok);
     a.go("ack");
     a.label("not_continue");
+
+    // Exercise the installed click, including the native copied tip.
+    verb(&mut a, s_click, "not_click", None);
+    a.gg(res, s_nowindow);
+    a.gg(code_box, active_box);
+    a.if_null(code_box, "ack");
+    a.fld(element, code_box, container);
+    a.fld(callback, element, box_click);
+    a.if_null(callback, "ack");
+    a.op(Opcode::CallClosure {
+        dst: void,
+        fun: callback,
+        args: vec![],
+    });
+    a.gg(res, s_ok);
+    a.go("ack");
+    a.label("not_click");
+
+    // Supply the same diagnostic text as resolveShortCode without a network failure.
+    verb(&mut a, s_reply, "not_reply", Some(k10));
+    a.op(Opcode::Null { dst: after });
+    a.call(void, message, &[s, after]);
+    a.gg(res, s_ok);
+    a.go("ack");
+    a.label("not_reply");
+
+    let find_input = |a: &mut Asm, missing| {
+        a.op(Opcode::Type {
+            dst: ty,
+            ty: input_t,
+        });
+        a.call(win, find, &[ty]);
+        a.if_null(win, missing);
+        a.op(Opcode::SafeCast {
+            dst: input_win,
+            src: win,
+        });
+        a.fld(text_input, input_win, input);
+        a.if_null(text_input, missing);
+    };
+    // TextInput.handleKey's Ctrl+V path after the OS clipboard read.
+    verb(&mut a, s_paste, "not_paste", Some(k10));
+    reject_bench(&mut a);
+    a.gg(res, s_nowindow);
+    a.gg(tcls, c.title.0);
+    a.fld(ts, tcls, c.title.2);
+    a.if_null(ts, "ack");
+    a.op(Opcode::SetGlobal {
+        global: clipboard,
+        src: s,
+    });
+    a.call(void, open_input, &[ts]);
+    find_input(&mut a, "ack");
+    a.call(s, get_clip, &[]);
+    a.call(void, paste, &[text_input, s]);
+    a.gg(res, s_ok);
+    a.go("ack");
+    a.label("not_paste");
+
+    verb(&mut a, s_submit, "not_submit", None);
+    reject_bench(&mut a);
+    a.gg(res, s_nowindow);
+    find_input(&mut a, "ack");
+    a.op(Opcode::Bool {
+        dst: b,
+        value: ValBool(true),
+    });
+    a.call(void, submit, &[input_win, b]);
+    a.gg(res, s_ok);
+    a.go("ack");
+    a.label("not_submit");
 
     // verb: join <code>  (title screen)
     verb(&mut a, s_join, "not_join", Some(k5));
@@ -6882,6 +6981,15 @@ fn build(
     w.a.label("no_lobby");
     w.lit(code, "null");
     w.a.label("lobby_end");
+    w.lit(code, ",\"codeCopy\":");
+    w.a.gg(s, clipboard);
+    w.str_q(s);
+    w.lit(code, ",\"codeInput\":");
+    w.a.op(Opcode::Null { dst: s });
+    find_input(&mut w.a, "input_end");
+    w.a.fld(s, text_input, content);
+    w.a.label("input_end");
+    w.str_q(s);
     w.lit(code, ",\"game\":");
     w.a.gg(gcls, c.game_g);
     w.a.fld(g, gcls, c.game_inst);
@@ -8022,7 +8130,49 @@ fn build(
     a.label("catch2");
     a.op(Opcode::Ret { ret: void });
 
-    push_fn(code, vec![], c.void_t, r.0, a.finish(), c.dbg)
+    // Keep both directions in memory for the entire harness process.
+    let get = fun_index(code, get_clip)?;
+    let put = fun_index(code, put_clip)?;
+    let set = fun_index(code, method(code, box_t, "setCode")?.findex)?;
+    let [Opcode::Call0 { dst: value, .. }, Opcode::Ret { .. }] = code.functions[get].ops[..] else {
+        bail!("unexpected clipboard getter");
+    };
+    let [Opcode::Call1 { dst: ok, arg0, .. }, Opcode::Ret { .. }] = code.functions[put].ops[..]
+    else {
+        bail!("unexpected clipboard setter");
+    };
+    let tick = push_fn(code, vec![], c.void_t, r.0, a.finish(), c.dbg)?;
+    code.functions[get].ops[0] = Opcode::GetGlobal {
+        dst: value,
+        global: clipboard,
+    };
+    code.functions[put].ops[0] = Opcode::Bool {
+        dst: ok,
+        value: ValBool(true),
+    };
+    insert_ops(
+        &mut code.functions[put],
+        0,
+        vec![Opcode::SetGlobal {
+            global: clipboard,
+            src: arg0,
+        }],
+    );
+    insert_ops(
+        &mut code.functions[set],
+        0,
+        vec![
+            Opcode::JNull {
+                reg: Reg(1),
+                offset: 1,
+            },
+            Opcode::SetGlobal {
+                global: active_box,
+                src: Reg(0),
+            },
+        ],
+    );
+    Ok(tick)
 }
 
 fn apply(code: &mut Bytecode, c: Ctx) -> Result<()> {
@@ -8229,8 +8379,35 @@ mod tests {
         assert!(matches!(b.ops[1], Opcode::Ret { .. }));
         check_types(&back, b, 0..2);
         crate::asm::testutil::shifted(a, b, 0, 2);
+        let system = |name| static_fn(&back, "hxd.$System", name).unwrap().findex;
+        let get = fun_index(&back, system("getClipboardText")).unwrap();
+        let put = fun_index(&back, system("setClipboardText")).unwrap();
+        let bx = obj_type(&back, "ui.comp.LobbyCodeBox").unwrap();
+        let set = fun_index(&back, method(&back, bx, "setCode").unwrap().findex).unwrap();
+        let [Opcode::GetGlobal { global, dst }, Opcode::Ret { ret }] = back.functions[get].ops[..]
+        else {
+            panic!("clipboard getter must only read memory");
+        };
+        assert_eq!(dst, ret);
+        assert!(matches!(back.functions[put].ops[..], [
+            Opcode::SetGlobal { global: g, src: Reg(0) },
+            Opcode::Bool { value: ValBool(true), dst },
+            Opcode::Ret { ret }
+        ] if g == global && dst == ret));
+        assert!(matches!(
+            back.functions[set].ops[..],
+            [
+                Opcode::JNull {
+                    reg: Reg(1),
+                    offset: 1
+                },
+                Opcode::SetGlobal { src: Reg(0), .. },
+                ..
+            ]
+        ));
+        crate::asm::testutil::shifted(&orig.functions[set], &back.functions[set], 0, 2);
         for (i, (x, y)) in orig.functions.iter().zip(&back.functions).enumerate() {
-            if i != ml && i != gu && i != p.steam_ach_fi {
+            if ![ml, gu, p.steam_ach_fi, get, put, set].contains(&i) {
                 assert!(crate::asm::testutil::same(x, y), "fn#{i} changed");
             }
         }

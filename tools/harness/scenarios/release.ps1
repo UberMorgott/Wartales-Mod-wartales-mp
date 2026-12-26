@@ -10,13 +10,13 @@
 param(
     # ValidateScript + comma split: `pwsh -File ... -Case i17,solo` passes one string instead of string[]
     [ValidateScript({
-        $valid = @('up','i17','punch','i13','inventory','session','host-after-guest','saves','fief','solo')
+        $valid = @('up','codes','i17','punch','i13','inventory','session','host-after-guest','saves','fief','solo')
         foreach ($item in ($_ -split ',')) {
             if ($item -notin $valid) { throw "Invalid case '$item'. Allowed: $($valid -join ', ')" }
         }
         $true
     })]
-    [string[]]$Case = @('up','i17','punch','i13','inventory','session','host-after-guest','saves','fief','solo'),
+    [string[]]$Case = @('up','codes','i17','punch','i13','inventory','session','host-after-guest','saves','fief','solo'),
     [switch]$OpenGL,
     [switch]$WhatIf,
     [string]$Root = 'D:\WartalesTest',
@@ -432,7 +432,8 @@ function Seed-Save([string]$Name = $Save, [string]$Inst = 'A') {
 
 function Invoke-Cmd([string]$Inst, [string]$Line, [switch]$AllowFail) {
     if ($WhatIf) {
-        Write-Host "[WhatIf] cmd $Inst '$Line'"
+        $label = $Line -replace '(?is)^(join|codereply|codepaste)\s.*$', '$1 [hidden]'
+        Write-Host "[WhatIf] cmd $Inst '$label'"
         return ''
     }
     try {
@@ -649,9 +650,50 @@ function Open-UpgradeConverter([string]$Inst) {
     Assert-True ($null -ne (Get-Dump $Inst).upg) "$Inst UpgradeConverter opened"
 }
 
-# --- 10 Release Checklist Cases ---
+# --- Release Checklist Cases ---
 
 $script:Cases = [ordered]@{
+    'codes' = {
+        With-SaveBackup {
+            Seed-Save $Save
+            foreach ($private in '0', '1') {
+                With-Env @{ WARTALES_MP_TEST_PRIVATE = $private } {
+                    Start-Inst @('A', 'B')
+                    $code = Open-HostSlot 'A' $Save
+                    [void](Invoke-Cmd 'A' 'codeclick')
+                    $copy = (Get-Dump 'A').codeCopy
+                    Assert-True ($copy -ceq $code) 'host click copied just the lobby code'
+                    if ($private -eq '0') {
+                        Assert-True ($code.Length -lt 25) 'open lobby'
+                        # Both reply diagnostics, with distinct encode_reply test vectors.
+                        [void](Invoke-Cmd 'B' 'codereply No answer yet. Send the host this reply code: 81J401R9RF5GX. The host enters it in Join by code.')
+                        [void](Invoke-Cmd 'B' 'codeclick')
+                        Assert-True ((Get-Dump 'B').codeCopy -ceq '81J401R9RF5GX') 'guest copied just the punch reply'
+                        $reply = '81SR019N0G2GV'
+                        [void](Invoke-Cmd 'B' "codereply Offline. Or send the host this reply code: $reply. The host enters it in Join by code.")
+                        [void](Invoke-Cmd 'B' 'codeclick')
+                        Assert-True ((Get-Dump 'B').codeCopy -ceq $reply) 'guest click copied just the reply'
+                    } else {
+                        Assert-True ($code.Length -eq 25) 'private lobby'
+                        $padded = "  `r`n" + ($copy -replace '(.{5})', '$1- ') + "`n  "
+                        [void](Invoke-Cmd 'B' "codepaste $padded")
+                        Assert-True ((Get-Dump 'B').codeInput -ceq $code) 'paste kept all 25 symbols without separators'
+                        [void](Invoke-Cmd 'B' 'codesubmit')
+                        Wait-Inst 'B' '$s.lobby -and $s.lobby.code' 60
+                        Assert-True ((Get-Dump 'B').lobby.code -ceq $code) 'guest joined the private lobby with the pasted code'
+                        Wait-Inst 'A' '([regex]::Matches($s.lobby.players, "ready\s*:\s*true").Count -ge 2)' 60
+                    }
+                    Stop-Started
+                    if (-not $WhatIf) {
+                        $logs = Get-ChildItem -LiteralPath $script:CaseRuns[-1] -Recurse -File -Filter '*.log*'
+                        if ($logs | Select-String -Quiet -SimpleMatch -Pattern $code, '81SR019N0G2GV', '81J401R9RF5GX') {
+                            throw 'A join or reply code appeared in a run log'
+                        }
+                    }
+                }
+            }
+        }
+    }
     'up' = {
         With-SaveBackup {
             Seed-Save $Save

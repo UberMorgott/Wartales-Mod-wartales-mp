@@ -277,6 +277,14 @@ impl Server {
             }
             "lobby/create" => {
                 #[cfg(feature = "harness")]
+                let a = if let Ok(mode) = std::env::var("WARTALES_MP_TEST_PRIVATE") {
+                    let mut a = a;
+                    a["props"]["isPrivate"] = json!(mode == "1");
+                    a
+                } else {
+                    a
+                };
+                #[cfg(feature = "harness")]
                 let ghost = self.harness_ghost(&a, p);
                 let r = self.lobby_create(&a, p);
                 #[cfg(feature = "harness")]
