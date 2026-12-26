@@ -52,18 +52,27 @@
 //                  center = ((left + n / 2) * cs, ...); size = n * cs;
 //              }
 //              c = getConst("PlayerColor" + player.getColor()).color;
+//          } catch (_) { return false; }
+//          try {
 //              o = b.addSocle(load("prefabs/huds/orangeSquare.prefab"), center,
 //                             0.01, size, 0, 0.85);
+//              game.globalEvent.wait(3, o.remove);
+//          } catch (_) { drop the child b.world gained, if any; return false; }
+//          try {
 //              every pass p of o's materials holding a ColorSet:
 //                  p.removeShaders(ColorSet); p.addShader(new ColorSet(c));
-//              game.globalEvent.wait(3, o.remove);
 //              game.globalEvent.waitUntil(pingBlink.bind({o: o, u: u, c: c}));
-//          } catch (_) { return false; }
+//          } catch (_) { /* the square already has its timer */ }
 //          pingSound(ctrl); return true;
 //      pingBlink(st, dt): while st.o is attached, st.o and st.u's outline
 //          (Entity.setOutline(st.c)) blink 3 times a second; once st.o is gone
 //          the outline is cleared (setOutline(null), as Unit.select(false))
-//          and the callback ends.
+//          and the callback ends. It also ends when setOutline throws:
+//          WaitEvent.update runs its callbacks in order, so one that throws
+//          every frame would keep every later one (other pings' removal) from
+//          ever running.
+//      Load the vanilla fallback off-scene. Attach it only once its own
+//      wait(fx.duration, fx.remove) succeeded.
 //      pingSound(ctrl): ctrl.game.ui.sfx(SOUND) unless the last one played less
 //          than SOUND_GAP s ago (hxd.Timer.lastTimeStamp); the game's sfx path,
 //          so the SFX volume setting applies.
@@ -380,6 +389,12 @@ fn call_named(code: &Bytecode, f: &Function, name: &str) -> Result<(RefFun, Vec<
 
 struct CellPlan {
     impl_fi: usize,
+    /// Vanilla fallback: load off-scene, attach after the removal timer.
+    fx_load: usize,
+    wait_op: usize,
+    scene: Reg,
+    fx: Reg,
+    add_child: RefFun,
     /// The vanilla `ui.sfx("Ping", null)` call, right before the final Ret.
     sfx_at: usize,
     ret_reg: Reg,
@@ -414,6 +429,8 @@ struct CellPlan {
     add_socle: RefFun,
     obj_t: RefType,
     o_parent: (RefField, RefType),
+    b_world: (RefField, RefType),
+    o_kids: RefField,
     remove: RefFun,
     set_visible: RefFun,
     wait: RefFun,
@@ -525,6 +542,11 @@ fn cell_plan(code: &Bytecode) -> Result<CellPlan> {
         bail!("Grid.pointTmp / PointImpl.x / y types differ");
     }
     let o_parent = field(code, obj_t, "parent")?;
+    let b_world = field(code, battle_t, "world")?;
+    let o_kids = typed(code, obj_t, "children", arr_t)?;
+    if !is_sub(code, b_world.1, obj_t) {
+        bail!("Battle.world is not an Object");
+    }
     let (a_len, lt) = field(code, arr_t, "length")?;
     let (a_arr, at) = field(code, arr_t, "array")?;
     if lt != i32_ || !matches!(code.types[at.0], Type::Array) {
@@ -812,8 +834,69 @@ fn cell_plan(code: &Bytecode) -> Result<CellPlan> {
             bail!("ping__impl: a jump lands on the sfx call or the final Ret");
         }
     }
+    // fx = SafeCast(CACHE.loadPrefab(..)) ... game.globalEvent.wait(fx.duration, fx.remove)
+    let fx_loads: Vec<usize> = (0..sfx_at)
+        .filter(|&i| {
+            matches!((&o[i], &o[i + 1]), (Opcode::Call4 { fun, dst, .. }, Opcode::SafeCast { src, .. })
+                if fname(code, *fun) == "loadPrefab" && src == dst)
+        })
+        .collect();
+    let [fx_load] = fx_loads[..] else {
+        bail!("ping__impl: {} loadPrefab calls, want 1", fx_loads.len());
+    };
+    let Opcode::Call4 {
+        arg3: scene, fun, ..
+    } = o[fx_load]
+    else {
+        unreachable!()
+    };
+    let add_child = proto(code, obj_t, "addChild")?;
+    want(add_child, "Object.addChild", &[obj_t, obj_t], void_)?;
+    if sig(code, fun)?.0.get(3) != Some(&obj_t) || !is_sub(code, imp.regs[scene.0 as usize], obj_t)
+    {
+        bail!("ping__impl: unexpected prefab parent");
+    }
+    let loaded = fx_load + 2;
+    let Opcode::SafeCast { dst: fx, .. } = o[loaded - 1] else {
+        unreachable!()
+    };
+    let waits: Vec<usize> = (loaded + 7..sfx_at)
+        .filter(|&i| matches!(o[i], Opcode::Call3 { fun, .. } if fun == wait))
+        .collect();
+    let [wait_op] = waits[..] else {
+        bail!("ping__impl: {} waits, want 1", waits.len());
+    };
+    let wait_at = wait_op - 7;
+    let ok = matches!(&o[wait_at..=wait_op], [
+        Opcode::GetThis { dst: g, field: gf },
+        Opcode::NullCheck { reg: g1 },
+        Opcode::Field { dst: e, obj: g2, field: ef },
+        Opcode::NullCheck { reg: e1 },
+        Opcode::NullCheck { reg: x1 },
+        Opcode::Field { dst: d, obj: x2, .. },
+        Opcode::InstanceClosure { dst: c, fun, obj: x3 },
+        Opcode::Call3 { arg0, arg1, arg2, dst: v, .. },
+    ] if *gf == c_game.0 && *ef == g_event.0 && g == g1 && g == g2 && e == e1 && e == arg0
+        && [x1, x2, x3] == [&fx; 3] && d == arg1 && c == arg2 && *fun == remove
+        && imp.regs[d.0 as usize] == f64_ && imp.regs[c.0 as usize] == wait_cb_t
+        && imp.regs[v.0 as usize] == void_);
+    if !ok
+        || !is_sub(code, imp.regs[fx.0 as usize], obj_t)
+        || (0..o.len()).any(|i| {
+            jump_targets(imp, i)
+                .iter()
+                .any(|&t| t <= loaded || (t > wait_at && t <= wait_op + 1))
+        })
+    {
+        bail!("ping__impl: unexpected removal of the fx");
+    }
     Ok(CellPlan {
         impl_fi,
+        fx_load,
+        wait_op,
+        scene,
+        fx,
+        add_child,
         sfx_at,
         ret_reg,
         ctrl_t,
@@ -847,6 +930,8 @@ fn cell_plan(code: &Bytecode) -> Result<CellPlan> {
         add_socle,
         obj_t,
         o_parent,
+        b_world,
+        o_kids,
         remove,
         set_visible,
         wait,
@@ -1009,11 +1094,12 @@ fn add_blink(code: &mut Bytecode, p: &CellPlan) -> Result<RefFun> {
     let i0 = int_const(code, 0);
     let mut r = Regs(vec![p.dynobj_t, p.f64_]);
     let st = Reg(0);
-    let (o, u, c, nc, par, b, tm, t, fr, k, zero, v) = (
+    let (o, u, c, end, exc, par, b, tm, t, fr, k, zero, v) = (
         r.r(p.obj_t),
         r.r(p.unit_t),
         r.r(p.cv_color.1),
-        r.r(p.cv_color.1),
+        r.r(p.bool_),
+        r.r(p.dyn_t),
         r.r(p.o_parent.1),
         r.r(p.bool_),
         r.r(p.timer_t),
@@ -1024,6 +1110,7 @@ fn add_blink(code: &mut Bytecode, p: &CellPlan) -> Result<RefFun> {
         r.r(p.void_),
     );
     let mut a = Asm::new();
+    a.jmp(Opcode::Trap { exc, offset: 0 }, "catch");
     a.op(Opcode::DynGet {
         dst: o,
         obj: st,
@@ -1034,7 +1121,7 @@ fn add_blink(code: &mut Bytecode, p: &CellPlan) -> Result<RefFun> {
         obj: st,
         field: ku,
     });
-    a.op(Opcode::Null { dst: nc });
+    a.op(Opcode::Null { dst: c });
     a.jmp(Opcode::JNull { reg: o, offset: 0 }, "done");
     a.op(Opcode::Field {
         dst: par,
@@ -1099,47 +1186,39 @@ fn add_blink(code: &mut Bytecode, p: &CellPlan) -> Result<RefFun> {
         arg0: o,
         arg1: b,
     });
-    a.jmp(Opcode::JNull { reg: u, offset: 0 }, "live");
-    a.jmp(Opcode::JFalse { cond: b, offset: 0 }, "off");
+    a.op(Opcode::Bool {
+        dst: end,
+        value: ValBool(false),
+    });
+    a.jmp(Opcode::JFalse { cond: b, offset: 0 }, "outline");
     a.op(Opcode::DynGet {
         dst: c,
         obj: st,
         field: kc,
     });
+    a.jmp(Opcode::JAlways { offset: 0 }, "outline");
+    a.label("done");
+    a.op(Opcode::Bool {
+        dst: end,
+        value: ValBool(true),
+    });
+    a.label("outline");
+    a.jmp(Opcode::JNull { reg: u, offset: 0 }, "ret");
     a.op(Opcode::Call2 {
         dst: v,
         fun: p.set_outline,
         arg0: u,
         arg1: c,
     });
-    a.jmp(Opcode::JAlways { offset: 0 }, "live");
-    a.label("off");
-    a.op(Opcode::Call2 {
-        dst: v,
-        fun: p.set_outline,
-        arg0: u,
-        arg1: nc,
-    });
-    a.label("live");
+    a.label("ret");
+    a.op(Opcode::EndTrap { exc });
+    a.op(Opcode::Ret { ret: end });
+    a.label("catch");
     a.op(Opcode::Bool {
-        dst: b,
-        value: ValBool(false),
-    });
-    a.op(Opcode::Ret { ret: b });
-    a.label("done");
-    a.jmp(Opcode::JNull { reg: u, offset: 0 }, "stop");
-    a.op(Opcode::Call2 {
-        dst: v,
-        fun: p.set_outline,
-        arg0: u,
-        arg1: nc,
-    });
-    a.label("stop");
-    a.op(Opcode::Bool {
-        dst: b,
+        dst: end,
         value: ValBool(true),
     });
-    a.op(Opcode::Ret { ret: b });
+    a.op(Opcode::Ret { ret: end });
     push_fn(
         code,
         vec![p.dynobj_t, p.f64_],
@@ -1249,6 +1328,7 @@ fn add_cell(code: &mut Bytecode, p: &CellPlan, blink: RefFun, sound: RefFun) -> 
         r.r(p.until_cb_t),
         r.r(p.void_),
     );
+    let (wo, kids, n0) = (r.r(p.b_world.1), r.r(p.arr_t), r.r(p.i32_));
     let (npass, lg, ls, ld, hd) = (
         r.r(p.i32_),
         r.r(p.str_t),
@@ -1413,8 +1493,14 @@ fn add_cell(code: &mut Bytecode, p: &CellPlan, blink: RefFun, sound: RefFun) -> 
         fun: p.get_color,
         arg0: player,
     });
-    a.op(Opcode::Null { dst: ob });
-    a.jmp(Opcode::Trap { exc, offset: 0 }, "catch");
+    a.op(Opcode::Field {
+        dst: ev,
+        obj: game,
+        field: p.g_event.0,
+    });
+    a.jmp(Opcode::JNull { reg: ev, offset: 0 }, "end");
+    a.op(Opcode::Null { dst: rs });
+    a.jmp(Opcode::Trap { exc, offset: 0 }, "end");
     // A unit on the cell (visible, alive): its whole footprint instead.
     a.op(Opcode::Null { dst: nul_arr });
     a.op(Opcode::Null { dst: nul_ref });
@@ -1562,19 +1648,65 @@ fn add_cell(code: &mut Bytecode, p: &CellPlan, blink: RefFun, sound: RefFun) -> 
         arg2: cls,
     });
     a.op(Opcode::SafeCast { dst: rs, src: hres });
-    a.jmp(Opcode::JNull { reg: rs, offset: 0 }, "untrap");
     a.op(Opcode::Float { dst: z, ptr: fz });
     a.op(Opcode::Float { dst: rot, ptr: f0 });
     a.op(Opcode::Float {
         dst: alpha,
         ptr: fa,
     });
+    a.label("untrap");
+    a.op(Opcode::EndTrap { exc });
+    a.jmp(Opcode::JNull { reg: rs, offset: 0 }, "end");
+    // the world's children before the square, for the handler
+    a.op(Opcode::Field {
+        dst: wo,
+        obj: battle,
+        field: p.b_world.0,
+    });
+    a.jmp(Opcode::JNull { reg: wo, offset: 0 }, "end");
+    a.op(Opcode::Field {
+        dst: kids,
+        obj: wo,
+        field: p.o_kids,
+    });
+    a.jmp(
+        Opcode::JNull {
+            reg: kids,
+            offset: 0,
+        },
+        "end",
+    );
+    a.op(Opcode::Field {
+        dst: n0,
+        obj: kids,
+        field: p.a_len,
+    });
+    a.jmp(Opcode::Trap { exc, offset: 0 }, "catch");
     a.op(Opcode::CallN {
         dst: ob,
         fun: p.add_socle,
         args: vec![battle, rs, cx, cy, z, sc, rot, alpha],
     });
-    a.jmp(Opcode::JNull { reg: ob, offset: 0 }, "untrap");
+    a.op(Opcode::NullCheck { reg: ob });
+    a.op(Opcode::Float { dst: dur, ptr: fd });
+    a.op(Opcode::InstanceClosure {
+        dst: rm,
+        fun: p.remove,
+        obj: ob,
+    });
+    a.op(Opcode::Call3 {
+        dst: v,
+        fun: p.wait,
+        arg0: ev,
+        arg1: dur,
+        arg2: rm,
+    });
+    a.op(Opcode::EndTrap { exc });
+    a.op(Opcode::Bool {
+        dst: res,
+        value: ValBool(true),
+    });
+    a.jmp(Opcode::Trap { exc, offset: 0 }, "marked");
     // tint: every pass of the square's materials that holds a ColorSet (the
     // prefab's, one instance shared by all squares) gets its own
     // new ColorSet(color) in its place. ob.getMaterials(null, true) by its
@@ -1756,32 +1888,6 @@ fn add_cell(code: &mut Bytecode, p: &CellPlan, blink: RefFun, sound: RefFun) -> 
         field: kc,
         src: oc,
     });
-    a.op(Opcode::Field {
-        dst: ev,
-        obj: game,
-        field: p.g_event.0,
-    });
-    a.jmp(Opcode::JNotNull { reg: ev, offset: 0 }, "timed");
-    a.op(Opcode::Call1 {
-        dst: v,
-        fun: p.remove,
-        arg0: ob,
-    });
-    a.jmp(Opcode::JAlways { offset: 0 }, "untrap");
-    a.label("timed");
-    a.op(Opcode::Float { dst: dur, ptr: fd });
-    a.op(Opcode::InstanceClosure {
-        dst: rm,
-        fun: p.remove,
-        obj: ob,
-    });
-    a.op(Opcode::Call3 {
-        dst: v,
-        fun: p.wait,
-        arg0: ev,
-        arg1: dur,
-        arg2: rm,
-    });
     a.op(Opcode::InstanceClosure {
         dst: bl,
         fun: blink,
@@ -1794,21 +1900,34 @@ fn add_cell(code: &mut Bytecode, p: &CellPlan, blink: RefFun, sound: RefFun) -> 
         arg1: bl,
     });
     a.op(Opcode::EndTrap { exc });
-    a.op(Opcode::Call1 {
-        dst: v,
-        fun: sound,
-        arg0: ctrl,
-    });
-    a.op(Opcode::Bool {
-        dst: res,
-        value: ValBool(true),
-    });
-    a.op(Opcode::Ret { ret: res });
-    a.label("untrap");
-    a.op(Opcode::EndTrap { exc });
+    a.jmp(Opcode::JAlways { offset: 0 }, "marked");
     a.label("end");
     a.op(Opcode::Ret { ret: res });
     a.label("catch");
+    a.op(Opcode::Field {
+        dst: len,
+        obj: kids,
+        field: p.a_len,
+    });
+    a.jmp(
+        Opcode::JSGte {
+            a: n0,
+            b: len,
+            offset: 0,
+        },
+        "catch_ret",
+    );
+    a.op(Opcode::Field {
+        dst: raw,
+        obj: kids,
+        field: p.a_arr,
+    });
+    a.op(Opcode::GetArray {
+        dst: dv,
+        array: raw,
+        index: n0,
+    });
+    a.op(Opcode::SafeCast { dst: ob, src: dv });
     a.jmp(Opcode::JNull { reg: ob, offset: 0 }, "catch_ret");
     a.op(Opcode::Call1 {
         dst: v,
@@ -1816,6 +1935,9 @@ fn add_cell(code: &mut Bytecode, p: &CellPlan, blink: RefFun, sound: RefFun) -> 
         arg0: ob,
     });
     a.label("catch_ret");
+    a.op(Opcode::Ret { ret: res });
+    a.label("marked");
+    a.call(v, sound, &[ctrl]);
     a.op(Opcode::Ret { ret: res });
     push_fn(
         code,
@@ -1839,6 +1961,36 @@ fn cell_apply(code: &mut Bytecode, p: &CellPlan) -> Result<()> {
         fun: sound,
         arg0: Reg(0),
     };
+    // As in BattleMesh.addPrefab, use loadPrefab's temporary parent. A throw
+    // loading, casting, tinting or scheduling the fx leaves nothing in s3d.
+    let scene = new_reg(f, p.obj_t);
+    let detached = new_reg(f, p.obj_t);
+    insert_ops(
+        f,
+        p.wait_op + 1,
+        vec![Opcode::Call2 {
+            dst: p.ret_reg,
+            fun: p.add_child,
+            arg0: scene,
+            arg1: p.fx,
+        }],
+    );
+    let Opcode::Call4 { arg3, .. } = &mut f.ops[p.fx_load] else {
+        unreachable!()
+    };
+    *arg3 = detached;
+    insert_ops(
+        f,
+        p.fx_load,
+        vec![
+            Opcode::NullCheck { reg: p.scene },
+            Opcode::Mov {
+                dst: scene,
+                src: p.scene,
+            },
+            Opcode::Null { dst: detached },
+        ],
+    );
     // if (pingCell(this, x, y, player)) return;
     f.regs.push(bool_);
     let hb = Reg((f.regs.len() - 1) as u32);
@@ -1922,8 +2074,15 @@ mod tests {
     /// Game.ping: 7 ops replaced + 1 inserted; ping__impl: 3 ops in front, the
     /// sfx call swapped; three well-typed functions appended; a second pass is a no-op.
     #[test]
-    fn patches_installed_game() {
-        let Some(image) = game() else { return };
+    fn ping_cleanup_in_both_images() {
+        for name in ["hlboot.dat", "sdlboot.dat"] {
+            if let Ok(image) = std::fs::read(std::path::Path::new(HLBOOT).with_file_name(name)) {
+                check_ping(image);
+            }
+        }
+    }
+
+    fn check_ping(image: Vec<u8>) {
         let orig = read(&image);
         let dp = depth_plan(&orig).expect("depth plan");
         let cp = cell_plan(&orig).expect("cell plan");
@@ -1972,9 +2131,9 @@ mod tests {
 
         // ping__impl: the vanilla fx only runs when pingCell declined
         let (a, b) = (&orig.functions[cp.impl_fi], &back.functions[cp.impl_fi]);
-        assert_eq!(b.regs.len(), a.regs.len() + 1);
+        assert_eq!(b.regs.len(), a.regs.len() + 3);
         assert_eq!(b.regs[..a.regs.len()], a.regs[..]);
-        assert_eq!(b.regs[a.regs.len()], cp.bool_);
+        assert_eq!(b.regs[a.regs.len() + 2], cp.bool_);
         let mut want = a.clone();
         want.ops[cp.sfx_at] = Opcode::Call1 {
             dst: cp.ret_reg,
@@ -1982,6 +2141,35 @@ mod tests {
             arg0: Reg(0),
         };
         want.regs = b.regs.clone();
+        // No attached marker until the timer has accepted this exact fx.
+        let scene = Reg(a.regs.len() as u32);
+        let detached = Reg(scene.0 + 1);
+        let Opcode::Call4 { arg3, .. } = &mut want.ops[cp.fx_load] else {
+            unreachable!()
+        };
+        *arg3 = detached;
+        insert_ops(
+            &mut want,
+            cp.wait_op + 1,
+            vec![Opcode::Call2 {
+                dst: cp.ret_reg,
+                fun: cp.add_child,
+                arg0: scene,
+                arg1: cp.fx,
+            }],
+        );
+        insert_ops(
+            &mut want,
+            cp.fx_load,
+            vec![
+                Opcode::NullCheck { reg: cp.scene },
+                Opcode::Mov {
+                    dst: scene,
+                    src: cp.scene,
+                },
+                Opcode::Null { dst: detached },
+            ],
+        );
         shifted(&want, b, 0, 3);
         assert!(matches!(
             b.ops[0],
@@ -1991,7 +2179,9 @@ mod tests {
         assert_eq!(jump_targets(b, 1), vec![3]);
         assert!(matches!(b.ops[2], Opcode::Ret { ret } if ret == cp.ret_reg));
         check_types(&back, b, 0..3);
-        check_types(&back, b, cp.sfx_at + 3..cp.sfx_at + 4);
+        check_types(&back, b, cp.fx_load + 3..cp.fx_load + 7);
+        check_types(&back, b, cp.wait_op + 7..cp.wait_op + 8);
+        check_types(&back, b, cp.sfx_at + 7..cp.sfx_at + 8);
         check_flow(b);
 
         for f in [sound, blink, cell] {
@@ -2026,7 +2216,53 @@ mod tests {
             |o| matches!(o, Opcode::CallMethod { field, args, .. } if *field == cp.get_mats_pi && args.len() == 3)
         ));
         assert_eq!(calls(cell, cp.println), 1);
-        assert_eq!(calls(blink, cp.set_outline), 3);
+        // a throwing setOutline ends the blink instead of stalling the queue
+        assert_eq!(calls(blink, cp.set_outline), 1);
+        assert_eq!(traps_ok(blink), 1);
+        let i = (0..blink.ops.len())
+            .find(|&i| matches!(blink.ops[i], Opcode::Trap { .. }))
+            .unwrap();
+        assert!(blink.ops[i + 1..]
+            .iter()
+            .take_while(|o| !matches!(o, Opcode::EndTrap { .. }))
+            .any(|o| matches!(o,Opcode::Call2 {fun,..} if *fun==cp.set_outline)));
+        let h = jump_targets(blink, i)[0];
+        assert!(matches!(blink.ops[h], Opcode::Bool { value, .. } if value.0));
+        // pingCell's handler removes what the world gained, not only what
+        // addSocle returned
+        assert_eq!(traps_ok(cell), 3);
+        let i = cell
+            .ops
+            .iter()
+            .position(|o| matches!(o,Opcode::CallN{fun,..} if *fun==cp.add_socle))
+            .unwrap()
+            - 1;
+        assert!(matches!(&cell.ops[i..i+8], [
+            Opcode::Trap { .. },
+            Opcode::CallN { dst: square, .. },
+            Opcode::NullCheck { reg },
+            Opcode::Float { dst: d, ptr },
+            Opcode::InstanceClosure { dst: cb, fun, obj },
+            Opcode::Call3 { fun: wait, arg1, arg2, .. },
+            Opcode::EndTrap { .. },
+            Opcode::Bool { value, .. }
+        ] if square == obj && square == reg && *fun == cp.remove && *wait == cp.wait &&
+              d == arg1 && cb == arg2 && back.floats[ptr.0] == 3.0 && value.0));
+        let handler = &cell.ops[jump_targets(cell, i)[0]..];
+        assert!(matches!(handler, [
+            Opcode::Field { obj: k, .. },
+            Opcode::JSGte { a, .. },
+            Opcode::Field { obj: k2, .. },
+            Opcode::GetArray { index, .. },
+            ..
+        ] if k == k2 && a == index));
+        assert_eq!(
+            handler
+                .iter()
+                .filter(|o| matches!(o, Opcode::Call1 { fun, .. } if *fun == cp.remove))
+                .count(),
+            1
+        );
         assert_eq!(calls(sound, cp.sfx), 1);
         assert!(cell
             .ops
@@ -2107,6 +2343,7 @@ mod tests {
                         c.key_set(&p1, "cs".into(), shared);
                         let m = c.obj(&[(p.m_pass.0, p1.clone())]);
                         let o = c.obj(&[]);
+                        c.put("t", "square", o.clone());
                         c.key_set(&o, "mesh_mat".into(), m);
                         c.put("t", "p1", p1);
                         c.put("t", "p2", p2);
@@ -2141,7 +2378,10 @@ mod tests {
                         name("addShader", a, c);
                         c.key_set(&a[0], "cs".into(), a[1].clone());
                         a[1].clone()
-                    } else if f == p.wait || f == p.wait_until || f == sound {
+                    } else if f == p.wait {
+                        name("wait", a, c);
+                        V::Null
+                    } else if f == p.wait_until || f == sound {
                         V::Null
                     } else {
                         return None;
@@ -2164,14 +2404,23 @@ mod tests {
                 (cp.gr_w, V::I(10)),
                 (cp.gr_h, V::I(10)),
             ]);
-            let battle = sim.c.obj(&[(cp.b_grid.0, grid)]);
+            let kids = sim.c.arr(cp.a_len, cp.a_arr, vec![]);
+            let world = sim.c.obj(&[(cp.o_kids, kids)]);
+            let battle = sim.c.obj(&[(cp.b_grid.0, grid), (cp.b_world.0, world)]);
             let ev = sim.c.obj(&[]);
-            let game = sim.c.obj(&[(cp.g_battle.0, battle), (cp.g_event.0, ev)]);
+            let game = sim
+                .c
+                .obj(&[(cp.g_battle.0, battle), (cp.g_event.0, ev.clone())]);
             let ctrl = sim.c.obj(&[(cp.c_game.0, game)]);
             let player = sim.c.obj(&[]);
             let r = sim.run(cell, vec![ctrl, V::F(2.5), V::F(3.5), player]);
             assert_eq!(r, V::B(true), "pinger {pinger}");
 
+            let square = sim.c.map("t", "square");
+            assert_eq!(
+                sim.c.take("wait"),
+                vec![vec![ev, V::F(3.0), V::Clo(cp.remove, Box::new(square))]]
+            );
             let key = sim.c.take("getConst");
             assert_eq!(key, vec![vec![V::S(format!("PlayerColor{pinger}"))]]);
             let (p1, p2) = (sim.c.map("t", "p1"), sim.c.map("t", "p2"));
