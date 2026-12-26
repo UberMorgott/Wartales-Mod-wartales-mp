@@ -2995,8 +2995,63 @@ fn late_leave_keeps_the_next_lobby() {
     }
 }
 
+/// A late leave does not touch the transport the reconnect lobby reuses.
+#[test]
+fn late_leave_keeps_the_pinned_transport() {
+    let m = start_master(|_| {});
+    let (mut w, a) = create_lobby(&m, CASCADE_HOST_ID);
+    let b = w.call("lobby/create", json!({"props": {}}));
+    m.srv.lobbies().game_transport = Some(Transport::Sdr);
+    w.call("lobby/leave", json!({"id": a}));
+    w.call("lobby/leave", json!({"id": b}));
+    let id = w.call(
+        "lobby/create",
+        json!({"props": {"data": {"isReconnect": "t"}}}),
+    );
+    assert!(!id.as_str().unwrap().ends_with(DIRECT_LOBBY_MARK), "{id}");
+}
+
+/// A guest rejoins over a new link; the old link closing late removes neither
+/// the member nor the code, the new link closing does remove the member.
+#[test]
+fn stale_link_close_after_rejoin_keeps_the_guest() {
+    let (log, lines) = Log::capture();
+    let m = start_master(|o| o.log = log);
+    let link = link_listener(&m.srv);
+    let (_h, id) = create_lobby(&m, CASCADE_HOST_ID);
+    map_code(&m, "CODE", &id);
+    let join = || {
+        let u = link::User {
+            game: "G1234".into(),
+            name: "Guest".into(),
+            ..link::User::default()
+        };
+        let c: ConnRef = Arc::new(TcpStream::connect(&link).unwrap());
+        let cl = link::dial_conn(c, &u, |_, _| {}, || {}).unwrap();
+        cl.call("lobby/join", Some(to_raw(&json!({"id": id}))))
+            .unwrap();
+        cl
+    };
+    let is_close = |l: &&String| l.starts_with("link: proxy-link") && l.ends_with("closed");
+    let users_after_close = |n: usize| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lines.lock().unwrap().iter().filter(is_close).count() < n {
+            assert!(Instant::now() < deadline, "link {n} never closed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(100)); // logged before the cleanup
+        ids(&m.srv.lobby_info(&id).unwrap()).len()
+    };
+    let (old, new) = (join(), join());
+    old.close();
+    assert_eq!(users_after_close(1), 2, "the stale close removed the guest");
+    assert!(m.srv.lobbies().codes.contains_key("CODE"));
+    new.close();
+    assert_eq!(users_after_close(2), 1, "the disconnected guest stayed");
+}
+
 /// lobby/create takes the known endpoint without waiting for its refresh; a
-/// code waits for it only when STUN sees another address by now.
+/// code or an invitation waits for it only when STUN sees another address by now.
 #[test]
 fn create_does_not_wait_for_the_endpoint_refresh() {
     let slow = Duration::from_millis(700);
@@ -3011,8 +3066,13 @@ fn create_does_not_wait_for_the_endpoint_refresh() {
     let new = ep("45.154.88.66:14250");
     for (known, waits) in [("45.154.88.66:14250", 0), ("88.12.200.3:14250", 1)] {
         let (f, new) = (f2.clone(), new.clone());
+        let addr = new.addr.clone();
         let m = start_master(|o| {
             o.endpoint = fixed_endpoint(ep(known));
+            o.public_addr = Some(Arc::new(move || {
+                std::thread::sleep(slow);
+                Ok(addr.clone())
+            }));
             o.fresh_endpoint = Some(Arc::new(move || {
                 std::thread::sleep(slow);
                 *f.lock().unwrap() += 1;
@@ -3026,18 +3086,34 @@ fn create_does_not_wait_for_the_endpoint_refresh() {
         let start = Instant::now();
         let (mut h, id) = create_lobby(&m, CASCADE_HOST_ID);
         assert!(start.elapsed() < slow / 2, "lobby/create waited");
+        let start = Instant::now();
         let short = h.call("lobby/makeShortCode", json!({"id": id}));
+        let invite = h.call("lobby/initInvite", json!({"id": id}));
+        assert_eq!(start.elapsed() < slow / 2, waits == 0, "{known}");
+        let c = decode(invite.as_str().unwrap());
+        assert_eq!(c.endpoint.unwrap().addr().to_string(), "45.154.88.66:14250");
         let c = decode(short["shortCode"].as_str().unwrap());
         assert_eq!(c.endpoint.unwrap().addr().to_string(), "45.154.88.66:14250");
         assert!(c.punch.is_some());
         assert_eq!(*fresh.lock().unwrap(), waits, "{known}");
     }
 
-    // Nothing known to host with: the current endpoint decides, not the old one.
-    let m = start_master(|o| {
-        o.endpoint = fixed_endpoint(lan_endpoint());
-        o.sdr_status = None;
-        o.fresh_endpoint = Some(Arc::new(move || Ok(new.clone())));
-    });
-    create_lobby(&m, CASCADE_HOST_ID);
+    // Without SDR and punch the current endpoint decides, not the old one.
+    for (old, now, ok) in [
+        (lan_endpoint(), new.clone(), true),
+        (new, lan_endpoint(), false),
+    ] {
+        let m = start_master(|o| {
+            o.endpoint = fixed_endpoint(old);
+            o.sdr_status = fixed_sdr(Status {
+                known: true,
+                ..Status::default()
+            });
+            o.fresh_endpoint = Some(Arc::new(move || Ok(now.clone())));
+        });
+        let mut h = dial(&m.addr);
+        h.login("Host", "S00");
+        let n = h.send("lobby/create", json!({"props": {"maxPlayers": 4}}));
+        assert_eq!(h.await_reply(n).is_ok(), ok);
+    }
 }

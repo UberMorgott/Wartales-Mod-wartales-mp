@@ -487,6 +487,22 @@ impl Server {
         Ok(code::Endpoint::new(a.ip(), a.port()))
     }
 
+    /// endpoint_route, but without waiting for a refresh when STUN sees us at
+    /// the known address right now.
+    pub(super) fn confirmed_route(&self) -> anyhow::Result<code::Endpoint> {
+        if let (Some(_), Some(pu)) = (&self.opt.fresh_endpoint, &self.opt.punch) {
+            if let Ok((e, _)) = self.endpoint_route_with_reachability(self.opt.endpoint.as_ref()) {
+                if pu
+                    .endpoint()
+                    .is_ok_and(|r| r.mapped.ip().to_canonical() == e.ip)
+                {
+                    return Ok(e);
+                }
+            }
+        }
+        self.endpoint_route()
+    }
+
     /// Whether inbound from the internet has been seen.
     pub(super) fn endpoint_verified(&self) -> (bool, nat::Endpoint) {
         match self.opt.endpoint.as_ref().map(|f| f()) {

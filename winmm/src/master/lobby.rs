@@ -2,13 +2,12 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::sync::Arc;
 
 use anyhow::{anyhow, bail};
 use serde_json::value::RawValue;
 use serde_json::{json, Map, Value};
 
-use super::{args_of, from_raw, same, text, to_raw, EndpointFn, Out, PeerRef, Server, Transport};
+use super::{args_of, from_raw, same, text, to_raw, Out, PeerRef, Server, Transport, MODE_AUTO};
 use crate::applog::trunc;
 use crate::{code, logf, uid};
 
@@ -328,21 +327,16 @@ impl Server {
         );
     }
 
-    /// Runs the transport choice for a new lobby with what is known right now;
-    /// only a refusal waits for the current endpoint first.
+    /// Runs the transport choice for a new lobby with what is known right now.
     fn decide_transport(&self) -> anyhow::Result<(Transport, String)> {
-        self.decide_transport_with(self.opt.endpoint.as_ref())
-            .or_else(|e| match &self.opt.fresh_endpoint {
-                Some(f) => self.decide_transport_with(Some(f)),
-                None => Err(e),
-            })
-    }
-
-    fn decide_transport_with(
-        &self,
-        endpoint: Option<&Arc<EndpointFn>>,
-    ) -> anyhow::Result<(Transport, String)> {
-        let (ep, ep_err) = match endpoint {
+        let sdr = self.opt.sdr_status.as_ref().map_or_default(|f| f());
+        let punch = self.opt.punch.as_ref().is_some_and(|p| p.ready());
+        // Without SDR and punch the endpoint alone decides whether to host at
+        // all (choose_transport): only then is its refresh worth the wait.
+        let decisive =
+            matches!(&*self.opt.transport, MODE_AUTO | "") && sdr.known && !sdr.ok && !punch;
+        let fresh = self.opt.fresh_endpoint.as_ref().filter(|_| decisive);
+        let (ep, ep_err) = match fresh.or(self.opt.endpoint.as_ref()) {
             Some(f) => match f() {
                 Ok(e) => (e, None),
                 Err(e) => (crate::nat::Endpoint::default(), Some(format!("{e:#}"))),
@@ -352,8 +346,6 @@ impl Server {
                 Some("no endpoint resolver".into()),
             ),
         };
-        let sdr = self.opt.sdr_status.as_ref().map_or_default(|f| f());
-        let punch = self.opt.punch.as_ref().is_some_and(|p| p.ready());
         super::transport::choose_transport(&self.opt.transport, &ep, ep_err.as_deref(), &sdr, punch)
     }
 
@@ -750,7 +742,7 @@ impl Server {
                 .map_or_else(|| p.clone(), |u| u.peer.clone());
             (lb.transport, owner)
         };
-        let ep = self.endpoint_route();
+        let ep = self.confirmed_route();
         let (st, sdr_why) = self.steam_route(&owner);
         let short = match (&ep, st) {
             (Ok(e), Some(s)) => code::encode_combined(*e, s)?,
