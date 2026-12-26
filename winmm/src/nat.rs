@@ -306,15 +306,21 @@ impl Mapper {
             .resolving
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let mut st = self.state();
-        if st.mapped {
-            if let Some(igd) = &st.igd {
-                if let Err(e) = igd.delete_port_mapping(self.port) {
-                    logf!(self.log, "nat: DeletePortMapping failed: {e:#}");
-                }
-                st.mapped = false;
-            }
+        // Not under the state lock: the router may take seconds to answer, and
+        // mark_inbound needs it for every new connection.
+        let Some(igd) = self.mapped_igd() else {
+            return;
+        };
+        self.state().mapped = false;
+        if let Err(e) = igd.delete_port_mapping(self.port) {
+            logf!(self.log, "nat: DeletePortMapping failed: {e:#}");
         }
+    }
+
+    /// The gateway that holds our mapping, if any.
+    fn mapped_igd(&self) -> Option<upnp::Igd> {
+        let st = self.state();
+        st.igd.clone().filter(|_| st.mapped)
     }
 }
 
@@ -328,6 +334,52 @@ fn local_ip() -> Option<IpAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A mapper with a mapping on igd; the resolver only counts its calls, so
+    /// nothing ever looks for a real gateway.
+    fn mapped_on(igd: upnp::Igd) -> (Arc<Mapper>, Arc<Mutex<u32>>) {
+        let calls = Arc::new(Mutex::new(0));
+        let n = calls.clone();
+        let m = Mapper {
+            resolver: Box::new(move |_| {
+                *n.lock().unwrap() += 1;
+                bail!("no gateway")
+            }),
+            ..Mapper::new(14250, Log::discard())
+        };
+        {
+            let mut st = m.state();
+            st.igd = Some(igd);
+            st.mapped = true;
+        }
+        (Arc::new(m), calls)
+    }
+
+    /// A router slow to delete the mapping does not hold up a new connection
+    /// (relay::dispatch reports each one to mark_inbound).
+    #[test]
+    fn close_does_not_block_mark_inbound() {
+        let slow = Duration::from_millis(800);
+        let (igd, seen) = upnp::tests::router(move |_| {
+            std::thread::sleep(slow);
+            "HTTP/1.1 200 OK\r\n\r\n".into()
+        });
+        let (m, _) = mapped_on(igd);
+        let closing = std::thread::spawn({
+            let m = m.clone();
+            move || m.close()
+        });
+        while seen.lock().unwrap().is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let start = Instant::now();
+        m.mark_inbound([8, 8, 8, 8].into());
+        assert!(start.elapsed() < slow / 2, "waited for the router");
+        closing.join().unwrap();
+        assert!(seen.lock().unwrap()[0].contains("DeletePortMapping"));
+        m.close();
+        assert_eq!(seen.lock().unwrap().len(), 1, "removed once");
+    }
 
     /// Only a public source verifies the endpoint.
     #[test]

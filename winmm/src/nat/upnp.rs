@@ -11,7 +11,7 @@ use quick_xml::events::Event;
 use quick_xml::Reader;
 
 /// A discovered UPnP Internet Gateway Device.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Igd {
     control_url: String,
     service_type: String,
@@ -418,9 +418,10 @@ fn inner_text(doc: &str, tag: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
     use std::thread;
 
     /// Serves one connection: records the request head (+ body for POST), sends
@@ -449,6 +450,36 @@ mod tests {
             String::from_utf8(req).unwrap()
         });
         (base, h)
+    }
+
+    /// A fake router on loopback: answer(request) for every SOAP request, all
+    /// of them recorded.
+    pub(in crate::nat) fn router(
+        answer: impl Fn(&str) -> String + Send + 'static,
+    ) -> (Igd, Arc<Mutex<Vec<String>>>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let igd = Igd {
+            control_url: format!("http://{}/ctl", l.local_addr().unwrap()),
+            service_type: IGD_SERVICES[0].into(),
+            local_ip: Some([127, 0, 0, 1].into()),
+        };
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                let (mut req, mut b) = (Vec::new(), [0u8; 4096]);
+                while !req.ends_with(b"</s:Envelope>") {
+                    match s.read(&mut b) {
+                        Ok(n) if n > 0 => req.extend_from_slice(&b[..n]),
+                        _ => break,
+                    }
+                }
+                let req = String::from_utf8(req).unwrap();
+                log.lock().unwrap().push(req.clone());
+                let _ = s.write_all(answer(&req).as_bytes());
+            }
+        });
+        (igd, seen)
     }
 
     const DESC: &str = "<?xml version=\"1.0\"?>\
