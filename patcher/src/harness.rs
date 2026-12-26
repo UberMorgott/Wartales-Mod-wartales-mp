@@ -146,6 +146,8 @@
 //                       on Upgrade, click on the X, through Element's own click
 //                       path; ack "ok rpc" when the click went to the host.
 //                       dump `upg`: net (hosted window) / sel / cost / btn / slots.
+//       debriefclose    the open Debrief: left click on closeBtn through
+//                       Element.tryClick; ack "ok rpc" when sent to the host.
 //       pingcell        ping an empty cell on the middle row of the battle grid.
 //       ping <x> <y> / pingu <k>  Controller.ping at world units, or on
 //                       battle.state.units[k]; dump `gev` (Game.globalEvent
@@ -381,6 +383,7 @@ struct Ctx {
     win_root: (RefField, RefType),
     debrief_win_t: RefType,
     debrief: (RefField, RefType),
+    debrief_close_btn: RefField,
     loot: (RefField, RefType),
     all_items: RefFun,
     /// dump `gold`: GameState.get_inventory() -> GlobalInventory, get_gold().
@@ -1154,6 +1157,10 @@ fn plan(code: &Bytecode) -> Result<Ctx> {
     }
     let debrief_win_t = obj_type(code, "ui.win.Debrief")?;
     let debrief = field(code, debrief_win_t, "debrief")?;
+    let debrief_close_btn = field(code, debrief_win_t, "closeBtn")?;
+    if !is_sub(code, debrief_close_btn.1, elem_t) {
+        bail!("Debrief.closeBtn is not an Element");
+    }
     let inv_t = obj_type(code, "st.Inventory")?;
     let loot = typed(code, debrief.1, "loot", inv_t)?;
     let gu = method(code, state_t, "getUnits")?;
@@ -1370,6 +1377,7 @@ fn plan(code: &Bytecode) -> Result<Ctx> {
         win_root: field(code, win_t, "windowRoot")?,
         debrief_win_t,
         debrief,
+        debrief_close_btn: debrief_close_btn.0,
         loot: (loot, inv_t),
         all_items: mfn(inv_t, "getAllItems", &[inv_t], arr_t)?,
         global_inv: {
@@ -3555,6 +3563,7 @@ fn build(
     let s_upsel = gs("upsel ");
     let s_upgo = gs("upgo");
     let s_upclose = gs("upclose");
+    let s_debriefclose = gs("debriefclose");
     let s_pingu = gs("pingu ");
     let s_pingcell = gs("pingcell");
     let s_ping = gs("ping ");
@@ -6172,6 +6181,33 @@ fn build(
         a.label(next);
     }
 
+    // verb: debriefclose  (left click on Debrief.closeBtn via Element.tryClick)
+    verb(&mut a, s_debriefclose, "not_debriefclose", None);
+    a.gg(res, s_nowindow);
+    a.op(Opcode::Type {
+        dst: ty,
+        ty: c.debrief_win_t,
+    });
+    a.call(win, find, &[ty]);
+    a.if_null(win, "ack");
+    a.op(Opcode::SafeCast {
+        dst: dwin,
+        src: win,
+    });
+    a.gg(res, s_noelem);
+    a.fld(upel, dwin, c.debrief_close_btn);
+    a.if_null(upel, "ack");
+    a.gg(res, s_refused);
+    a.fld(b, upel, c.upg.enable);
+    a.if_false(b, "ack");
+    // tryClick is false exactly when the click became an RPC
+    a.call(b, c.upg.try_click, &[upel]);
+    a.gg(res, s_rpc);
+    a.if_false(b, "ack");
+    a.gg(res, s_ok);
+    a.go("ack");
+    a.label("not_debriefclose");
+
     // An empty interior cell exercises the non-unit branch of pingCell.
     verb(&mut a, s_pingcell, "not_pingcell", None);
     let grid = r.r(c.upg.grid.1);
@@ -8460,6 +8496,7 @@ mod tests {
             p.g.get_is_coop,
             p.upg.unit_there,
             p.upg.ping,
+            p.upg.try_click,
             p.nochest.get_camp.0,
             p.nochest.get_tool.0,
             p.nochest.remove_tool,
@@ -8469,6 +8506,13 @@ mod tests {
                 .iter()
                 .any(|op| crate::diag::call_of(op).is_some_and(|(f, _)| f == fun)));
         }
+        assert!(tick.ops.iter().any(|op| matches!(
+            op,
+            Opcode::Field { obj, field, .. }
+                if *field == p.debrief_close_btn
+                    && tick.regs[obj.0 as usize] == p.debrief_win_t
+        )));
+        assert!(back.strings.iter().any(|s| s.as_str() == "debriefclose"));
         assert!(tick
             .ops
             .iter()

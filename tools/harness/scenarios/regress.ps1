@@ -1,122 +1,427 @@
 # Release regression cases, background only (docs/coop-harness-plan.md).
 #
-#   .\tools\harness\scenarios\regress.ps1 -Case chest|rats|confession
+#   .\tools\harness\scenarios\regress.ps1 [-Case all|chest,rats,...] [-Rounds 2]
+#       [-Save save000] [-OpenGL] [-WhatIf] [-Root D:\WartalesTest]
 #
-# chest:      run after up.ps1 (world map). The guest puts 3 of its inventory
-#             slot 1 into the camp chest, the host takes them out (`put` / `take`:
-#             MoveTo through the slot api's authority branch). shim.log: guest
-#             `mp: invOp op=5`, host `mp: invNetAdd count=3` then `mp: invOp op=5`.
-# rats:       run after up.ps1. Rat Matriarch fight (`console battle b
-#             RatInvasion`), turns ended with `endturn` by the owner of the
-#             current unit, tutorials closed, until <Rounds> rounds passed; the
-#             host's "There are AvB units" lines show the summons. Then `console
-#             win` and both debrief loot pools. Guest: no `Null access` / `threw`.
-# confession: run after up.ps1. Camp, a pending confession, its talk (`talk`):
-#             both in world.Confession; `console save` (save006.dat, copied to
-#             fixtures\coop-save006-confession.dat), stop, up.ps1 again: the guest
-#             must reach the camp (issue #9: no `Null access .elementType`).
-# reload:     run after up.ps1. The host reloads the save in game (`host`), Start;
-#             the guest follows (reload_route): guest `mp: reload: connecting to
-#             the server id this game joined by`, host a second `> Join`.
-# reconnect:  run after up.ps1. B frozen past the host relay's 120 s idle
-#             timeout, so the host drops it; B's own network side is frozen
-#             with its game (one process), so the drop comes from the host.
-#             Thawed, B logs `mp: reconnect: connection to the host lost,
-#             rejoining` and joins again (over punch up to ~60 s later: B's
-#             tunnel stream times out first).
+# Safe to dot-source for pure helper self-checks (`Get-LootSignature`,
+# `Get-ChestCount`, `Get-ChestIndex`) without running any case.
+#
+# chest:      Guest seeds 5 IronOre, puts 3 into camp chest (`put`), host takes
+#             3 (`take`); asserts inventory/chest counts on A & B and shim.log
+#             `mp: invOp op=5` (B & A) + `mp: invNetAdd.*count=3` (A).
+# rats:       RatInvasion fight (`console battle b RatInvasion`), `endturn` by
+#             current unit owner for <Rounds> rounds, verifies summons via
+#             `There are AvB units`, `console win`, verifies non-empty identical
+#             debrief loot on A & B, closes debrief (`debriefclose` + `confirm`)
+#             back to world.World.
+# confession: Camp, trigger pending confession + `talk`, both in world.Confession,
+#             save via Save-CurrentDat (never touches fixtures\), stop, cold
+#             reload saved .dat: both reach world.camp.CampMode (issue #9).
+# reload:     In-game `host <Save>` + `welcome`; guest follows (`reload_route`),
+#             A `> Join` count increases, B logs `mp: reload: connecting to the
+#             server id this game joined by`.
+# reconnect:  Freeze B 135s past host relay's 120s idle timeout, thaw B; B logs
+#             `mp: reconnect: connection to the host lost, rejoining` and
+#             rejoins, A wartales-mp.log has `relay: client cid <n> gone`
+#             followed by `relay: client connected (cid <n>)`.
+
+[CmdletBinding()]
 param(
-    [ValidateSet('chest', 'rats', 'confession', 'reload', 'reconnect')][string]$Case = 'chest',
-    [int]$Rounds = 2
+    [ValidateScript({
+        $valid = @('all', 'chest', 'rats', 'confession', 'reload', 'reconnect')
+        foreach ($item in ($_ -split ',')) {
+            if ($item -notin $valid) { throw "Invalid case '$item'. Allowed: $($valid -join ', ')" }
+        }
+        $true
+    })]
+    [string[]]$Case = @('all'),
+    [ValidateRange(1, 50)]
+    [int]$Rounds = 2,
+    [string]$Save = 'save000',
+    [switch]$OpenGL,
+    [switch]$WhatIf,
+    [string]$Root = 'D:\WartalesTest'
 )
-. (Join-Path $PSScriptRoot 'common.ps1')
-function Dump([string]$i) { (& $script:c cmd -Inst $i -Line dump | Select-Object -Last 1) | ConvertFrom-Json }
-function Errors {
-    $run = Get-Content 'D:\WartalesTest\runs\current.txt'
-    foreach ($i in 'A', 'B') {
-        "--$i"
-        Get-Content "$run\$i\wartales-mp\shim.log" |
-            Select-String -CaseSensitive 'Null access|threw|Uncaught|harness: error' |
-            Where-Object { $_.Line -notmatch 'tips: patched' } |
-            Select-Object -Last 5 | ForEach-Object { $_.Line }
+
+$ErrorActionPreference = 'Stop'
+
+# Capture before dot-sourcing release.ps1, whose param() overwrites $Case.
+$requestedCases = @($Case | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
+if ($requestedCases -contains 'all') {
+    $requestedCases = @('chest', 'rats', 'confession', 'reload', 'reconnect')
+}
+$requestedRounds = $Rounds
+
+. (Join-Path $PSScriptRoot 'release.ps1') -Save $Save -OpenGL:$OpenGL -WhatIf:$WhatIf -Root $Root
+$script:TmpDir = "D:\TMP\temp\wmp-regress-$PID"
+
+# --- Pure / testable helpers ---
+
+function Get-ChestCount($Dump, [string]$Kind) {
+    if (-not $Dump) { return 0 }
+    return Get-InvCount ([pscustomobject]@{ inv = $Dump.chestItems }) $Kind
+}
+
+function Get-ChestIndex($Dump, [string]$Kind) {
+    if (-not $Dump) { return -1 }
+    return Get-InvIndex ([pscustomobject]@{ inv = $Dump.chestItems }) $Kind
+}
+
+function Get-LootSignature([string]$Loot) {
+    if (-not $Loot) { return '' }
+    $items = [System.Collections.Generic.List[string]]::new()
+    foreach ($m in [regex]::Matches($Loot, '\{([^{}]*)\}')) {
+        $body = $m.Groups[1].Value
+        if ($body -match '\bk\s*:\s*([^,\s}]+)') {
+            $k = $Matches[1]
+            $cnt = if ($body -match '\bcount\s*:\s*(\d+)') { [int]$Matches[1] } else { 1 }
+            $items.Add("${k}=${cnt}")
+        }
+    }
+    if ($items.Count -eq 0) { return '' }
+    $items.Sort([StringComparer]::Ordinal)
+    return ($items -join ';')
+}
+
+# --- Regression Cases ---
+
+$script:RegressCases = [ordered]@{
+    'chest' = {
+        With-SaveBackup {
+            Seed-Save $Save
+            $null = Start-CoopSession $Save
+            Wait-Inst 'A' '$null -ne $s.chestItems' 60
+            Wait-Inst 'B' '$null -ne $s.chestItems' 60
+
+            $aShimOff = Get-LogCount 'A' 'shim.log'
+            $bShimOff = Get-LogCount 'B' 'shim.log'
+            $sa0 = Get-Dump 'A'; $sb0 = Get-Dump 'B'
+            $aBase = if ($WhatIf) { 0 } else { Get-InvCount $sa0 'IronOre' }
+            $bBase = if ($WhatIf) { 0 } else { Get-InvCount $sb0 'IronOre' }
+            $cBase = if ($WhatIf) { 0 } else { Get-ChestCount $sa0 'IronOre' }
+
+            [void](Invoke-Cmd 'B' 'console item IronOre 5')
+            if ($WhatIf) {
+                Write-Host "[WhatIf] wait B inv IronOre == $($bBase + 5)"
+            } else {
+                $deadline = (Get-Date).AddSeconds(15)
+                while ((Get-Date) -lt $deadline -and (Get-InvCount (Get-Dump 'B') 'IronOre') -ne ($bBase + 5)) {
+                    Start-Sleep -Seconds 1
+                }
+                $bSeeded = Get-InvCount (Get-Dump 'B') 'IronOre'
+                Assert-True ($bSeeded -eq ($bBase + 5)) "chest: B seeded 5 IronOre (expected $($bBase + 5), got $bSeeded)"
+            }
+
+            $idxB = if ($WhatIf) { 0 } else { Get-InvIndex (Get-Dump 'B') 'IronOre' }
+            Assert-True ($idxB -ge 0) 'chest: B IronOre slot found'
+            $ack = Invoke-Cmd 'B' "put $idxB 3"
+            Assert-True ($ack -match '^ok\b') "chest: B put returned ok (got '$ack')"
+            if ($WhatIf) {
+                Write-Host "[WhatIf] wait A & B chestItems IronOre == $($cBase + 3) and B inv IronOre == $($bBase + 2)"
+            } else {
+                $deadline = (Get-Date).AddSeconds(15)
+                do {
+                    $sa = Get-Dump 'A'; $sb = Get-Dump 'B'
+                    $ok = ((Get-ChestCount $sa 'IronOre') -eq ($cBase + 3)) -and
+                          ((Get-ChestCount $sb 'IronOre') -eq ($cBase + 3)) -and
+                          ((Get-InvCount $sb 'IronOre') -eq ($bBase + 2))
+                    if (-not $ok) { Start-Sleep -Seconds 1 }
+                } while (-not $ok -and (Get-Date) -lt $deadline)
+                Assert-True ((Get-ChestCount $sa 'IronOre') -eq ($cBase + 3) -and (Get-ChestCount $sb 'IronOre') -eq ($cBase + 3)) `
+                    "chest: A & B chestItems gained 3 IronOre (expected $($cBase + 3), A=$(Get-ChestCount $sa 'IronOre'), B=$(Get-ChestCount $sb 'IronOre'))"
+                Assert-True ((Get-InvCount $sb 'IronOre') -eq ($bBase + 2)) `
+                    "chest: B inv lost 3 IronOre (expected $($bBase + 2), got $(Get-InvCount $sb 'IronOre'))"
+            }
+
+            $idxC = if ($WhatIf) { 0 } else { Get-ChestIndex (Get-Dump 'A') 'IronOre' }
+            Assert-True ($idxC -ge 0) 'chest: A chest IronOre slot found'
+            $ack = Invoke-Cmd 'A' "take $idxC 3"
+            Assert-True ($ack -match '^ok\b') "chest: A take returned ok (got '$ack')"
+            if ($WhatIf) {
+                Write-Host "[WhatIf] wait A inv IronOre == $($aBase + 3) and A & B chestItems IronOre == $cBase"
+            } else {
+                $deadline = (Get-Date).AddSeconds(15)
+                do {
+                    $sa = Get-Dump 'A'; $sb = Get-Dump 'B'
+                    $ok = ((Get-InvCount $sa 'IronOre') -eq ($aBase + 3)) -and
+                          ((Get-ChestCount $sa 'IronOre') -eq $cBase) -and
+                          ((Get-ChestCount $sb 'IronOre') -eq $cBase)
+                    if (-not $ok) { Start-Sleep -Seconds 1 }
+                } while (-not $ok -and (Get-Date) -lt $deadline)
+                Assert-True ((Get-InvCount $sa 'IronOre') -eq ($aBase + 3)) `
+                    "chest: A inv gained 3 IronOre (expected $($aBase + 3), got $(Get-InvCount $sa 'IronOre'))"
+                Assert-True ((Get-ChestCount $sa 'IronOre') -eq $cBase -and (Get-ChestCount $sb 'IronOre') -eq $cBase) `
+                    "chest: A & B chestItems returned to $cBase (A=$(Get-ChestCount $sa 'IronOre'), B=$(Get-ChestCount $sb 'IronOre'))"
+            }
+
+            $bDelta = (Get-LogLines 'B' 'shim.log' $bShimOff) -join "`n"
+            $aDelta = (Get-LogLines 'A' 'shim.log' $aShimOff) -join "`n"
+            Assert-True ($bDelta -match 'mp: invOp op=5') 'chest: B shim.log has mp: invOp op=5'
+            Assert-True ($aDelta -match 'mp: invOp op=5') 'chest: A shim.log has mp: invOp op=5'
+            Assert-True ($aDelta -match 'mp: invNetAdd.*count=3') 'chest: A shim.log has mp: invNetAdd count=3'
+        }
+    }
+
+    'rats' = {
+        With-SaveBackup {
+            Seed-Save $Save
+            $null = Start-CoopSession $Save
+            $aShimOff = Get-LogCount 'A' 'shim.log'
+            $hostMe = if ($WhatIf) { 'X1' } else { [string](Get-Dump 'A').me }
+
+            [void](Invoke-Cmd 'A' 'console battle b RatInvasion')
+            Wait-Inst 'A' '$s.mode -eq "battle.Battle" -and -not $s.isLoading' 90
+            Wait-Inst 'B' '$s.mode -eq "battle.Battle" -and -not $s.isLoading' 90
+
+            $round = 0
+            if ($WhatIf) {
+                Write-Host "[WhatIf] battle loop: dismiss tutorial, endturn by owner until round >= $requestedRounds"
+                $round = $requestedRounds
+            } else {
+                $first = ''; $seenOther = $false
+                for ($k = 0; $k -lt 120 -and $round -lt $requestedRounds; $k++) {
+                    foreach ($i in 'A', 'B') { [void](Invoke-Cmd $i 'tutorial' -AllowFail) }
+                    $j = Get-Dump 'A'
+                    Assert-True ($j.mode -eq 'battle.Battle') "rats: left battle.Battle early (mode='$($j.mode)')"
+                    $cu = $j.battle.currentUnit
+                    if ($cu) {
+                        $unitKey = "$($cu.owner):$($cu.name)"
+                        if (-not $first) {
+                            $first = $unitKey
+                        } elseif ($unitKey -ne $first) {
+                            $seenOther = $true
+                        } elseif ($seenOther) {
+                            $round++
+                            $seenOther = $false
+                        }
+                        if ($round -lt $requestedRounds) {
+                            $who = if ($cu.owner -eq $hostMe -or $cu.owner -like 'X1*') { 'A' } else { 'B' }
+                            [void](Invoke-Cmd $who 'endturn' -AllowFail)
+                        }
+                    }
+                    if ($round -lt $requestedRounds) { Start-Sleep -Seconds 5 }
+                }
+            }
+            Assert-True ($round -ge $requestedRounds) "rats: completed $requestedRounds rounds (got $round)"
+
+            $foes = @()
+            foreach ($ln in (Get-LogLines 'A' 'shim.log' $aShimOff)) {
+                if ($ln -match 'There are (\d+)v(\d+) units') { $foes += [int]$Matches[2] }
+            }
+            $maxFoes = if ($foes.Count -gt 0) { ($foes | Measure-Object -Maximum).Maximum } else { 0 }
+            Assert-True ($foes.Count -ge 2) "rats: A shim.log has >=2 'There are AvB units' lines (got $($foes.Count))"
+            Assert-True ($foes.Count -ge 2 -and $maxFoes -gt $foes[0]) `
+                "rats: summons increased foe count (initial=$($foes[0]), max=$maxFoes)"
+
+            [void](Invoke-Cmd 'A' 'console win')
+            Wait-Inst 'A' '([string]$s.gwins -match "ui\.win\.Debrief") -and ($null -ne $s.loot) -and -not $s.isLoading' 90
+            Wait-Inst 'B' '([string]$s.gwins -match "ui\.win\.Debrief") -and ($null -ne $s.loot) -and -not $s.isLoading' 90
+
+            $sa = Get-Dump 'A'; $sb = Get-Dump 'B'
+            $sigA = if ($WhatIf) { 'DRY=1' } else { Get-LootSignature ([string]$sa.loot) }
+            $sigB = if ($WhatIf) { 'DRY=1' } else { Get-LootSignature ([string]$sb.loot) }
+            Assert-True ([bool]$sigA) "rats: debrief loot non-empty (raw='$($sa.loot)')"
+            Assert-True ($sigA -ceq $sigB) "rats: A & B debrief loot identical (A='$sigA', B='$sigB')"
+
+            $ackA = Invoke-Cmd 'A' 'debriefclose' -AllowFail
+            Sleep-Step 1
+            [void](Invoke-Cmd 'A' 'confirm' -AllowFail)
+            $ackB = Invoke-Cmd 'B' 'debriefclose' -AllowFail
+            Sleep-Step 1
+            foreach ($i in 'A', 'B') { [void](Invoke-Cmd $i 'confirm' -AllowFail) }
+            Assert-True (($ackA -match '^ok\b') -or ($ackB -match '^ok\b')) `
+                "rats: debriefclose succeeded on A ('$ackA') or B ('$ackB')"
+            if (-not $WhatIf) {
+                $deadline = (Get-Date).AddSeconds(10)
+                while ((Get-Date) -lt $deadline) {
+                    $da = Get-Dump 'A'; $db = Get-Dump 'B'
+                    if ($da.mode -eq 'world.World' -and $db.mode -eq 'world.World') { break }
+                    foreach ($pair in @(@('A', $da), @('B', $db))) {
+                        $wins = "$([string]$pair[1].gwins),$([string]$pair[1].mwins)"
+                        if ($wins -match 'ui\.win\.Confirm') { [void](Invoke-Cmd $pair[0] 'confirm' -AllowFail) }
+                    }
+                    Start-Sleep -Seconds 1
+                }
+            }
+            Wait-Inst 'A' '$s.mode -eq "world.World" -and -not $s.isLoading -and ([string]$s.gwins -notmatch "ui\.win\.Debrief")' 60
+            Wait-Inst 'B' '$s.mode -eq "world.World" -and -not $s.isLoading -and ([string]$s.gwins -notmatch "ui\.win\.Debrief")' 60
+        }
+    }
+
+    'confession' = {
+        With-SaveBackup {
+            Seed-Save $Save
+            $null = Start-CoopSession $Save
+            [void](Invoke-Cmd 'A' 'camp')
+            Wait-Inst 'A' '$s.mode -eq "world.camp.CampMode" -and -not $s.isLoading' 60
+            Wait-Inst 'B' '$s.mode -eq "world.camp.CampMode" -and -not $s.isLoading' 60
+            foreach ($i in 'A', 'B') { [void](Invoke-Cmd $i 'tutorial' -AllowFail) }
+
+            $confTriggered = ''
+            if ($WhatIf) {
+                Write-Host '[WhatIf] try console confession (ConfessionHate, ConfessionFriendlyFire, ConfessionRandom1, ConfessionLevelUp) + talk until ok'
+                $confTriggered = 'ConfessionHate'
+            } else {
+                foreach ($id in 'ConfessionHate', 'ConfessionFriendlyFire', 'ConfessionRandom1', 'ConfessionLevelUp') {
+                    [void](Invoke-Cmd 'A' "console confession $id" -AllowFail)
+                    Start-Sleep -Seconds 2
+                    $ack = Invoke-Cmd 'A' 'talk' -AllowFail
+                    if ($ack -match '^ok\b') {
+                        $confTriggered = $id
+                        break
+                    }
+                }
+            }
+            Assert-True ([bool]$confTriggered) 'confession: triggered one of ConfessionHate/ConfessionFriendlyFire/ConfessionRandom1/ConfessionLevelUp'
+            Wait-Inst 'A' '$s.mode -eq "world.Confession" -and -not $s.isLoading' 60
+            Wait-Inst 'B' '$s.mode -eq "world.Confession" -and -not $s.isLoading' 60
+
+            $saved = Save-CurrentDat 'A'
+            Assert-True ([bool]$saved -and $saved -match '\.dat$') "confession: saved .dat found (got '$saved')"
+            Stop-Started
+
+            # Start-CoopSession does not call Seed-Save, so A\save\$saved is preserved for cold reload.
+            $null = Start-CoopSession ($saved -replace '\.dat$', '')
+            Wait-Inst 'A' '$s.mode -eq "world.camp.CampMode" -and -not $s.isLoading' 60
+            Wait-Inst 'B' '$s.mode -eq "world.camp.CampMode" -and -not $s.isLoading -and $s.connectedToHost' 60
+        }
+    }
+
+    'reload' = {
+        With-SaveBackup {
+            Seed-Save $Save
+            $null = Start-CoopSession $Save
+            $aJoinBefore = @((Get-LogLines 'A' 'shim.log') | Where-Object { $_ -match '> Join' }).Count
+            $bShimOff = Get-LogCount 'B' 'shim.log'
+
+            [void](Invoke-Cmd 'A' "host $Save")
+            # Let the old Game tear down so Wait-Inst does not match stale pre-reload state.json.
+            Sleep-Step 20
+            Wait-Inst 'A' '$s.game -and $s.hasGameplayStarted' 180
+            Sleep-Step 5
+            [void](Invoke-Cmd 'A' 'welcome' -AllowFail)
+            Wait-Inst 'A' '$s.game -and $s.hasGameplayStarted -and -not $s.isLoading' 120
+            Wait-Inst 'B' '$s.game -and $s.hasGameplayStarted -and $s.connectedToHost -and -not $s.isLoading' 120
+
+            $bDelta = (Get-LogLines 'B' 'shim.log' $bShimOff) -join "`n"
+            Assert-True ($bDelta -match 'mp: reload: connecting to the server id this game joined by') `
+                'reload: B shim.log recorded reload_route message'
+            $aJoinAfter = @((Get-LogLines 'A' 'shim.log') | Where-Object { $_ -match '> Join' }).Count
+            Assert-True ($aJoinAfter -gt $aJoinBefore) "reload: A '> Join' count increased ($aJoinBefore -> $aJoinAfter)"
+        }
+    }
+
+    'reconnect' = {
+        With-SaveBackup {
+            Seed-Save $Save
+            $null = Start-CoopSession $Save
+            $bShimOff = Get-LogCount 'B' 'shim.log'
+            $aMpOff = Get-LogCount 'A' 'wartales-mp.log'
+
+            Freeze-Inst 'B'
+            try {
+                Sleep-Step 135
+            } finally {
+                Thaw-Inst 'B'
+            }
+
+            if ($WhatIf) {
+                Write-Host '[WhatIf] poll up to 150s for B shim.log "mp: reconnect: connection to the host lost, rejoining"'
+            } else {
+                $deadline = (Get-Date).AddSeconds(150)
+                $sawLost = $false
+                while ((Get-Date) -lt $deadline) {
+                    if (((Get-LogLines 'B' 'shim.log' $bShimOff) -join "`n") -match 'mp: reconnect: connection to the host lost, rejoining') {
+                        $sawLost = $true
+                        break
+                    }
+                    Start-Sleep -Seconds 3
+                }
+                Assert-True $sawLost 'reconnect: B shim.log recorded "mp: reconnect: connection to the host lost, rejoining"'
+            }
+
+            Wait-Inst 'B' '$s.game -and $s.hasGameplayStarted -and $s.connectedToHost -and -not $s.isLoading' 150
+
+            $aNewLines = @(Get-LogLines 'A' 'wartales-mp.log' $aMpOff)
+            $goneIdx = -1; $connIdx = -1
+            for ($idx = 0; $idx -lt $aNewLines.Count; $idx++) {
+                if ($goneIdx -lt 0 -and $aNewLines[$idx] -match 'relay: client cid \d+ gone') {
+                    $goneIdx = $idx
+                } elseif ($goneIdx -ge 0 -and $aNewLines[$idx] -match 'relay: client connected \(cid \d+') {
+                    $connIdx = $idx
+                    break
+                }
+            }
+            Assert-True ($goneIdx -ge 0) 'reconnect: A wartales-mp.log recorded "relay: client cid <n> gone"'
+            Assert-True ($connIdx -gt $goneIdx) 'reconnect: A wartales-mp.log recorded "relay: client connected (cid <n>)" after gone'
+        }
     }
 }
-switch ($Case) {
-    'chest' {
-        T B 'put 1 3'; Start-Sleep 3
-        foreach ($i in 'A', 'B') { $j = Dump $i; "$i inv=$($j.inv)"; "$i chest=$($j.chestItems)" }
-        T A 'take 0 3'; Start-Sleep 3
-        foreach ($i in 'A', 'B') { $j = Dump $i; "$i inv=$($j.inv)"; "$i chest=$($j.chestItems)" }
-        $run = Get-Content 'D:\WartalesTest\runs\current.txt'
-        foreach ($i in 'A', 'B') {
-            "--$i"; Get-Content "$run\$i\wartales-mp\shim.log" | Select-String 'mp: inv(Op|NetAdd)' | Select-Object -Last 3 | ForEach-Object { $_.Line }
+
+# --- Main runner (skipped when dot-sourced) ---
+
+if ($MyInvocation.InvocationName -ne '.') {
+    if ($WhatIf) {
+        Write-Host "[WhatIf] skip startup guard (Root=$Root, OpenGL=$($OpenGL.IsPresent))"
+    } else {
+        $absRoot = [IO.Path]::GetFullPath($Root, $PWD.ProviderPath)
+        if ($absRoot -match '\\steamapps\\') { throw "Refusing Steam install root: $absRoot" }
+        if (-not (Test-Path -LiteralPath (Join-Path $absRoot 'A\.wartales-harness'))) {
+            throw "$absRoot\A\.wartales-harness missing (run tools\harness\setup.ps1)"
         }
     }
-    'rats' {
-        T A 'console battle b RatInvasion'; Start-Sleep 30
-        $round = 0; $last = ''
-        for ($k = 0; $k -lt 120 -and $round -lt $Rounds; $k++) {
-            foreach ($i in 'A', 'B') { try { & $script:c cmd -Inst $i -Line tutorial | Out-Null } catch {} }
-            $j = Dump A
-            if ($j.mode -ne 'battle.Battle') { "left the battle: $($j.mode)"; break }
-            $cu = $j.battle.currentUnit
-            if ($cu) {
-                # the first player unit again: a round has passed
-                if ($k -gt 0 -and $cu.name -eq $first -and $last -ne $cu.name) { $round++ }
-                if (-not $first) { $first = $cu.name }
-                $last = $cu.name
-                $who = if ($cu.owner -like 'X1*') { 'A' } else { 'B' }
-                try { & $script:c cmd -Inst $who -Line endturn | Out-Null } catch {}
-            } else { $last = '' }
-            Start-Sleep 5
+
+    $results = [System.Collections.Generic.List[object]]::new()
+    try {
+        foreach ($c in $requestedCases) {
+            Write-Host "=== Case: $c ==="
+            $script:StartedInsts.Clear()
+            $script:FrozenInsts.Clear()
+            $script:CaseRuns.Clear()
+            $script:CaseInsts.Clear()
+            $status = if ($WhatIf) { 'DRY-RUN' } else { 'PASS' }
+            $detail = if ($WhatIf) { 'dry-run' } else { 'ok' }
+            try {
+                $ret = & $script:RegressCases[$c]
+                if ($ret -is [hashtable] -and $ret.Status) {
+                    $status = $ret.Status
+                    $detail = $ret.Detail
+                }
+            } catch {
+                $status = 'FAIL'
+                $detail = $_.Exception.Message
+            } finally {
+                Stop-Started
+            }
+            if ($WhatIf) {
+                Write-Host "[WhatIf] Test-LogScan ($c): shim.log + wartales-mp.log + wartales-mp.log.1"
+            } elseif ($status -ne 'SKIP' -and $script:CaseRuns.Count -gt 0 -and $script:CaseInsts.Count -gt 0) {
+                $hits = @(Test-LogScan @($script:CaseRuns) @($script:CaseInsts))
+                if ($hits.Count -gt 0) {
+                    $hitMsg = "log errors ($($hits.Count)): " + (($hits | Select-Object -First 3) -join ' ; ')
+                    $status = 'FAIL'
+                    $detail = if ($detail -and $detail -ne 'ok') { "$detail | $hitMsg" } else { $hitMsg }
+                }
+            }
+            $results.Add([pscustomobject]@{ Case = $c; Status = $status; Detail = $detail })
         }
-        $run = Get-Content 'D:\WartalesTest\runs\current.txt'
-        Get-Content "$run\A\wartales-mp\shim.log" | Select-String 'There are \d+v\d+ units' | ForEach-Object { $_.Line }
-        T A 'console win'; Start-Sleep 25
-        foreach ($i in 'A', 'B') { $j = Dump $i; "$i mode=$($j.mode) loot=$($j.loot)" }
-        T A 'snap rats-debrief-host'; T B 'snap rats-debrief-guest'
-        Errors
-    }
-    'confession' {
-        T A 'camp'; Start-Sleep 25
-        foreach ($i in 'A', 'B') { try { & $script:c cmd -Inst $i -Line tutorial | Out-Null } catch {} }
-        # the console's generation fails for many ids (cooldowns, conditions):
-        # try until one is pending
-        $ok = $false
-        foreach ($id in 'ConfessionHate', 'ConfessionFriendlyFire', 'ConfessionRandom1', 'ConfessionLevelUp') {
-            T A "console confession $id" | Out-Null; Start-Sleep 2
-            try { & $script:c cmd -Inst A -Line talk | Out-Null; "talk: $id"; $ok = $true; break } catch {}
+    } finally {
+        if (-not $WhatIf -and (Test-Path -LiteralPath $script:TmpDir) -and
+            -not (Get-ChildItem -LiteralPath $script:TmpDir -Filter 'save-bak-*')) {
+            Remove-DirSafe $script:TmpDir 'D:\TMP\temp'
         }
-        if (-not $ok) { 'no confession could be generated'; return }
-        Start-Sleep 8
-        foreach ($i in 'A', 'B') { $j = Dump $i; "$i mode=$($j.mode)" }
-        T A 'console save'; Start-Sleep 8
-        Copy-Item D:\WartalesTest\A\save\save006.dat D:\WartalesTest\fixtures\coop-save006-confession.dat -Force
-        & $script:c stop | Select-Object -Last 1
-        & (Join-Path $PSScriptRoot 'up.ps1') | Select-Object -Last 1
-        Start-Sleep 10
-        foreach ($i in 'A', 'B') { $j = Dump $i; "$i mode=$($j.mode) loading=$($j.isLoading) connected=$($j.connectedToHost)" }
-        Errors
     }
-    'reload' {
-        T A 'host save006'; Start-Sleep 20
-        & $script:c wait -Inst A -Until '$s.game -and $s.hasGameplayStarted' -TimeoutSec 180 | Select-Object -Last 1
-        Start-Sleep 10; T A 'welcome'; Start-Sleep 10
-        & $script:c wait -Inst B -Until '$s.game -and $s.hasGameplayStarted -and $s.connectedToHost -and -not $s.isLoading' -TimeoutSec 120 | Select-Object -Last 1
-        $run = Get-Content 'D:\WartalesTest\runs\current.txt'
-        Get-Content "$run\B\wartales-mp\shim.log" | Select-String 'game: mp: reload' | Select-Object -Last 1 | ForEach-Object { $_.Line }
-        Get-Content "$run\A\wartales-mp\shim.log" | Select-String '> Join' | Select-Object -Last 2 | ForEach-Object { $_.Line }
-        Errors
+
+    Write-Host ''
+    $wCase = [Math]::Max(4, ($results | ForEach-Object { $_.Case.Length } | Measure-Object -Maximum).Maximum)
+    $wStat = [Math]::Max(7, ($results | ForEach-Object { $_.Status.Length } | Measure-Object -Maximum).Maximum)
+    $fmt = "{0,-$wCase}  {1,-$wStat}  {2}"
+    Write-Host ($fmt -f 'Case', 'Status', 'Detail')
+    Write-Host ($fmt -f ('-' * $wCase), ('-' * $wStat), ('-' * 6))
+    foreach ($r in $results) {
+        Write-Host ($fmt -f $r.Case, $r.Status, $r.Detail)
     }
-    'reconnect' {
-        $run = Get-Content 'D:\WartalesTest\runs\current.txt'
-        $log = "$run\B\wartales-mp\shim.log"
-        $before = @(Select-String -LiteralPath $log -Pattern 'mp: reconnect: connection to the host lost').Count
-        & $script:c freeze -Inst B; Start-Sleep 135; & $script:c thaw -Inst B
-        # connectedToHost stays true until B notices the drop: wait for the log line first
-        for ($k = 0; $k -lt 50 -and @(Select-String -LiteralPath $log -Pattern 'mp: reconnect: connection to the host lost').Count -le $before; $k++) { Start-Sleep 3 }
-        & $script:c wait -Inst B -Until '$s.game -and $s.hasGameplayStarted -and $s.connectedToHost -and -not $s.isLoading' -TimeoutSec 150 | Select-Object -Last 1
-        Get-Content $log | Select-String 'game: mp: reconnect' | Select-Object -Last 1 | ForEach-Object { $_.Line }
-        Get-Content "$run\A\wartales-mp\wartales-mp.log" | Select-String 'relay: client (cid \d+ gone|connected)' | Select-Object -Last 2 | ForEach-Object { $_.Line.Substring(0, [Math]::Min(120, $_.Line.Length)) }
-        Errors
-    }
+
+    if ($results | Where-Object { $_.Status -eq 'FAIL' }) { exit 1 }
+    exit 0
 }
