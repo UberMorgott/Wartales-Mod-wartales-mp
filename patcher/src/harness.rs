@@ -7170,7 +7170,15 @@ fn build(
     w.a.call(b, c.g.get_is_multi, &[g]);
     w.val(b);
     w.lit(code, ",\"isCoopGame\":");
+    w.a.op(Opcode::Bool {
+        dst: b,
+        value: ValBool(false),
+    });
+    // Game.get_isCoopGame reads state.players without a null check on state.
+    w.a.fld(gst, g, c.g.state);
+    w.a.if_null(gst, "icg_done");
     w.a.call(b, c.g.get_is_coop, &[g]);
+    w.a.label("icg_done");
     w.val(b);
     w.lit(code, ",\"playersReady\":");
     w.a.int(i, k0);
@@ -7206,11 +7214,18 @@ fn build(
     w.lit(code, "]");
     w.a.label("pos_end");
     w.lit(code, ",\"locked\":");
+    w.a.op(Opcode::Null { dst: list });
+    // Game.getPlayerLocked reads state.players and filters it without null checks.
+    w.a.fld(gst, g, c.g.state);
+    w.a.if_null(gst, "locked_q");
+    w.a.fld(proxy, gst, c.state_players);
+    w.a.if_null(proxy, "locked_q");
     w.a.op(Opcode::Bool {
         dst: b,
         value: ValBool(false),
     });
     w.a.call(list, c.get_locked, &[g, b]);
+    w.a.label("locked_q");
     w.obj_q(list);
     // the place's parked activity workers (element -> worker entry)
     w.lit(code, ",\"au\":");
@@ -7566,6 +7581,8 @@ fn build(
     w.lit(code, ",\"army\":[");
     w.a.fld(gst, g, c.g.state);
     w.a.if_null(gst, "army_end");
+    w.a.fld(proxy, gst, c.state_players);
+    w.a.if_null(proxy, "army_end");
     // GameState.getUnits: every player's allUnits (a client's `army` can be empty)
     w.a.op(Opcode::Null { dst: rf });
     w.a.call(list, c.get_units, &[gst, rf]);
@@ -8540,6 +8557,8 @@ mod tests {
             p.create_troop,
             p.g.get_is_multi,
             p.g.get_is_coop,
+            p.get_locked,
+            p.get_units,
             p.upg.unit_there,
             p.upg.ping,
             p.upg.try_click,
@@ -8551,6 +8570,65 @@ mod tests {
                 .ops
                 .iter()
                 .any(|op| crate::diag::call_of(op).is_some_and(|(f, _)| f == fun)));
+        }
+        // Every dump call that reads Game.state.players without a null check must be
+        // skipped when Game.state (and, where dereferenced, state.players) is null.
+        let guarded_by_field = |site: usize, obj_t: RefType, fld: RefField| -> bool {
+            let start = site.saturating_sub(10);
+            tick.ops[start..site].iter().enumerate().any(|(rel, op)| {
+                let Opcode::Field { dst, obj, field } = *op else {
+                    return false;
+                };
+                if field != fld || tick.regs[obj.0 as usize] != obj_t {
+                    return false;
+                }
+                let fld_idx = start + rel;
+                tick.ops[fld_idx + 1..site]
+                    .iter()
+                    .enumerate()
+                    .any(|(jrel, jop)| match *jop {
+                        Opcode::JNull { reg, offset } if reg == dst => {
+                            let jidx = fld_idx + 1 + jrel;
+                            (jidx as isize + 1 + offset as isize) > site as isize
+                        }
+                        _ => false,
+                    })
+            })
+        };
+        for (fun, expected_calls, need_players) in [
+            (p.g.get_is_coop, Some(1), false),
+            (p.get_locked, Some(1), true),
+            (p.get_units, None, true),
+        ] {
+            let sites: Vec<usize> = tick
+                .ops
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, op)| {
+                    crate::diag::call_of(op)
+                        .filter(|&(f, _)| f == fun)
+                        .map(|_| idx)
+                })
+                .collect();
+            if let Some(n) = expected_calls {
+                assert_eq!(sites.len(), n, "expected {n} call(s) to fn@{}", fun.0);
+            } else {
+                assert!(!sites.is_empty(), "expected call to fn@{}", fun.0);
+            }
+            // The last call is in the dump verb at the end of harnessTick.
+            let site = *sites.last().unwrap();
+            assert!(
+                guarded_by_field(site, p.game_t, p.g.state),
+                "fn@{} at op {site} missing Game.state null guard",
+                fun.0
+            );
+            if need_players {
+                assert!(
+                    guarded_by_field(site, p.state_t, p.state_players),
+                    "fn@{} at op {site} missing GameState.players null guard",
+                    fun.0
+                );
+            }
         }
         let can_use_sites: Vec<usize> = tick
             .ops
