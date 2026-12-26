@@ -92,6 +92,15 @@
 //      - mpAllInvTick: a dragged stand-in released off any slot (no slot got
 //        the release; left mouse up) is dropped.
 //      - Slot.drop (op 0): refused while the stand-in is held (safety net).
+//   K. An item added to a player's inventory is a netAddItem RPC to its owner; the
+//      giver has already removed it. If the owner drops before answering, nobody
+//      has it (hxbit never runs the pending result callback). The host now also
+//      adds it to its own copy of that inventory when it sends the RPC
+//      (`netAddItem`) or forwards a guest's (`networkRPC`): `mpAllInvKeep`. That
+//      copy is what is saved and what the owner gets back on rejoin. It is never
+//      a second item: the add sets no sync bit (as in hxbit's own property sync,
+//      the object has no __host meanwhile), so the owner never receives it, and
+//      the owner's next content sync replaces the whole copy.
 // All players need this build: an unpatched owner refuses the forwarded calls
 // (a give would then lose the item on the giver's side).
 //
@@ -472,6 +481,154 @@ fn api_apply(code: &mut Bytecode, p: &ApiPlan) {
     eprintln!(
         "patched all inventories fn@{} op {}: MoveTo on an owned inventory without authority is sent to its owner as is",
         f.findex.0, p.at
+    );
+}
+
+// ---------- K: the host keeps an item its owner has not confirmed ----------
+
+struct KeepPlan {
+    /// `(function, op, "runs here too" flag, [inventory, item, count])`: after the RPC went to the
+    /// owner's client, the jump on "the host itself is the owner".
+    sites: [(usize, usize, Reg, [Reg; 3]); 2],
+    /// `netAddItem__impl(inv, item, count) -> Bool`
+    add: RefFun,
+    host: (RefField, RefType),
+    inv_t: RefType,
+    item_t: RefType,
+}
+
+fn keep_plan(code: &Bytecode) -> Result<KeepPlan> {
+    let inv_t = obj_type(code, "st.Inventory")?;
+    let allow = proto(code, inv_t, "networkAllow")?;
+    let add = method(code, inv_t, "netAddItem__impl")?.findex;
+    let at = sig(code, add)?;
+    let host = field(code, inv_t, "__host")?;
+    let [_, item_t, n_t] = at.args[..] else {
+        bail!("netAddItem__impl: {} arguments (want 3)", at.args.len());
+    };
+    if !matches!(code.types[n_t.0], Type::I32) || !matches!(code.types[at.ret.0], Type::Bool) {
+        bail!("netAddItem__impl: signature changed");
+    }
+    let site = |name: &str| -> Result<(usize, usize, Reg, [Reg; 3])> {
+        let fi = fun_index(code, proto(code, inv_t, name)?)?;
+        let f = &code.functions[fi];
+        let calls: Vec<(usize, [Reg; 3])> = f
+            .ops
+            .iter()
+            .enumerate()
+            .filter_map(|(i, o)| match o {
+                Opcode::Call3 {
+                    fun,
+                    arg0,
+                    arg1,
+                    arg2,
+                    ..
+                } if *fun == add => Some((i, [*arg0, *arg1, *arg2])),
+                _ => None,
+            })
+            .collect();
+        let [(call, args)] = calls[..] else {
+            bail!("{name}: {} netAddItem__impl calls (want 1)", calls.len());
+        };
+        let (at, own) = (0..call)
+            .rev()
+            .find_map(|i| match f.ops[i] {
+                Opcode::Call4 { fun, dst, .. } if fun == allow => Some((i + 1, dst)),
+                _ => None,
+            })
+            .with_context(|| format!("{name}: no networkAllow before the call"))?;
+        match f.ops[at] {
+            Opcode::JTrue { cond, .. } | Opcode::JFalse { cond, .. } if cond == own => {}
+            _ => bail!("{name}: no owner test before the call"),
+        }
+        if matches!(f.ops[at + 1], Opcode::Call3 { fun, .. } if fun != add) {
+            bail!("already applied");
+        }
+        Ok((fi, at, own, args))
+    };
+    Ok(KeepPlan {
+        sites: [site("netAddItem")?, site("networkRPC")?],
+        add,
+        host,
+        inv_t,
+        item_t,
+    })
+}
+
+/// `keep(inv, item, n)`: `netAddItem__impl` on this machine's copy, without a sync bit.
+fn add_keep(code: &mut Bytecode, p: &KeepPlan, u: &UiPlan) -> Result<RefFun> {
+    let report = find_named(code, "mpAllInvReport").context("mpAllInvReport not found")?;
+    let args = vec![p.inv_t, p.item_t, u.i32_t];
+    let mut r = Regs(args.clone());
+    let (exc, v, host, none, b) = (
+        r.r(u.dyn_t),
+        r.r(u.void_t),
+        r.r(p.host.1),
+        r.r(p.host.1),
+        r.r(u.bool_t),
+    );
+    let set = |src| Opcode::SetField {
+        obj: Reg(0),
+        field: p.host.0,
+        src,
+    };
+    let mut a = Asm::new();
+    a.op(Opcode::Field {
+        dst: host,
+        obj: Reg(0),
+        field: p.host.0,
+    });
+    a.op(Opcode::Null { dst: none });
+    open_trap(&mut a, exc);
+    a.op(set(none));
+    a.op(Opcode::Call3 {
+        dst: b,
+        fun: p.add,
+        arg0: Reg(0),
+        arg1: Reg(1),
+        arg2: Reg(2),
+    });
+    a.op(Opcode::EndTrap { exc });
+    a.op(set(host));
+    a.op(Opcode::Ret { ret: v });
+    a.label("catch");
+    a.op(set(host));
+    a.op(Opcode::Call1 {
+        dst: v,
+        fun: report,
+        arg0: exc,
+    });
+    a.op(Opcode::Ret { ret: v });
+    let keep = push_fn(code, args, u.void_t, r.0, a.finish(), u.dbg_file)?;
+    name_fn(code, keep, "mpAllInvKeep");
+    Ok(keep)
+}
+
+fn keep_apply(code: &mut Bytecode, p: &KeepPlan, u: &UiPlan, keep: RefFun) {
+    for (fi, at, own, [arg0, arg1, arg2]) in p.sites {
+        let f = &mut code.functions[fi];
+        let dst = new_reg(f, u.void_t);
+        insert_ops(
+            f,
+            at,
+            vec![
+                Opcode::JTrue {
+                    cond: own,
+                    offset: 1,
+                },
+                Opcode::Call3 {
+                    dst,
+                    fun: keep,
+                    arg0,
+                    arg1,
+                    arg2,
+                },
+            ],
+        );
+    }
+    eprintln!(
+        "patched all inventories fn@{} fn@{}: the host keeps an item until its new owner confirms it",
+        code.functions[p.sites[0].0].findex.0, code.functions[p.sites[1].0].findex.0
     );
 }
 
@@ -4736,18 +4893,20 @@ fn gate(code: &mut Bytecode, p: &UiPlan, fi: usize, foreign: RefFun, ret_t: RefT
     insert_ops(f, 0, ops);
 }
 
-/// All three parts, or none (each needs the others: without N a give loses
+/// All four parts, or none (each needs the others: without N a give loses
 /// the item, without S a take loses it, without U nothing uses them).
 pub(crate) fn patch_all_inv(code: &mut Bytecode) {
     let np = net_plan(code);
     let sp = api_plan(code);
+    let kp = keep_plan(code);
     let up = ui_plan(code);
-    let (np, sp, up) = match (np, sp, up) {
-        (Ok(n), Ok(s), Ok(u)) => (n, s, u),
-        (n, s, u) => {
+    let (np, sp, kp, up) = match (np, sp, kp, up) {
+        (Ok(n), Ok(s), Ok(k), Ok(u)) => (n, s, k, u),
+        (n, s, k, u) => {
             for (what, e) in [
                 ("permission", n.err()),
                 ("slot api", s.err()),
+                ("keep", k.err()),
                 ("ui", u.err()),
             ] {
                 if let Some(e) = e {
@@ -4776,16 +4935,20 @@ pub(crate) fn patch_all_inv(code: &mut Bytecode) {
     .iter()
     .map(|&i| (i, code.functions[i].clone()))
     .collect();
-    if let Err(e) = ui_apply(code, &up) {
-        crate::skipped(format!("all inventories skipped: {e:#}"));
-        for (i, f) in before {
-            code.functions[i] = f;
+    let keep = match ui_apply(code, &up).and_then(|_| add_keep(code, &kp, &up)) {
+        Ok(k) => k,
+        Err(e) => {
+            crate::skipped(format!("all inventories skipped: {e:#}"));
+            for (i, f) in before {
+                code.functions[i] = f;
+            }
+            snap.restore(code);
+            return;
         }
-        snap.restore(code);
-        return;
-    }
+    };
     net_apply(code, &np);
     api_apply(code, &sp);
+    keep_apply(code, &kp, &up, keep);
 }
 
 #[cfg(test)]
@@ -4803,6 +4966,7 @@ mod tests {
         n: NetPlan,
         s: ApiPlan,
         u: UiPlan,
+        k: KeepPlan,
     }
 
     fn plans(code: &Bytecode) -> Plans {
@@ -4810,11 +4974,12 @@ mod tests {
             n: net_plan(code).expect("permission plan"),
             s: api_plan(code).expect("slot api plan"),
             u: ui_plan(code).expect("ui plan"),
+            k: keep_plan(code).expect("keep plan"),
         }
     }
 
-    /// Sites found; only the thirteen site functions change; window_drag's API_FNS
-    /// and this pass's 20 functions are appended, type-check and trap where
+    /// Sites found; only the fifteen site functions change; window_drag's API_FNS
+    /// and this pass's 21 functions are appended, type-check and trap where
     /// vanilla calls them; a second pass changes nothing. Verified on HL and SDL.
     #[test]
     fn patches_installed_game() {
@@ -4836,7 +5001,7 @@ mod tests {
             let back = read(&patched);
 
             let n = orig.functions.len();
-            assert_eq!(back.functions.len(), n + window_drag::API_FNS + 20);
+            assert_eq!(back.functions.len(), n + window_drag::API_FNS + 21);
             assert_eq!(back.types[..orig.types.len()], orig.types[..]);
             let u = &p.u;
             let sites = [
@@ -4853,6 +5018,8 @@ mod tests {
                 u.net_pick_fi,
                 u.click_fi,
                 u.slot_drop_fi,
+                p.k.sites[0].0,
+                p.k.sites[1].0,
                 // window_drag's API: its drag state goes with the game
                 crate::game_dispose_fi(&orig).unwrap(),
             ];
@@ -4879,6 +5046,14 @@ mod tests {
             assert_eq!(jump_targets(b, p.s.at + 3), [p.s.raw + 4]);
             check_types(&back, b, p.s.at..p.s.at + 4);
             check_flow(b);
+
+            // K: two ops after the RPC to the owner's client.
+            for (fi, at, ..) in p.k.sites {
+                let (a, b) = (&orig.functions[fi], &back.functions[fi]);
+                shifted(a, b, at, 2);
+                check_types(&back, b, at..at + 2);
+                check_flow(b);
+            }
 
             // U sites: gates, give, hover, tick at op 0; button before the bar's Ret.
             for (fi, k) in [
@@ -4948,12 +5123,13 @@ mod tests {
                 check_types(&back, f, 0..f.ops.len());
                 traps += traps_ok(f);
             }
-            assert_eq!(traps, 17 + 11); // window_drag's 17 + ours
+            assert_eq!(traps, 17 + 12); // window_drag's 17 + ours
 
             // Idempotent: every part refuses, the image stays as is.
             let mut again = read(&patched);
             assert!(net_plan(&again).is_err());
             assert!(api_plan(&again).is_err());
+            assert!(keep_plan(&again).is_err());
             assert!(ui_plan(&again).is_err());
             patch_all_inv(&mut again);
             assert!(write(&again) == patched);
@@ -4970,6 +5146,7 @@ mod tests {
         for (what, r) in [
             ("permission", net_plan(&code).err()),
             ("slot api", api_plan(&code).err()),
+            ("keep", keep_plan(&code).err()),
             ("ui", ui_plan(&code).err()),
         ] {
             let e = r.unwrap_or_else(|| panic!("{what}: not applied"));
@@ -5536,6 +5713,86 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// K: the host sends a stack to a player whose client is gone: its own copy of
+    /// their inventory gets the stack, once and without a sync bit. An inventory
+    /// the host owns only gets the vanilla add. Same for a guest's forwarded RPC.
+    #[test]
+    fn unconfirmed_give_is_kept() {
+        use crate::testsim::{Core, Sim, V};
+        for path in [
+            crate::asm::testutil::HLBOOT,
+            r"D:\Steam\steamapps\common\Wartales\sdlboot.dat",
+        ] {
+            let Ok(image) = std::fs::read(path) else {
+                continue;
+            };
+            let orig = read(&image);
+            let k = keep_plan(&orig).expect("keep plan");
+            let mut code = read(&image);
+            patch_all_inv(&mut code);
+            let n = orig.functions.len();
+            let net_t = obj_type(&code, "hxbit.NetworkHost").unwrap();
+            let nf = |name: &str| field(&code, net_t, name).unwrap().0;
+            let (clients, clients_t) = field(&code, net_t, "clients").unwrap();
+            let len = field(&code, clients_t, "length").unwrap().0;
+            let raw = field(&code, clients_t, "array").unwrap().0;
+            let adds = |site: usize, host_owns: bool| {
+                let stub = |c: &mut Core, f: RefFun, a: &[V]| {
+                    Some(match fname(&code, f) {
+                        "netAddItem__impl" => {
+                            let mut a = a.to_vec();
+                            a.push(c.get(&a[0], k.host.0));
+                            c.log.push(("add", a));
+                            V::B(true)
+                        }
+                        "networkAllow" => V::B(host_owns),
+                        "mpAllInvKeep" => return None,
+                        _ => V::Null,
+                    })
+                };
+                let mut sim = Sim::new(&code, n, stub, |_, _, _| V::Null);
+                let none = sim.c.arr(len, raw, vec![]);
+                let me = sim.c.obj(&[]);
+                let host = sim.c.obj(&[
+                    (nf("isAuth"), V::B(true)),
+                    (nf("self"), me),
+                    (clients, none),
+                ]);
+                let inv = sim.c.obj(&[(k.host.0, host.clone())]);
+                let item = sim.c.obj(&[]);
+                let (fi, at, own, args) = k.sites[site];
+                let f = &code.functions[fi];
+                if site == 0 {
+                    let args = vec![inv.clone(), item.clone(), V::I(3), V::Null];
+                    sim.run(f.findex, args);
+                } else {
+                    let mut r = vec![V::Null; f.regs.len()];
+                    for (reg, v) in args.iter().zip([inv.clone(), item.clone(), V::I(3)]) {
+                        r[reg.0 as usize] = v;
+                    }
+                    r[own.0 as usize] = V::B(host_owns);
+                    sim.span(f.findex, &mut r, at, &[at + 2]);
+                }
+                assert_eq!(sim.c.get(&inv, k.host.0), host, "__host is back");
+                let kept: Vec<bool> = sim
+                    .c
+                    .take("add")
+                    .into_iter()
+                    .map(|a| {
+                        assert_eq!(a[..3], [inv.clone(), item.clone(), V::I(3)]);
+                        a[3] == V::Null
+                    })
+                    .collect();
+                kept
+            };
+            // (true: added while the inventory has no host, so no sync bit)
+            assert_eq!(adds(0, false), [true]);
+            assert_eq!(adds(0, true), [false]);
+            assert_eq!(adds(1, false), [true]);
+            assert_eq!(adds(1, true), []); // the vanilla call follows the span
         }
     }
 
