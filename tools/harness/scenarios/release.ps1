@@ -84,6 +84,15 @@ function Get-InvIndex($Dump, [string]$Kind) {
     return -1
 }
 
+function Get-InvSlotCount($Dump, [int]$Index) {
+    if (-not $Dump -or -not $Dump.inv -or $Index -lt 0) { return 0 }
+    $ms = [regex]::Matches([string]$Dump.inv, '\{([^{}]*)\}')
+    if ($Index -ge $ms.Count) { return 0 }
+    $body = $ms[$Index].Groups[1].Value
+    if ($body -match '\bcount\s*:\s*(\d+)') { return [int]$Matches[1] }
+    return 1
+}
+
 function Get-LogPath([string]$Run, [string]$Inst, [string]$File) {
     return (Join-Path $Run "$Inst\wartales-mp\$File")
 }
@@ -810,10 +819,9 @@ $script:Cases = [ordered]@{
         With-SaveBackup {
             Seed-Save $Save
             $null = Start-CoopSession $Save
-            # Seed before console xp so legendaries start at lvl 1; two calls give A 2 distinct items.
+            # Seed before console xp so legendaries start at lvl 1 (identical lvl-1s stack: A=3, B=1 -> tot=4).
             [void](Invoke-Cmd 'A' 'console item Gold 10000')
-            [void](Invoke-Cmd 'A' 'console item SwordLegendaryRuin 1')
-            [void](Invoke-Cmd 'A' 'console item SwordLegendaryRuin 1')
+            [void](Invoke-Cmd 'A' 'console item SwordLegendaryRuin 3')
             [void](Invoke-Cmd 'B' 'console item SwordLegendaryRuin 1')
             [void](Invoke-Cmd 'A' 'console quit' -AllowFail)
             Sleep-Step 10
@@ -823,19 +831,19 @@ $script:Cases = [ordered]@{
             [void](Invoke-Cmd 'A' 'enter A1TrainingCamp')
             Wait-Inst 'A' '$s.place.id -eq "A1TrainingCamp" -and -not $s.isLoading -and -not $s.fading' 90
             Wait-Inst 'B' '$s.place.id -eq "A1TrainingCamp" -and -not $s.isLoading -and -not $s.fading' 90
-            # Inside A1TrainingCamp WorldConsoleMode is off, so `console xp` runs netAddXP (+1 level)
-            [void](Invoke-Cmd 'A' 'console xp')
-            Sleep-Step 2
-            [void](Invoke-Cmd 'A' 'console xp')
-            Sleep-Step 2
+            # Inside A1TrainingCamp WorldConsoleMode is off, so `console xp` runs netAddXP (+1 level); x3 -> lvl 4.
+            for ($xp = 0; $xp -lt 3; $xp++) {
+                [void](Invoke-Cmd 'A' 'console xp')
+                Sleep-Step 2
+            }
             if ($WhatIf) {
-                Write-Host '[WhatIf] wait A inv SwordLegendaryRuin >= 2 and B >= 1'
-                $totLeg = 3
+                Write-Host '[WhatIf] wait A inv SwordLegendaryRuin >= 3 and B >= 1'
+                $totLeg = 4
             } else {
                 $deadline = (Get-Date).AddSeconds(15)
                 do {
                     $sa = Get-Dump 'A'; $sb = Get-Dump 'B'
-                    $ok = (Get-InvCount $sa 'SwordLegendaryRuin') -ge 2 -and (Get-InvCount $sb 'SwordLegendaryRuin') -ge 1
+                    $ok = (Get-InvCount $sa 'SwordLegendaryRuin') -ge 3 -and (Get-InvCount $sb 'SwordLegendaryRuin') -ge 1
                     if (-not $ok) { Start-Sleep -Seconds 1 }
                 } while (-not $ok -and (Get-Date) -lt $deadline)
                 Assert-True $ok "seed legendaries ready (A=$(Get-InvCount $sa 'SwordLegendaryRuin'), B=$(Get-InvCount $sb 'SwordLegendaryRuin'))"
@@ -860,37 +868,77 @@ $script:Cases = [ordered]@{
             $sa = Get-Dump 'A'; $sb = Get-Dump 'B'
             Assert-True (((Get-InvCount $sa 'SwordLegendaryRuin') + (Get-InvCount $sb 'SwordLegendaryRuin')) -eq $totLeg -and (Get-InvCount $sb 'SwordLegendaryRuin') -ge 2) "9a: moved-in legendary kept after upclose (tot=$totLeg)"
 
-            # 9b: move selected legendary AWAY before click (0 Gold lost, no dupe, selection cleared)
+            # 9b-partial (positive): B holds a stack of 2; moving 1 away leaves 1, which upgrades once for exact cost
             Open-UpgradeConverter 'B'
             [void](Invoke-Cmd 'B' 'upsel 0')
             Wait-Inst 'B' '$s.upg -and $s.upg.btn -eq $true' 30
-            $goldPre = if ($WhatIf) { 0 } else { [int](Get-Dump 'A').gold }
-            $sbPre = Get-Dump 'B'
-            $bLegPre = if ($WhatIf) { 2 } else { Get-InvCount $sbPre 'SwordLegendaryRuin' }
-            $idxB = if ($WhatIf) { 0 } else { Get-InvIndex $sbPre 'SwordLegendaryRuin' }
-            Assert-True ($idxB -ge 0) '9b: B has SwordLegendaryRuin slot'
+            $goldP = if ($WhatIf) { 10000 } else { [int](Get-Dump 'A').gold }
+            $sbP = Get-Dump 'B'
+            $costP = if ($WhatIf) { 108 } else { [int]$sbP.upg.cost }
+            $idxB = if ($WhatIf) { 0 } else { Get-InvIndex $sbP 'SwordLegendaryRuin' }
+            $cntP = if ($WhatIf) { 2 } else { Get-InvSlotCount $sbP $idxB }
+            Assert-True ($idxB -ge 0 -and $cntP -eq 2 -and $costP -gt 0) "9b-partial: B has stack of 2 (idx=$idxB cnt=$cntP cost=$costP)"
             $ack = Invoke-Cmd 'B' "gift $idxB 1"
-            Assert-True ($ack -match '^ok\b') "9b: B gift away before click returned ok (got '$ack')"
+            Assert-True ($ack -match '^ok\b') "9b-partial: B gift 1 of 2 returned ok (got '$ack')"
             if ($WhatIf) {
-                Write-Host '[WhatIf] wait B inv SwordLegendaryRuin dropped by 1'
+                Write-Host '[WhatIf] wait B inv SwordLegendaryRuin == 1'
             } else {
                 $deadline = (Get-Date).AddSeconds(15)
-                while ((Get-Date) -lt $deadline -and (Get-InvCount (Get-Dump 'B') 'SwordLegendaryRuin') -ne ($bLegPre - 1)) { Start-Sleep -Seconds 1 }
-                Assert-True ((Get-InvCount (Get-Dump 'B') 'SwordLegendaryRuin') -eq ($bLegPre - 1)) '9b: B legendary count dropped by 1'
+                while ((Get-Date) -lt $deadline -and (Get-InvCount (Get-Dump 'B') 'SwordLegendaryRuin') -ne 1) { Start-Sleep -Seconds 1 }
+                Assert-True ((Get-InvCount (Get-Dump 'B') 'SwordLegendaryRuin') -eq 1) '9b-partial: 1 of 2 remains on B'
+            }
+            [void](Invoke-Cmd 'B' 'upgo')
+            Wait-Inst 'B' '$s.upg -and $s.upg.selItem -match ":2$"' 30
+            Wait-Inst 'A' ('$s.gold -eq ' + ($goldP - $costP)) 15
+            $sa = Get-Dump 'A'; $sb = Get-Dump 'B'
+            Assert-True ($sa.gold -eq ($goldP - $costP) -and $sb.gold -eq $sa.gold) "9b-partial: remaining item upgraded once for exact cost (expected $($goldP - $costP), A=$($sa.gold), B=$($sb.gold))"
+            Assert-True (((Get-InvCount $sa 'SwordLegendaryRuin') + (Get-InvCount $sb 'SwordLegendaryRuin')) -eq $totLeg -and (Get-InvCount $sb 'SwordLegendaryRuin') -eq 1) "9b-partial: total legendaries preserved ($totLeg)"
+
+            # 9b-full: move the WHOLE selected stack away before click (0 Gold lost, total unchanged, selection cleared)
+            Wait-Inst 'B' '$s.upg -and $s.upg.btn -eq $true' 15
+            $goldPre = if ($WhatIf) { 10000 } else { [int](Get-Dump 'A').gold }
+            $sbPre = Get-Dump 'B'
+            $idxB = if ($WhatIf) { 0 } else { Get-InvIndex $sbPre 'SwordLegendaryRuin' }
+            $stackCnt = if ($WhatIf) { 1 } else { Get-InvSlotCount $sbPre $idxB }
+            Assert-True ($idxB -ge 0 -and $stackCnt -ge 1) "9b-full: B selected stack found (idx=$idxB cnt=$stackCnt)"
+            $ack = Invoke-Cmd 'B' "gift $idxB $stackCnt"
+            Assert-True ($ack -match '^ok\b') "9b-full: B gift whole stack ($stackCnt) away returned ok (got '$ack')"
+            if ($WhatIf) {
+                Write-Host '[WhatIf] wait B inv SwordLegendaryRuin == 0'
+            } else {
+                $deadline = (Get-Date).AddSeconds(15)
+                while ((Get-Date) -lt $deadline -and (Get-InvCount (Get-Dump 'B') 'SwordLegendaryRuin') -ne 0) { Start-Sleep -Seconds 1 }
+                Assert-True ((Get-InvCount (Get-Dump 'B') 'SwordLegendaryRuin') -eq 0) '9b-full: whole selected stack left B (0 remaining)'
             }
             [void](Invoke-Cmd 'B' 'upgo' -AllowFail)
             Sleep-Step 3
             $sa = Get-Dump 'A'; $sb = Get-Dump 'B'
-            Assert-True ($sa.gold -eq $goldPre -and $sb.gold -eq $goldPre) "9b: 0 Gold lost (pre=$goldPre A=$($sa.gold) B=$($sb.gold))"
-            Assert-True (((Get-InvCount $sa 'SwordLegendaryRuin') + (Get-InvCount $sb 'SwordLegendaryRuin')) -eq $totLeg) "9b: total legendaries preserved ($totLeg)"
-            Assert-True (-not $sb.upg.sel) '9b: selection cleared after stale upgo'
+            Assert-True ($sa.gold -eq $goldPre -and $sb.gold -eq $goldPre) "9b-full: 0 Gold lost (pre=$goldPre A=$($sa.gold) B=$($sb.gold))"
+            Assert-True (((Get-InvCount $sa 'SwordLegendaryRuin') + (Get-InvCount $sb 'SwordLegendaryRuin')) -eq $totLeg) "9b-full: total legendaries preserved ($totLeg)"
+            Assert-True (-not $sb.upg.sel) '9b-full: selection cleared after stale upgo'
+
+            # Re-seed B with 1 lvl-1 legendary from A and reopen B UpgradeConverter for 9c
+            $idxA = if ($WhatIf) { 0 } else { Get-InvIndex (Get-Dump 'A') 'SwordLegendaryRuin' }
+            Assert-True ($idxA -ge 0) '9c setup: A has lvl-1 SwordLegendaryRuin to gift to B'
+            $ack = Invoke-Cmd 'A' "gift $idxA 1"
+            Assert-True ($ack -match '^ok\b') "9c setup: A gift to B returned ok (got '$ack')"
+            if ($WhatIf) {
+                Write-Host '[WhatIf] wait B inv SwordLegendaryRuin == 1'
+            } else {
+                $deadline = (Get-Date).AddSeconds(15)
+                while ((Get-Date) -lt $deadline -and (Get-InvCount (Get-Dump 'B') 'SwordLegendaryRuin') -ne 1) { Start-Sleep -Seconds 1 }
+                Assert-True ((Get-InvCount (Get-Dump 'B') 'SwordLegendaryRuin') -eq 1) '9c setup: B has 1 legendary'
+            }
+            [void](Invoke-Cmd 'B' 'upclose')
+            Wait-Inst 'B' '-not $s.upg' 30
+            Open-UpgradeConverter 'B'
 
             # 9c: move selected legendary BETWEEN click and answer (blocked by upgrade_lock, exact Gold paid)
             [void](Invoke-Cmd 'B' 'upsel 0')
             Wait-Inst 'B' '$s.upg -and $s.upg.btn -eq $true' 30
             $sb0 = Get-Dump 'B'
-            $cost1 = if ($WhatIf) { 0 } else { [int]$sb0.upg.cost }
-            $goldBefore = if ($WhatIf) { 0 } else { [int](Get-Dump 'A').gold }
+            $cost1 = if ($WhatIf) { 108 } else { [int]$sb0.upg.cost }
+            $goldBefore = if ($WhatIf) { 10000 } else { [int](Get-Dump 'A').gold }
             $idxB = if ($WhatIf) { 0 } else { Get-InvIndex $sb0 'SwordLegendaryRuin' }
             Assert-True ($cost1 -gt 0 -and $idxB -ge 0) "9c: pre-upgrade cost=$cost1 idxB=$idxB"
             Freeze-Inst 'A'
@@ -902,7 +950,7 @@ $script:Cases = [ordered]@{
                 Thaw-Inst 'A'
             }
             Wait-Inst 'B' '$s.upg -and $s.upg.selItem -match ":2$"' 30
-            Sleep-Step 2
+            Wait-Inst 'A' ('$s.gold -eq ' + ($goldBefore - $cost1)) 15
             $sa = Get-Dump 'A'; $sb = Get-Dump 'B'
             Assert-True ($sa.gold -eq ($goldBefore - $cost1) -and $sb.gold -eq $sa.gold) "9c: exact Gold paid and synced (expected $($goldBefore - $cost1), A=$($sa.gold), B=$($sb.gold))"
             Assert-True (((Get-InvCount $sa 'SwordLegendaryRuin') + (Get-InvCount $sb 'SwordLegendaryRuin')) -eq $totLeg) "9c: total legendaries preserved ($totLeg)"
@@ -918,6 +966,13 @@ $script:Cases = [ordered]@{
             Assert-True ($idxB2 -ge 0) '9d: B upgraded legendary slot found'
             $ack = Invoke-Cmd 'B' "gift $idxB2 1"
             Assert-True ($ack -match '^ok\b') "9d: gift succeeded after ok=false (got '$ack')"
+            if ($WhatIf) {
+                Write-Host '[WhatIf] wait B inv SwordLegendaryRuin == 0'
+            } else {
+                $deadline = (Get-Date).AddSeconds(15)
+                while ((Get-Date) -lt $deadline -and (Get-InvCount (Get-Dump 'B') 'SwordLegendaryRuin') -ne 0) { Start-Sleep -Seconds 1 }
+                Assert-True ((Get-InvCount (Get-Dump 'B') 'SwordLegendaryRuin') -eq 0) '9d: B gifted item away after ok=false'
+            }
             [void](Invoke-Cmd 'A' 'console gold 10000')
             Wait-Inst 'A' '$s.gold -ge 10000' 15
             Wait-Inst 'B' '$s.gold -ge 10000' 15
@@ -935,25 +990,29 @@ $script:Cases = [ordered]@{
             $sa = Get-Dump 'A'; $sb = Get-Dump 'B'
             Assert-True (((Get-InvCount $sa 'SwordLegendaryRuin') + (Get-InvCount $sb 'SwordLegendaryRuin')) -eq $totLeg) "9d: total legendaries preserved ($totLeg)"
 
-            # 9e: normal guest upgrade, normal host upgrade, and normal move of upgraded item
+            # 9e: normal guest upgrade (2x), normal host upgrade (2x), and normal move of upgraded items
             # Reopen B's UpgradeConverter so FakeInventory reflects the legendary A just gifted back.
             [void](Invoke-Cmd 'B' 'upclose')
             Wait-Inst 'B' '-not $s.upg' 30
             Open-UpgradeConverter 'B'
             [void](Invoke-Cmd 'B' 'upsel 0')
             Wait-Inst 'B' '$s.upg -and $s.upg.btn -eq $true' 30
+            $bLvl0 = if ($WhatIf) { 1 } else { $m = [regex]::Match([string](Get-Dump 'B').upg.selItem, ':(\d+)$'); if ($m.Success) { [int]$m.Groups[1].Value } else { 1 } }
             [void](Invoke-Cmd 'B' 'upgo')
-            Wait-Inst 'B' '$s.upg -and ($s.upg.selItem -match ":3$" -or $s.upg.selItem -match ":2$")' 30
+            Wait-Inst 'B' ('$s.upg -and $s.upg.selItem -match ":' + ($bLvl0 + 1) + '$" -and $s.upg.btn -eq $true') 30
+            [void](Invoke-Cmd 'B' 'upgo')
+            Wait-Inst 'B' ('$s.upg -and $s.upg.selItem -match ":' + ($bLvl0 + 2) + '$"') 30
             [void](Invoke-Cmd 'B' 'upclose')
             Wait-Inst 'B' '-not $s.upg' 30
 
             Open-UpgradeConverter 'A'
             [void](Invoke-Cmd 'A' 'upsel 0')
             Wait-Inst 'A' '$s.upg -and $s.upg.btn -eq $true' 30
+            $aLvl0 = if ($WhatIf) { 1 } else { $m = [regex]::Match([string](Get-Dump 'A').upg.selItem, ':(\d+)$'); if ($m.Success) { [int]$m.Groups[1].Value } else { 1 } }
             [void](Invoke-Cmd 'A' 'upgo')
-            Wait-Inst 'A' '$s.upg -and $s.upg.selItem -match ":2$" -and $s.upg.btn -eq $true' 30
+            Wait-Inst 'A' ('$s.upg -and $s.upg.selItem -match ":' + ($aLvl0 + 1) + '$" -and $s.upg.btn -eq $true') 30
             [void](Invoke-Cmd 'A' 'upgo')
-            Wait-Inst 'A' '$s.upg -and $s.upg.selItem -match ":3$"' 30
+            Wait-Inst 'A' ('$s.upg -and $s.upg.selItem -match ":' + ($aLvl0 + 2) + '$"') 30
             [void](Invoke-Cmd 'A' 'upclose')
             Wait-Inst 'A' '-not $s.upg' 30
 
@@ -970,11 +1029,22 @@ $script:Cases = [ordered]@{
             Assert-True ($idxB3 -ge 0) '9e: B has upgraded SwordLegendaryRuin to gift'
             $ackB = Invoke-Cmd 'B' "gift $idxB3 1"
             Assert-True ($ackB -match '^ok\b') "9e: B normal gift of upgraded item returned ok (got '$ackB')"
+            if ($WhatIf) {
+                Write-Host '[WhatIf] wait B inv SwordLegendaryRuin == 0'
+            } else {
+                $deadline = (Get-Date).AddSeconds(15)
+                while ((Get-Date) -lt $deadline -and (Get-InvCount (Get-Dump 'B') 'SwordLegendaryRuin') -ne 0) { Start-Sleep -Seconds 1 }
+            }
             $idxA3 = if ($WhatIf) { 0 } else { Get-InvIndex (Get-Dump 'A') 'SwordLegendaryRuin' }
             Assert-True ($idxA3 -ge 0) '9e: A has upgraded SwordLegendaryRuin to gift'
             $ackA = Invoke-Cmd 'A' "gift $idxA3 1"
             Assert-True ($ackA -match '^ok\b') "9e: A normal gift of upgraded item returned ok (got '$ackA')"
-            Sleep-Step 2
+            if ($WhatIf) {
+                Write-Host '[WhatIf] wait B inv SwordLegendaryRuin >= 1'
+            } else {
+                $deadline = (Get-Date).AddSeconds(15)
+                while ((Get-Date) -lt $deadline -and (Get-InvCount (Get-Dump 'B') 'SwordLegendaryRuin') -lt 1) { Start-Sleep -Seconds 1 }
+            }
             $sa = Get-Dump 'A'; $sb = Get-Dump 'B'
             Assert-True (((Get-InvCount $sa 'SwordLegendaryRuin') + (Get-InvCount $sb 'SwordLegendaryRuin')) -eq $totLeg) "9e: total legendaries preserved after normal gifts ($totLeg)"
             foreach ($i in 'A', 'B') {
@@ -1109,7 +1179,7 @@ $script:Cases = [ordered]@{
             $sa = Get-Dump 'A'; $sb = Get-Dump 'B'
             Assert-True (((Get-InvCount $sa 'Leather') + (Get-InvCount $sb 'Leather')) -eq 2) 'total Leather across A + B == 2 (no loss/dup)'
 
-            # Sub-5: host without camp chest pays with item only guest has
+            # Sub-5: host without camp chest pays with item only guest has (2 -> 1 proves spent exactly once)
             # Inside battle, GameUI.update skips GameInventory.update so camp_chest won't re-add "Chest".
             [void](Invoke-Cmd 'A' 'console battle b RatInvasion')
             Wait-Inst 'A' '$s.mode -eq "battle.Battle" -and -not $s.isLoading' 90
@@ -1117,21 +1187,29 @@ $script:Cases = [ordered]@{
             $ack = Invoke-Cmd 'A' 'nochest'
             Assert-True ($ack -match '^ok\b') "A nochest returned ok (got '$ack')"
             if ($WhatIf) {
-                Write-Host '[WhatIf] ensure B has 1 IronOre (console item IronOre 1 if 0) and wait'
+                Write-Host '[WhatIf] top B IronOre up to 2 and wait for sync to A'
             } else {
-                if ((Get-InvCount (Get-Dump 'B') 'IronOre') -eq 0) {
-                    [void](Invoke-Cmd 'B' 'console item IronOre 1')
+                $need = 2 - (Get-InvCount (Get-Dump 'B') 'IronOre')
+                if ($need -gt 0) {
+                    [void](Invoke-Cmd 'B' "console item IronOre $need")
                     $deadline = (Get-Date).AddSeconds(15)
-                    while ((Get-Date) -lt $deadline -and (Get-InvCount (Get-Dump 'B') 'IronOre') -lt 1) { Start-Sleep -Seconds 1 }
+                    while ((Get-Date) -lt $deadline -and (Get-InvCount (Get-Dump 'B') 'IronOre') -ne 2) { Start-Sleep -Seconds 1 }
+                    Start-Sleep -Seconds 2
                 }
             }
-            Assert-True ((Get-InvCount (Get-Dump 'A') 'IronOre') -eq 0 -and (Get-InvCount (Get-Dump 'B') 'IronOre') -eq 1) 'A=0 IronOre, B=1 IronOre before nochest pay'
+            Assert-True ((Get-InvCount (Get-Dump 'A') 'IronOre') -eq 0 -and (Get-InvCount (Get-Dump 'B') 'IronOre') -eq 2) 'A=0 IronOre, B=2 IronOre before nochest pay'
             $off = Get-LogCount 'A' 'shim.log'
             [void](Invoke-Cmd 'A' 'pay -1 IronOre')
             Sleep-Step 3
             $new = (Get-LogLines 'A' 'shim.log' $off) -join "`n"
             Assert-True (($new -match 'harness: pay true') -and ($new -notmatch 'harness: pay false')) 'nochest pay succeeded (pay true, no pay false)'
-            Assert-True ((Get-InvCount (Get-Dump 'B') 'IronOre') -eq 0 -and (Get-InvCount (Get-Dump 'A') 'IronOre') -eq 0) 'IronOre spent exactly once (A=0, B=0)'
+            if ($WhatIf) {
+                Write-Host '[WhatIf] wait B inv IronOre == 1'
+            } else {
+                $deadline = (Get-Date).AddSeconds(15)
+                while ((Get-Date) -lt $deadline -and (Get-InvCount (Get-Dump 'B') 'IronOre') -ne 1) { Start-Sleep -Seconds 1 }
+            }
+            Assert-True ((Get-InvCount (Get-Dump 'B') 'IronOre') -eq 1 -and (Get-InvCount (Get-Dump 'A') 'IronOre') -eq 0) 'IronOre spent exactly once (A=0, B=2->1)'
             [void](Invoke-Cmd 'A' 'console win')
             Wait-Inst 'A' '$s.mode -eq "world.World"' 60
             Wait-Inst 'B' '$s.mode -eq "world.World"' 60
