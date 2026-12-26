@@ -34,7 +34,7 @@ With-Env @{ WARTALES_MP_TEST_SDR = '1' } {
             Copy-Item -LiteralPath "$Root\A\save\$coopFile" -Destination "$Root\A\save\$Save.dat" -Force
         }
 
-        $null = Start-CoopSession $Save
+        $code = Start-CoopSession $Save
         Wait-Inst 'B' $ownsUnit 30
         $opened = 'sdr-bridge: tunnel \d+ from \d+ to our relay'
         $before = @(Get-LogLines 'A' 'wartales-mp.log' | Select-String -Pattern $opened).Count
@@ -44,13 +44,12 @@ With-Env @{ WARTALES_MP_TEST_SDR = '1' } {
         foreach ($i in 'A','B') {
             Wait-Inst $i '$s.mode -eq "battle.Battle" -and -not $s.isLoading'
         }
-        Wait-Inst 'A' '$s.lobby.code'
         $uid = (Get-Dump 'B').me
         Assert-True ($uid -ceq 'S02332211') 'B entered battle with the SDR player id'
         Kill-Inst 'B'
         Sleep-Step 2
         Start-Inst @('B') -Keep
-        [void](Invoke-Cmd 'B' 'join auto')
+        [void](Invoke-Cmd 'B' "join $code")
         Wait-Inst 'B' '$s.game -and $s.hasGameplayStarted -and $s.connectedToHost -and -not $s.isLoading -and $s.mode -eq "battle.Battle"' 180
         $after = @(Get-LogLines 'A' 'wartales-mp.log' | Select-String -Pattern $opened).Count
         Assert-True ($after -gt $before) 'new SDR tunnel after rejoin'
