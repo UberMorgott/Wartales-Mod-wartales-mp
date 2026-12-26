@@ -36,7 +36,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     IDC_APPSTARTING, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MSG, NONCLIENTMETRICSW,
     SM_CXSCREEN, SM_CYSCREEN, SPI_GETNONCLIENTMETRICS, SW_SHOWNOACTIVATE, WM_CLOSE, WM_DESTROY,
     WM_ERASEBKGND, WM_PAINT, WM_PRINTCLIENT, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CHILD,
-    WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_POPUP, WS_VISIBLE,
 };
 
 use crate::dll::shim_log;
@@ -400,7 +400,7 @@ fn run() -> bool {
         let y = (GetSystemMetrics(SM_CYSCREEN) - H) / 2;
         let caption = wide("Wartales Co-op Fix: starting");
         let hwnd = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_APPWINDOW,
+            WS_EX_APPWINDOW,
             class.as_ptr(),
             caption.as_ptr(),
             WS_POPUP | WS_BORDER | WS_CLIPCHILDREN,
