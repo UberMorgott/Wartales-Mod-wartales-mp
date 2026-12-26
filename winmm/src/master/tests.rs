@@ -3115,6 +3115,30 @@ fn late_leave_keeps_the_next_lobby() {
     }
 }
 
+/// An endpoint that was never resolved fails after the whole resolve (8 s): a
+/// code or an invitation runs it once, not twice.
+#[test]
+fn failed_resolve_is_not_repeated() {
+    let calls = Arc::new(AtomicU32::new(0));
+    let c2 = calls.clone();
+    let m = start_master(|o| {
+        let f: Arc<EndpointFn> = Arc::new(move || {
+            c2.fetch_add(1, Ordering::SeqCst);
+            Err(anyhow!("no address"))
+        });
+        o.endpoint = Some(f.clone());
+        o.fresh_endpoint = Some(f);
+        o.punch = Some(Arc::new(FakePuncher::default()));
+    });
+    let (mut h, id) = create_lobby(&m, CASCADE_HOST_ID);
+    for cmd in ["lobby/makeShortCode", "lobby/initInvite"] {
+        calls.store(0, Ordering::SeqCst);
+        let msg = h.call_err(cmd, json!({"id": id}));
+        assert!(msg.contains("no address"), "{cmd}: {msg}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "{cmd}");
+    }
+}
+
 /// A late leave does not touch the transport the reconnect lobby reuses.
 #[test]
 fn late_leave_keeps_the_pinned_transport() {

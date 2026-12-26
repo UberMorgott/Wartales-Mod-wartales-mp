@@ -520,13 +520,11 @@ impl Server {
     /// the known address right now.
     pub(super) fn confirmed_route(&self) -> anyhow::Result<code::Endpoint> {
         if let (Some(_), Some(pu)) = (&self.opt.fresh_endpoint, &self.opt.punch) {
-            if let Ok((e, _)) = self.endpoint_route_with_reachability(self.opt.endpoint.as_ref()) {
-                if pu
-                    .endpoint()
-                    .is_ok_and(|r| r.mapped.ip().to_canonical() == e.ip)
-                {
-                    return Ok(e);
-                }
+            // An error comes from a resolve that failed just now: not again.
+            let (e, _) = self.endpoint_route_with_reachability(self.opt.endpoint.as_ref())?;
+            let stun = pu.endpoint();
+            if stun.is_ok_and(|r| r.mapped.ip().to_canonical() == e.ip) {
+                return Ok(e);
             }
         }
         self.endpoint_route()

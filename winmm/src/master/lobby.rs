@@ -685,7 +685,8 @@ impl Server {
         }
         let mut ep = self.endpoint_route_with_reachability(self.opt.endpoint.as_ref());
         let mut punch = self.punch_code(ep.as_ref().ok().copied());
-        if let (None, Some(f)) = (&punch, &self.opt.fresh_endpoint) {
+        // An error comes from a resolve that failed just now: not again.
+        if let (None, Some(f), Ok(_)) = (&punch, &self.opt.fresh_endpoint, &ep) {
             let now = self.endpoint_route_with_reachability(Some(f));
             if now.as_ref().ok() != ep.as_ref().ok() {
                 punch = self.punch_code(now.as_ref().ok().copied());
