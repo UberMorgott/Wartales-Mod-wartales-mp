@@ -139,6 +139,7 @@
 //                       on Upgrade, click on the X, through Element's own click
 //                       path; ack "ok rpc" when the click went to the host.
 //                       dump `upg`: net (hosted window) / sel / cost / btn / slots.
+//       pingcell        ping an empty cell on the middle row of the battle grid.
 //       ping <x> <y> / pingu <k>  Controller.ping at world units, or on
 //                       battle.state.units[k]; dump `gev` (Game.globalEvent
 //                       callbacks pending) and `bkids` (battle.world children).
@@ -762,6 +763,11 @@ struct Upg {
     net_button: RefFun,
     on_right: (RefField, RefType),
     ping: RefFun,
+    grid: (RefField, RefType),
+    grid_w: RefField,
+    grid_h: RefField,
+    cell_size: RefField,
+    unit_there: RefFun,
     units: RefField,
     ent_obj: (RefField, RefType),
     world: (RefField, RefType),
@@ -925,7 +931,11 @@ fn plan(code: &Bytecode) -> Result<Ctx> {
     let title_start = {
         let ts_f = method(code, title_t, "start")?;
         let (args, ret) = sig(code, ts_f.findex)?;
-        if args.len() != 3 || args[0] != title_t || ret != void_t {
+        if args.len() != 3
+            || args[0] != title_t
+            || ret != void_t
+            || !matches!(code.types[args[2].0], Type::Ref(t) if t == bool_t)
+        {
             bail!("TitleScreen.start: unexpected signature");
         }
         (ts_f.findex, args[1], args[2])
@@ -1721,7 +1731,18 @@ fn plan(code: &Bytecode) -> Result<Ctx> {
             let stack_t = virtual_type(code, &["chk", "count", "k"])?;
             let item_t = obj_type(code, "st.Item")?;
             let quality_t = obj_type(code, "st.item.Quality")?;
+            let grid_t = obj_type(code, "battle.Grid")?;
             Upg {
+                grid: (typed(code, battle_t, "grid", grid_t)?, grid_t),
+                grid_w: typed(code, grid_t, "w", i32_t)?,
+                grid_h: typed(code, grid_t, "h", i32_t)?,
+                cell_size: typed(code, grid_t, "cellSize", f64_t)?,
+                unit_there: mfn(
+                    battle_t,
+                    "getUnitThere",
+                    &[battle_t, i32_t, i32_t, arr_t, title_start.2],
+                    bunit_t,
+                )?,
                 stack_t,
                 stack_k: field_of_virtual(code, stack_t, "k")?,
                 to_quality: (mfn(item_t, "toQuality", &[item_t], quality_t)?, quality_t),
@@ -3471,6 +3492,7 @@ fn build(
     let s_upgo = gs("upgo");
     let s_upclose = gs("upclose");
     let s_pingu = gs("pingu ");
+    let s_pingcell = gs("pingcell");
     let s_ping = gs("ping ");
     let s_rpc = gs("ok rpc");
     let s_job = gs("job ");
@@ -5949,6 +5971,71 @@ fn build(
         a.label(next);
     }
 
+    // An empty interior cell exercises the non-unit branch of pingCell.
+    verb(&mut a, s_pingcell, "not_pingcell", None);
+    let grid = r.r(c.upg.grid.1);
+    let half = r.r(c.f64_t);
+    a.gg(res, s_nogame);
+    a.gg(gcls, c.game_g);
+    a.fld(g, gcls, c.game_inst);
+    a.if_null(g, "ack");
+    a.fld(battle, g, c.g.battle);
+    a.if_null(battle, "ack");
+    a.gg(res, s_noelem);
+    a.fld(grid, battle, c.upg.grid.0);
+    a.if_null(grid, "ack");
+    a.fld(n, grid, c.upg.grid_w);
+    a.fld(i, grid, c.upg.grid_h);
+    a.int(kk, k2);
+    a.jmp(
+        Opcode::JSLte {
+            a: i,
+            b: kk,
+            offset: 0,
+        },
+        "ack",
+    );
+    a.op(Opcode::SDiv {
+        dst: i,
+        a: i,
+        b: kk,
+    });
+    a.op(Opcode::Decr { dst: n });
+    a.int(ix, k0);
+    a.op(Opcode::Null { dst: list });
+    a.op(Opcode::Null { dst: bref });
+    a.loop_head("empty_cell");
+    a.op(Opcode::Incr { dst: ix });
+    a.jmp(
+        Opcode::JSGte {
+            a: ix,
+            b: n,
+            offset: 0,
+        },
+        "ack",
+    );
+    a.call(pun, c.upg.unit_there, &[battle, ix, i, list, bref]);
+    a.if_set(pun, "empty_cell");
+    a.fld(pfz, grid, c.upg.cell_size);
+    a.op(Opcode::Float {
+        dst: half,
+        ptr: float_const(code, 0.5),
+    });
+    for (dst, src) in [(fl, ix), (fl2, i)] {
+        a.op(Opcode::ToSFloat { dst, src });
+        a.op(Opcode::Add {
+            dst,
+            a: dst,
+            b: half,
+        });
+        a.op(Opcode::Mul {
+            dst,
+            a: dst,
+            b: pfz,
+        });
+    }
+    a.go("ping_do");
+    a.label("not_pingcell");
     // verbs: ping <x> <y> (world units) / pingu <k> (on battle.state.units[k]):
     // Controller.ping(x, y, 0, me), the ping key's RPC without the cursor
     verb(&mut a, s_pingu, "not_pingu", Some(k6));
@@ -5966,6 +6053,15 @@ fn build(
     a.op(Opcode::SafeCast { dst: ix, src: ni });
     a.op(Opcode::Null { dst: ni });
     a.gg(res, s_noelem);
+    a.int(kk, k0);
+    a.jmp(
+        Opcode::JSLt {
+            a: ix,
+            b: kk,
+            offset: 0,
+        },
+        "ack",
+    );
     a.fld(list, pbs, c.upg.units);
     a.if_null(list, "ack");
     a.fld(n, list, c.arr_len);
@@ -8084,6 +8180,19 @@ mod tests {
             check_flow(f);
             check_types(&back, f, 0..f.ops.len());
             assert_eq!(traps_ok(f), traps);
+        }
+        assert!(crate::asm::testutil::uninit_catch_regs(&back, tick).is_empty());
+        for fun in [
+            p.create_troop,
+            p.g.get_is_multi,
+            p.g.get_is_coop,
+            p.upg.unit_there,
+            p.upg.ping,
+        ] {
+            assert!(tick
+                .ops
+                .iter()
+                .any(|op| crate::diag::call_of(op).is_some_and(|(f, _)| f == fun)));
         }
         assert!(tick
             .ops

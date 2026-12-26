@@ -34,13 +34,14 @@ The test seam is compiled **only** when the `harness` Cargo feature is enabled (
 
 ## Direct host and SDR guest
 
-Run from the repo root in PowerShell 7 with the `save006` fixture available to A. The scenario sets `WARTALES_MP_TEST_SDR=1` for both test copies, waits for B to finish loading through a tunnel, starts a Rat Invasion battle, kills only B, restarts it and rejoins by the current lobby code. It checks that B is back in the battle after a second sync and A accepted a fresh tunnel. The processes remain available for inspection until `stop`.
+Run from the repo root in PowerShell 7 with A and B stopped. The scenario creates a solo game in A, converts it to co-op with `WARTALES_MP_TEST_SDR=1`, and gives guest `S02332211` a unit. It saves the pair, restarts both copies and loads the generated slot (`-Save save000` by default). No external save is needed.
+
+In a Rat Invasion battle the script kills only B and rejoins by lobby code. It checks the new tunnel, guest ID and unit ownership. On success or failure it stops its instances and restores both copies’ saves.
 
 ```powershell
 .\tools\build.ps1 -Test
-.\tools\harness\setup.ps1 -Saves
-.\tools\harness\scenarios\mixed.ps1 -Save save006
-.\tools\harness\coop.ps1 stop
+.\tools\harness\setup.ps1
+.\tools\harness\scenarios\mixed.ps1
 ```
 
 ## Driver Commands (`tools/harness/coop.ps1`)

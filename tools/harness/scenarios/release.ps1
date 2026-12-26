@@ -270,16 +270,17 @@ function Start-Inst([string[]]$Insts, [switch]$Keep) {
     $startArgs = @{ Root = $Root; Inst = $Insts }
     if ($Keep) { $startArgs.Keep = $true }
     if ($OpenGL) { $startArgs.OpenGL = $true }
-    foreach ($i in $Insts) {
-        [void]$script:StartedInsts.Add($i)
-        [void]$script:CaseInsts.Add($i)
-    }
+    if ($Keep -and -not $script:CaseRuns.Contains($prevRun)) { throw 'Cannot restart in an unrelated run' }
     try {
         & $script:Coop start @startArgs | Out-Null
     } finally {
         $curRun = Get-CurrentRun
         if ($curRun -and ($Keep -or $curRun -ne $prevRun -or -not $prevRun)) {
             if (-not $script:CaseRuns.Contains($curRun)) { $script:CaseRuns.Add($curRun) }
+            foreach ($i in $Insts) {
+                [void]$script:StartedInsts.Add($i)
+                [void]$script:CaseInsts.Add($i)
+            }
         }
     }
 }
@@ -318,12 +319,13 @@ function Stop-Started {
         return
     }
     if ($script:StartedInsts.Count -eq 0 -and $script:FrozenInsts.Count -eq 0) { return }
+    $run = Get-CurrentRun
+    if (-not $script:CaseRuns.Contains($run)) { throw 'Refusing to close an unrelated harness run' }
     foreach ($i in @($script:FrozenInsts)) {
         try { & $script:Coop thaw -Root $Root -Inst $i | Out-Null } catch {}
     }
     $script:FrozenInsts.Clear()
 
-    $run = Get-CurrentRun
     $tracked = @{}
     foreach ($i in @($script:StartedInsts)) {
         $p = Get-TrackedProc $run $i
@@ -337,7 +339,7 @@ function Stop-Started {
         $ms = [Math]::Max(0, [int]($deadline - (Get-Date)).TotalMilliseconds)
         if (-not $tracked[$i].WaitForExit($ms)) {
             try { & $script:Coop kill -Root $Root -Inst $i | Out-Null } catch {}
-            [void]$tracked[$i].WaitForExit(10000)
+            if (-not $tracked[$i].WaitForExit(10000)) { throw "$i still running, backups retained in $script:TmpDir" }
         }
     }
     $script:StartedInsts.Clear()
@@ -383,19 +385,22 @@ function With-SaveBackup {
     if ($WhatIf) {
         foreach ($e in $entries) { Write-Host "[WhatIf] backup $($e.SaveDir) -> $($e.BakDir)" }
         try { & $Body } finally {
+            Stop-Started
             foreach ($e in $entries) { Write-Host "[WhatIf] restore $($e.SaveDir) from $($e.BakDir)" }
         }
         return
     }
     New-Item -ItemType Directory -Force -Path $script:TmpDir | Out-Null
     foreach ($e in $entries) {
-        if (Test-Path -LiteralPath $e.BakDir) { Remove-DirSafe $e.BakDir 'D:\TMP\temp' }
+        if (Test-Path -LiteralPath $e.BakDir) { throw "Refusing to overwrite saved backup $($e.BakDir)" }
         $e.Existed = Test-Path -LiteralPath $e.SaveDir
         if ($e.Existed) { Copy-Item -LiteralPath $e.SaveDir -Destination $e.BakDir -Recurse -Force }
     }
     try {
         & $Body
     } finally {
+        # A closing game can still write its save. Stop it before restoring the backup.
+        Stop-Started
         foreach ($e in $entries) {
             if (Test-Path -LiteralPath $e.SaveDir) { Remove-DirSafe $e.SaveDir $Root }
             if ($e.Existed -and (Test-Path -LiteralPath $e.BakDir)) {
@@ -403,6 +408,7 @@ function With-SaveBackup {
             }
             if (Test-Path -LiteralPath $e.BakDir) { Remove-DirSafe $e.BakDir 'D:\TMP\temp' }
         }
+        if (-not (Get-ChildItem -LiteralPath $script:TmpDir -Force)) { [IO.Directory]::Delete($script:TmpDir) }
     }
 }
 
@@ -483,18 +489,24 @@ function Open-HostSlot([string]$Inst, [string]$SaveName) {
     return [string]$code
 }
 
-function Start-CoopSession([string]$SaveName = $Save) {
-    Start-Inst @('A', 'B')
+function Join-HostSlot([string]$SaveName) {
     $code = Open-HostSlot 'A' $SaveName
     [void](Invoke-Cmd 'B' "join $code")
     Wait-Inst 'B' ('$s.lobby -and $s.lobby.code -eq "' + $code + '"') 60
+    Wait-Inst 'A' '$s.lobby -and ([regex]::Matches($s.lobby.players, "ready\s*:\s*true").Count -ge 2) -and $s.lobby.players -notmatch "ready\s*:\s*false"' 60
+    return $code
+}
+
+function Start-CoopSession([string]$SaveName = $Save) {
+    Start-Inst @('A', 'B')
+    $code = Join-HostSlot $SaveName
     [void](Invoke-Cmd 'A' 'start')
     # isLoading stays true until WaitConnexionCoop is cleared via welcome (cf. up.ps1)
     Wait-Inst 'A' '$s.game -and $s.hasGameplayStarted' 180
     Sleep-Step 8
     [void](Invoke-Cmd 'A' 'welcome' -AllowFail)
-    Wait-Inst 'A' '$s.game -and $s.hasGameplayStarted -and -not $s.isLoading' 120
-    Wait-Inst 'B' '$s.game -and $s.hasGameplayStarted -and $s.connectedToHost -and -not $s.isLoading' 120
+    Wait-Inst 'A' '$s.game -and $s.isMulti -and $s.hasGameplayStarted -and -not $s.isLoading' 120
+    Wait-Inst 'B' '$s.game -and $s.isMulti -and $s.hasGameplayStarted -and $s.connectedToHost -and -not $s.isLoading' 120
     return $code
 }
 
@@ -533,7 +545,15 @@ function Get-LogCount([string]$Inst, [string]$File) {
     return (Get-LogLines $Inst $File).Count
 }
 
-function Save-NewSoloDat {
+function Start-SoloSession {
+    Start-Inst @('A')
+    [void](Invoke-Cmd 'A' 'newgame')
+    Wait-Inst 'A' '$s.game -and -not $s.isMulti -and $s.mode -eq "world.World"' 120
+    [void](Invoke-Cmd 'A' 'intro')
+    Assert-True ((Get-Dump 'A').army.Count -gt 0) 'solo newgame has army'
+}
+
+function Save-CurrentDat {
     $saveDir = Join-Path $Root 'A\save'
     if ($WhatIf) {
         Write-Host "[WhatIf] snapshot $saveDir\*.dat -> A 'console save' -> wait new/updated .dat (15s)"
@@ -571,7 +591,9 @@ function Invoke-BattleSdrag([string[]]$Insts = @('A', 'B')) {
         while ((Get-Date) -lt $deadline -and -not $active) {
             foreach ($i in $Insts) {
                 $d = Get-Dump $i
-                if ($d -and $d.battle -and $d.battle.sbar -and $null -ne $d.battle.sbar.pages -and @($d.battle.sbar.pages).Count -gt 0) {
+                $bar = $d.battle.sbar
+                if ($d.battle.isPlayerTurn -and $bar -and $bar.idx -ge 0 -and $bar.idx -lt $bar.pages.Count -and
+                    ($bar.pages[$bar.idx] | Where-Object { $_ })) {
                     $active = $i
                     break
                 }
@@ -751,11 +773,18 @@ $script:Cases = [ordered]@{
             foreach ($who in 'B', 'A') {
                 Open-UpgradeConverter $who
                 [void](Invoke-Cmd $who 'upsel 0')
-                Wait-Inst $who '$s.upg -and $s.upg.btn -eq $true' 30
-                [void](Invoke-Cmd $who 'upgo')
-                Wait-Inst $who '$s.upg -and $s.upg.btn -eq $true' 30
-                [void](Invoke-Cmd $who 'upgo')
-                Wait-Inst $who '$s.upg -and $s.upg.btn -eq $true' 30
+                foreach ($step in 1, 2) {
+                    Wait-Inst $who '$s.upg.btn -and $s.upg.sel -eq "SwordLegendaryRuin"' 30
+                    $before = Get-Dump $who
+                    Assert-True ($before.upg.cost -gt 0 -and $before.upg.selItem -match ':\d+$') "$who upgrade $step has a price and level"
+                    $level = 1 + [int](([string]$before.upg.selItem -split ':')[-1])
+                    $gold = [int]$before.gold - [int]$before.upg.cost
+                    [void](Invoke-Cmd $who 'upgo')
+                    Wait-Inst $who ('$s.upg.selItem -match "^SwordLegendaryRuin:\d+:' + $level + '$"') 30
+                    foreach ($peer in 'A', 'B') {
+                        Wait-Inst $peer ('$s.gold -eq ' + $gold) 30
+                    }
+                }
                 [void](Invoke-Cmd $who 'upclose')
                 Wait-Inst $who '-not $s.upg' 30
             }
@@ -776,15 +805,22 @@ $script:Cases = [ordered]@{
             [void](Invoke-Cmd 'A' 'console battle b RatInvasion')
             Wait-Inst 'A' '$s.mode -eq "battle.Battle" -and -not $s.isLoading' 90
             Wait-Inst 'B' '$s.mode -eq "battle.Battle" -and -not $s.isLoading' 90
-            $a0 = Get-Dump 'A'; $b0 = Get-Dump 'B'
-            Assert-True ($null -ne $a0.bkids -and $null -ne $b0.bkids) 'baseline bkids present'
             foreach ($pinger in 'A', 'B') {
-                [void](Invoke-Cmd $pinger 'pingu 0')
-                $a1 = Get-Dump 'A'; $b1 = Get-Dump 'B'
-                Assert-True ($a1.bkids -gt $a0.bkids -and $b1.bkids -gt $b0.bkids) "$pinger pingu 0 raised bkids on A & B"
-                Sleep-Step 4
-                $a2 = Get-Dump 'A'; $b2 = Get-Dump 'B'
-                Assert-True ($a2.bkids -le $a0.bkids -and $b2.bkids -le $b0.bkids) "$pinger pingu 0 expired on A & B"
+                foreach ($ping in 'pingu 0', 'pingcell') {
+                    $a0 = Get-Dump 'A'; $b0 = Get-Dump 'B'
+                    Assert-True ($null -ne $a0.bkids -and $null -ne $b0.bkids) 'baseline bkids present'
+                    [void](Invoke-Cmd $pinger $ping)
+                    # The remote marker may arrive a few frames after the local ack.
+                    $deadline = (Get-Date).AddSeconds(2)
+                    do {
+                        $a1 = Get-Dump 'A'; $b1 = Get-Dump 'B'
+                        $visible = $a1.bkids -gt $a0.bkids -and $b1.bkids -gt $b0.bkids
+                    } until ($WhatIf -or $visible -or (Get-Date) -ge $deadline)
+                    Assert-True $visible "$pinger $ping raised bkids on A & B"
+                    Sleep-Step 4
+                    $a2 = Get-Dump 'A'; $b2 = Get-Dump 'B'
+                    Assert-True ($null -ne $a2.bkids -and $null -ne $b2.bkids -and $a2.bkids -le $a0.bkids -and $b2.bkids -le $b0.bkids) "$pinger $ping expired on A & B"
+                }
             }
             Invoke-BattleSdrag @('A', 'B')
             [void](Invoke-Cmd 'A' 'console win')
@@ -896,9 +932,7 @@ $script:Cases = [ordered]@{
         With-SaveBackup {
             Seed-Save $Save
             Start-Inst @('A', 'B')
-            $code = Open-HostSlot 'A' $Save
-            [void](Invoke-Cmd 'B' "join $code")
-            Wait-Inst 'B' ('$s.lobby -and $s.lobby.code -eq "' + $code + '"') 60
+            $code = Join-HostSlot $Save
             # With 2 players in lobby, start runs Lobby.startHost; drop B before ReadyToStart so A starts alone.
             [void](Invoke-Cmd 'A' 'start')
             Wait-Inst 'A' '$s.game -eq $true' 45
@@ -918,7 +952,10 @@ $script:Cases = [ordered]@{
             $bOre = if ($WhatIf) { 3 } else { Get-InvCount $sb 'IronOre' }
             Assert-True ($bUnits.Count -ge 1 -and $bOre -ge 3) 'B owns >=1 unit and >=3 IronOre'
             Save-And-Wait $Save
-            # In-game reload via host (B follows via reload_route)
+            # A no-op in-game reload must not pass on the old session's state.
+            [void](Invoke-Cmd 'B' 'console item IronOre 1')
+            Sleep-Step 2
+            Assert-True ((Get-InvCount (Get-Dump 'B') 'IronOre') -eq ($bOre + 1)) 'B has one unsaved ore'
             [void](Invoke-Cmd 'A' "host $Save")
             Sleep-Step 20
             Wait-Inst 'A' '$s.game -and $s.hasGameplayStarted' 180
@@ -926,25 +963,26 @@ $script:Cases = [ordered]@{
             [void](Invoke-Cmd 'A' 'welcome' -AllowFail)
             Wait-Inst 'A' '$s.game -and $s.hasGameplayStarted -and -not $s.isLoading' 120
             Wait-Inst 'B' '$s.connectedToHost -and $s.hasGameplayStarted -and -not $s.isLoading' 120
-            $sb2 = Get-Dump 'B'
-            if ($WhatIf) {
-                Assert-True $true 'every B unit still owned by B after in-game reload'
-            } else {
+            foreach ($reload in 'in-game', 'cold') {
+                if ($reload -eq 'cold') {
+                    Stop-Started
+                    $null = Start-CoopSession $Save
+                }
+                $sb2 = Get-Dump 'B'
+                Assert-True ($sb2.isMulti -and $sb2.me -ceq $sb.me) "same guest after $reload reload"
                 $bOwnedNow = @($sb2.army | Where-Object { $_.owner -eq $sb2.me } | ForEach-Object { $_.name })
                 foreach ($u in $bUnits) {
-                    Assert-True ($bOwnedNow -contains $u) "unit '$u' still owned by B after in-game reload"
+                    Assert-True ($bOwnedNow -contains $u) "unit '$u' still owned by B after $reload reload"
                 }
+                Assert-True ((Get-InvCount $sb2 'IronOre') -eq $bOre) "B restored saved IronOre count after $reload reload"
             }
-            Assert-True ((Get-InvCount $sb2 'IronOre') -ge $bOre) 'B kept IronOre across in-game reload'
             # Returning player does not stall start
             Kill-Inst 'B'
             Sleep-Step 4
             Save-And-Wait $Save
             Stop-Started
             Start-Inst @('A', 'B')
-            $code3 = Open-HostSlot 'A' $Save
-            [void](Invoke-Cmd 'B' "join $code3")
-            Wait-Inst 'B' ('$s.lobby -and $s.lobby.code -eq "' + $code3 + '"') 60
+            $null = Join-HostSlot $Save
             [void](Invoke-Cmd 'A' 'start')
             Wait-Inst 'A' '$s.game -and $s.hasGameplayStarted' 120
             Sleep-Step 8
@@ -1025,11 +1063,8 @@ $script:Cases = [ordered]@{
                 $soloDir = New-DamagedSaveSet $SoloSave $soloDir
             } else {
                 Clear-SaveDats $saveDir
-                Start-Inst @('A')
-                [void](Invoke-Cmd 'A' 'newgame')
-                Wait-Inst 'A' '$s.game -and -not $s.isMulti -and $s.mode -eq "world.World"' 120
-                [void](Invoke-Cmd 'A' 'intro')
-                $soloName = Save-NewSoloDat
+                Start-SoloSession
+                $soloName = Save-CurrentDat
                 $soloSrc = Join-Path $script:TmpDir 'saves\solo-src.dat'
                 New-Item -ItemType Directory -Force -Path (Split-Path -Parent $soloSrc) | Out-Null
                 Copy-Item -LiteralPath (Join-Path $saveDir $soloName) -Destination $soloSrc -Force
@@ -1211,16 +1246,12 @@ $script:Cases = [ordered]@{
 
     'solo' = {
         With-SaveBackup {
-            Start-Inst @('A')
-            [void](Invoke-Cmd 'A' 'newgame')
-            Wait-Inst 'A' '$s.game -and -not $s.isMulti -and $s.mode -eq "world.World"' 120
-            [void](Invoke-Cmd 'A' 'intro')
-            Assert-True ((Get-Dump 'A').army.Count -gt 0) 'solo newgame has army'
+            Start-SoloSession
             [void](Invoke-Cmd 'A' 'camp')
             Wait-Inst 'A' '$s.mode -eq "world.camp.CampMode"' 60
             [void](Invoke-Cmd 'A' 'camp')
             Wait-Inst 'A' '$s.mode -eq "world.World"' 60
-            $savedFile = Save-NewSoloDat
+            $savedFile = Save-CurrentDat
             Stop-Started
             Start-Inst @('A')
             [void](Invoke-Cmd 'A' "solo $savedFile")
@@ -1292,7 +1323,8 @@ if ($MyInvocation.InvocationName -ne '.') {
             $results.Add([pscustomobject]@{ Case = $c; Status = $status; Detail = $detail })
         }
     } finally {
-        if (-not $WhatIf -and (Test-Path -LiteralPath $script:TmpDir)) {
+        if (-not $WhatIf -and (Test-Path -LiteralPath $script:TmpDir) -and
+            -not (Get-ChildItem -LiteralPath $script:TmpDir -Filter 'save-bak-*')) {
             Remove-DirSafe $script:TmpDir 'D:\TMP\temp'
         }
     }

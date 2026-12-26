@@ -42,17 +42,23 @@ $copy = @('prefs.sav', 'console.json')
 $copyDirs = @('cache')
 $skipTop = @('save', 'winmm.dll', 'Wartales.zip')
 $skipLike = @('_backup-*')
+$overlay = '^res\d+\.pak$'
 
 foreach ($inst in $Instances) {
     $dst = Join-Path $Root $inst
     if (Test-Path -LiteralPath $dst) {
+        if (-not (Test-Path -LiteralPath (Join-Path $dst '.wartales-harness') -PathType Leaf)) { throw "$dst is not a harness copy (no .wartales-harness marker)" }
         if (-not $Force) {
+            # Older copies linked mod packs too. Rename only the harness entry, preserving the data.
+            foreach ($pak in Get-ChildItem -LiteralPath $dst -File -Filter 'res*.pak' | Where-Object Name -Match $overlay) {
+                Rename-Item -LiteralPath $pak.FullName -NewName ($pak.Name + '.disabled')
+                Write-Host "Disabled $($pak.FullName) in the harness copy"
+            }
             Copy-Item -LiteralPath $Dll -Destination (Join-Path $dst 'winmm.dll') -Force
             Write-Host "$dst exists: test winmm.dll refreshed (-Force rebuilds the copy)"
             continue
         }
         # Only ever delete our own copy: a hardlink tree never owns the data.
-        if (-not (Test-Path -LiteralPath (Join-Path $dst '.wartales-harness'))) { throw "$dst is not a harness copy (no .wartales-harness marker); not deleting" }
         Remove-Item -LiteralPath $dst -Recurse -Force
     }
     New-Item -ItemType Directory -Force $dst | Out-Null
@@ -63,7 +69,7 @@ foreach ($inst in $Instances) {
         if ($skipTop -contains $name) { return }
         foreach ($p in $skipLike) { if ($name -like $p) { return } }
         # Skip non-vanilla mod paks (e.g. res1.pak) that can break CDB load on fresh instances.
-        if ($name -match '^res\d+\.pak$') { return }
+        if ($name -match $overlay) { return }
         if ($_.PSIsContainer) {
             if ($copyDirs -contains $name) {
                 Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $dst $name) -Recurse -Force
