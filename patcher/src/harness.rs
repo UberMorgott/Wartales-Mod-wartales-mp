@@ -327,8 +327,10 @@ struct Ctx {
     bunit_played: RefField,
     active_skills: RefFun,
     can_use: RefFun,
+    get_switched_skill: RefFun,
     skill_t: RefType,
     skill_id: RefField,
+    skill_mode: RefField,
     battle_t: RefType,
     battle_cur: RefField,
     battle_player_turn: RefField,
@@ -1139,9 +1141,14 @@ fn plan(code: &Bytecode) -> Result<Ctx> {
     let can_use = cu.findex;
     let skill_t = *fun_args(code, cu).get(1).context("canUseSkill: no skill")?;
     want_sig(code, can_use, &[bunit_t, skill_t], bool_t, "canUseSkill")?;
+    let get_switched_skill = mfn(unit_t, "getSwitchedSkill", &[unit_t, skill_t], skill_t)?;
     let skill_id = field_of_virtual(code, skill_t, "id")?;
     if skill_id.1 != str_t {
         bail!("skill id is not a String");
+    }
+    let skill_mode = field_of_virtual(code, skill_t, "mode")?;
+    if skill_mode.1 != i32_t {
+        bail!("skill mode is not an i32");
     }
     let arr_arr = field(code, arr_t, "array")?;
     if !matches!(code.types[arr_arr.1 .0], Type::Array) {
@@ -1287,8 +1294,10 @@ fn plan(code: &Bytecode) -> Result<Ctx> {
         bunit_played: typed(code, bunit_t, "apSkillPlayed", proxy_t)?,
         active_skills,
         can_use,
+        get_switched_skill,
         skill_t,
         skill_id: skill_id.0,
+        skill_mode: skill_mode.0,
         battle_t,
         battle_cur: typed(code, battle_t, "currentUnit", bunit_t)?,
         battle_player_turn: typed(code, battle_t, "isPlayerTurn", bool_t)?,
@@ -5588,6 +5597,7 @@ fn build(
     a.gg(res, s_noelem);
     a.fld(bu, battle, c.battle_cur);
     a.if_null(bu, "ack");
+    a.fld(unit, bu, c.bunit_data);
     a.call(list, c.active_skills, &[bu]);
     a.if_null(list, "ack");
     a.fld(n, list, c.arr_len);
@@ -5610,6 +5620,21 @@ fn build(
     a.op(Opcode::Incr { dst: ix });
     a.op(Opcode::ToVirtual { dst: skill, src: d });
     a.if_null(skill, "sk_loop");
+    // Switch skills (mode == 9) throw in battle.skill.Skill.s_getAllowedTargets unless resolved first.
+    a.if_null(unit, "sk_resolved");
+    a.call(skill, c.get_switched_skill, &[unit, skill]);
+    a.if_null(skill, "sk_loop");
+    a.label("sk_resolved");
+    a.fld(i, skill, c.skill_mode);
+    a.int(kk, k9);
+    a.jmp(
+        Opcode::JEq {
+            a: i,
+            b: kk,
+            offset: 0,
+        },
+        "sk_loop",
+    );
     a.fld(s2, skill, c.skill_id);
     a.if_null(s2, "sk_loop");
     a.call(i, c.index_of, &[s2, s, ni]);
@@ -7502,11 +7527,32 @@ fn build(
     });
     w.a.op(Opcode::Incr { dst: ix });
     w.a.op(Opcode::ToVirtual { dst: skill, src: d });
+    w.a.if_null(skill, "dsk_resolved");
+    w.a.if_null(unit, "dsk_resolved");
+    w.a.call(skill, c.get_switched_skill, &[unit, skill]);
+    w.a.label("dsk_resolved");
     w.lit(code, "{\"id\":");
+    w.a.op(Opcode::Null { dst: s });
+    w.a.op(Opcode::Bool {
+        dst: b,
+        value: ValBool(false),
+    });
+    w.a.if_null(skill, "dsk_emit");
     w.a.fld(s, skill, c.skill_id);
+    w.a.fld(i, skill, c.skill_mode);
+    w.a.int(kk, k9);
+    w.a.jmp(
+        Opcode::JEq {
+            a: i,
+            b: kk,
+            offset: 0,
+        },
+        "dsk_emit",
+    );
+    w.a.call(b, c.can_use, &[bu, skill]);
+    w.a.label("dsk_emit");
     w.str_q(s);
     w.lit(code, ",\"ok\":");
-    w.a.call(b, c.can_use, &[bu, skill]);
     w.val(b);
     w.lit(code, "}");
     w.a.go("skills_loop");
@@ -8505,6 +8551,28 @@ mod tests {
                 .ops
                 .iter()
                 .any(|op| crate::diag::call_of(op).is_some_and(|(f, _)| f == fun)));
+        }
+        let can_use_sites: Vec<usize> = tick
+            .ops
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, op)| {
+                crate::diag::call_of(op)
+                    .filter(|&(f, _)| f == p.can_use)
+                    .map(|_| idx)
+            })
+            .collect();
+        assert_eq!(can_use_sites.len(), 2);
+        for &site in &can_use_sites {
+            let win = &tick.ops[site.saturating_sub(25)..site];
+            assert!(win
+                .iter()
+                .any(|op| crate::diag::call_of(op).is_some_and(|(f, _)| f == p.get_switched_skill)));
+            assert!(win.iter().any(|op| matches!(
+                op,
+                Opcode::Field { obj, field, .. }
+                    if *field == p.skill_mode && tick.regs[obj.0 as usize] == p.skill_t
+            )));
         }
         assert!(tick.ops.iter().any(|op| matches!(
             op,
