@@ -1,6 +1,7 @@
 //! UPnP Internet Gateway Device: SSDP discovery, then SOAP over a minimal
 //! HTTP/1.1 client (std TcpStream, one request per connection).
 
+use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
@@ -17,6 +18,26 @@ pub(super) struct Igd {
     service_type: String,
     local_ip: Option<IpAddr>,
 }
+
+/// UPnP errorCode OnlyPermanentLeasesSupported.
+const ONLY_PERMANENT_LEASES: u32 = 725;
+
+/// The router's own refusal of a SOAP action.
+#[derive(Debug)]
+struct Fault {
+    action: String,
+    status: String,
+    code: Option<u32>, // UPnP errorCode
+}
+
+impl fmt::Display for Fault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "upnp: {} returned {}", self.action, self.status)?;
+        self.code.map_or(Ok(()), |c| write!(f, " (UPnP error {c})"))
+    }
+}
+
+impl std::error::Error for Fault {}
 
 const IGD_SERVICES: [&str; 3] = [
     "urn:schemas-upnp-org:service:WANIPConnection:1",
@@ -115,7 +136,13 @@ impl Igd {
             Duration::from_secs(8),
         )?;
         if status.split(' ').next() != Some("200") {
-            bail!("upnp: {action} returned {status}");
+            let code = inner_text(&out, "errorCode").trim().parse().ok();
+            return Err(Fault {
+                action: action.into(),
+                status,
+                code,
+            }
+            .into());
         }
         Ok(out)
     }
@@ -130,13 +157,37 @@ impl Igd {
             .map_err(|_| anyhow!("upnp: bad external ip {raw:?}"))
     }
 
-    /// Forwards a public TCP port to us.
+    /// Our LAN address may have changed since the discovery.
+    pub(super) fn refresh_local_ip(&mut self) {
+        let gateway = split_url(&self.control_url)
+            .ok()
+            .and_then(|(host, _)| host.split(':').next()?.parse().ok());
+        if let Some(ip) = gateway.and_then(local_ip_towards) {
+            self.local_ip = Some(ip);
+        }
+    }
+
+    /// Forwards a public TCP port to us, or renews that; returns the lease
+    /// granted (zero = permanent, for a router that takes nothing else).
     pub(super) fn add_port_mapping(
         &self,
         port: u16,
         description: &str,
         lease: Duration,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Duration> {
+        match self.map_for(port, description, lease) {
+            Err(e)
+                if e.downcast_ref::<Fault>()
+                    .is_some_and(|f| f.code == Some(ONLY_PERMANENT_LEASES)) =>
+            {
+                self.map_for(port, description, Duration::ZERO)?;
+                Ok(Duration::ZERO)
+            }
+            r => r.map(|()| lease),
+        }
+    }
+
+    fn map_for(&self, port: u16, description: &str, lease: Duration) -> anyhow::Result<()> {
         let Some(local) = self.local_ip else {
             bail!("upnp: local address unknown")
         };
@@ -480,6 +531,44 @@ pub(super) mod tests {
             }
         });
         (igd, seen)
+    }
+
+    impl Igd {
+        pub(in crate::nat) fn move_to(&mut self, ip: IpAddr) {
+            self.local_ip = Some(ip);
+        }
+    }
+
+    /// Error 725: the same mapping is asked for again without a lease time;
+    /// any other error is final.
+    #[test]
+    fn permanent_lease_when_the_router_takes_no_other() {
+        let fault = |code: u32| {
+            move |req: &str| {
+                if req.contains("<NewLeaseDuration>0<") {
+                    return "HTTP/1.1 200 OK\r\n\r\n".into();
+                }
+                format!(
+                    "HTTP/1.1 500 Internal Server Error\r\n\r\n<s:Envelope xmlns:s=\"x\"><s:Body><s:Fault>\
+                     <detail><UPnPError><errorCode>{code}</errorCode></UPnPError></detail></s:Fault></s:Body></s:Envelope>"
+                )
+            }
+        };
+        let two_hours = Duration::from_secs(7200);
+        let (igd, seen) = router(fault(725));
+        let lease = igd.add_port_mapping(14250, "wartales-mp", two_hours);
+        assert_eq!(lease.unwrap(), Duration::ZERO);
+        assert_eq!(seen.lock().unwrap().len(), 2);
+
+        let (igd, seen) = router(fault(718));
+        let e = igd
+            .add_port_mapping(14250, "wartales-mp", two_hours)
+            .unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "upnp: AddPortMapping returned 500 Internal Server Error (UPnP error 718)"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
     const DESC: &str = "<?xml version=\"1.0\"?>\

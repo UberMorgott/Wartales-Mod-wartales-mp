@@ -273,6 +273,12 @@ fn run() {
         });
     }
     drop(errs);
+    {
+        // The router drops the port mapping when its lease runs out, and in a
+        // running game nobody asks for the endpoint again.
+        let mapper = mapper.clone();
+        service(&log, "nat-renew", move || mapper.keep_mapped());
+    }
 
     // Warm the public endpoint up so the first join code is instant.
     if let Some(ps) = ps.clone() {
