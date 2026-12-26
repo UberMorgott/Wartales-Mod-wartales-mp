@@ -17,29 +17,29 @@ $crate = Join-Path $repo 'winmm'
 if ($Test -and $WeaponSwap) { throw '-Test and -WeaponSwap do not combine' }
 $out = Join-Path $repo $(if ($Test) { 'dist-test' } elseif ($WeaponSwap) { 'dist-weaponswap' } else { 'dist' })
 $target = if ($Test) { 'target-test' } elseif ($WeaponSwap) { 'target-weaponswap' } else { 'target' }
+$target = if ($env:CARGO_TARGET_DIR) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($env:CARGO_TARGET_DIR) } else { Join-Path $crate $target }
 
 # Shown by the start-up splash and in wartales-mp.log (modver build stamp).
 $env:WMP_VERSION = (Get-Content -LiteralPath (Join-Path $repo 'VERSION') -Raw).Trim()
 if ($env:WMP_VERSION -notmatch '^[0-9A-Za-z.+-]+$') { throw "bad VERSION '$env:WMP_VERSION'" }
 $env:WARTALES_MP_BUILD = (git -C $repo rev-parse --short=12 HEAD).Trim()
 
-$cargo = @('build', '--release', '--manifest-path', (Join-Path $crate 'Cargo.toml'), '--target-dir', (Join-Path $crate $target))
+$cargo = @('build', '--release', '--manifest-path', (Join-Path $crate 'Cargo.toml'), '--target-dir', $target)
 if ($Test) { $cargo += @('--features', 'harness') }
 if ($WeaponSwap) { $cargo += @('--features', 'weaponswap') }
 & cargo @cargo
 if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
-$built = Join-Path $crate "$target\release\winmm.dll"
+$built = Join-Path $target 'release\winmm.dll'
 
-# Every part of the harness seam reads WARTALES_MP_TEST_INSTANCE or carries
-# WMP_TEST_SEAM; a release file must contain neither (ASCII or UTF-16).
+# Require all harness markers in -Test and none in release (ASCII or UTF-16).
 $latin = [Text.Encoding]::GetEncoding(28591)
 $text = $latin.GetString([IO.File]::ReadAllBytes($built))
 if ($text.Contains('WMP_PROFILER')) { throw "profiler leaked into $built" }
-$hit = foreach ($m in 'WMP_TEST_SEAM', 'WARTALES_MP_TEST_INSTANCE') {
-    if ($text.Contains($m) -or $text.Contains(($m.ToCharArray() -join "`0"))) { $m }
+foreach ($m in 'WMP_TEST_SEAM', 'WARTALES_MP_TEST_INSTANCE', 'WARTALES_MP_TEST_SDR') {
+    $hit = $text.Contains($m) -or $text.Contains(($m.ToCharArray() -join "`0"))
+    if ($Test -and -not $hit) { throw "test build missing $m in $built" }
+    if (-not $Test -and $hit) { throw "release build carries the harness seam ($m): $built" }
 }
-if ($Test -and -not $hit) { throw "test build carries no harness seam: $built" }
-if (-not $Test -and $hit) { throw "release build carries the harness seam ($($hit -join ', ')): $built" }
 
 New-Item -ItemType Directory -Force $out | Out-Null
 Copy-Item -LiteralPath $built -Destination (Join-Path $out 'winmm.dll') -Force

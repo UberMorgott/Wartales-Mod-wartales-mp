@@ -117,6 +117,35 @@ fn remove_old_install(local: &std::path::Path, program_data: Option<&std::path::
     }
 }
 
+/// Both remote transports must enter the relay as guests, even without UDP.
+fn open_tunnels(
+    bridge: &sdrbridge::Bridge,
+    log: &Log,
+    open_udp: impl FnOnce(&str) -> anyhow::Result<Arc<punch::Socket>>,
+) -> (Option<TcpListener>, Option<Arc<punch::Socket>>) {
+    let bound = TcpListener::bind("127.0.0.1:0").and_then(|ln| Ok((ln.local_addr()?, ln)));
+    let (to, ln) = match bound {
+        Ok(pair) => pair,
+        Err(e) => {
+            logf!(
+                log,
+                "relay: no tunnel listener ({e}); UDP and SDR tunnels unavailable"
+            );
+            return (None, None);
+        }
+    };
+    bridge.set_relay(to);
+    let ps = open_udp(&to.to_string())
+        .map_err(|e| {
+            logf!(
+                log,
+                "punch: no UDP socket ({e:#}); join codes need a reachable TCP port"
+            );
+        })
+        .ok();
+    (Some(ln), ps)
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "one startup sequence, read top to bottom as run.go was"
@@ -173,7 +202,10 @@ fn run() {
 
     // The SDR bridge follows the in-process Steam side for as long as we run,
     // because the game's Steam API comes up after us.
-    let bridge = sdrbridge::Bridge::new(Arc::new(crate::steam::Sdr), log.clone());
+    let wire: Arc<dyn sdrbridge::Wire> = Arc::new(crate::steam::Sdr);
+    #[cfg(feature = "harness")]
+    let wire = sdrbridge::harness::wire(wire);
+    let bridge = sdrbridge::Bridge::new(wire, log.clone());
     let mut key = [0u8; 4];
     crate::rand_bytes(&mut key);
 
@@ -185,22 +217,9 @@ fn run() {
     } else {
         nat::STUN_SERVERS
     };
-    let opened = TcpListener::bind("127.0.0.1:0")
-        .map_err(anyhow::Error::from)
-        .and_then(|ln| {
-            let to = ln.local_addr()?.to_string();
-            Ok((punch::open(port, &to, servers, log.clone())?, ln))
-        });
-    let (ps, tunnels) = match opened {
-        Ok((ps, ln)) => (Some(ps), Some(ln)),
-        Err(e) => {
-            logf!(
-                log,
-                "punch: no UDP socket ({e:#}); join codes need a reachable TCP port"
-            );
-            (None, None)
-        }
-    };
+    let (tunnels, ps) = open_tunnels(&bridge, &log, |to| {
+        punch::open(port, to, servers, log.clone())
+    });
 
     // A connection arriving on the public port from the internet is the only
     // proof the endpoint is reachable; UPnP and STUN are hints.
@@ -269,7 +288,7 @@ fn run() {
             let (rl, log2, on_link) = (rl.clone(), log.clone(), on_link.clone());
             service(&log, "relay-tunnels", move || {
                 if let Err(e) = rl.serve_tunnels(&ln, move |c| on_link(c)) {
-                    logf!(log2, "relay: the punch tunnels' listener failed: {e}");
+                    logf!(log2, "relay: the tunnel listener failed: {e}");
                 }
             });
         }
@@ -521,6 +540,14 @@ mod harness {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sdr_listener_survives_udp_failure() {
+        let b = sdrbridge::Bridge::new(sdrbridge::switch::Switch::new().add(1), Log::discard());
+        let (ln, ps) = open_tunnels(&b, &Log::discard(), |_| anyhow::bail!("UDP failed"));
+        assert!(ps.is_none() && b.has_relay());
+        assert!(ln.unwrap().local_addr().unwrap().ip().is_loopback());
+    }
 
     #[test]
     fn remove_old_install_deletes_only_old_files() {

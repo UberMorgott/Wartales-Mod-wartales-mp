@@ -1,3 +1,4 @@
+mod mixed;
 use super::switch::Switch;
 use super::*;
 use crate::conn::Io;
@@ -236,7 +237,7 @@ fn stop_ends_streams() {
 fn overflow_drains_then_fails() {
     let sw = Switch::new();
     let b = Bridge::new(sw.add(7), Log::discard());
-    let p = b.new_peer(&mut b.mu.lock().unwrap(), 7);
+    let p = b.new_peer(&mut b.mu.lock().unwrap(), 7, false);
     for _ in 0..=PEER_QUEUE {
         p.push(vec![OP_DATA, b'x']);
     }
@@ -265,7 +266,7 @@ impl Wire for ResetWire {
             reason: String::new(),
         }
     }
-    fn send(&self, _: u64, p: &[u8]) -> Result<(), String> {
+    fn send(&self, _: u64, _: i32, p: &[u8]) -> Result<(), String> {
         if p[0] == OP_FIN {
             drop(self.fin.lock().unwrap().take());
             let _ = self.release.lock().unwrap().recv();
@@ -274,7 +275,7 @@ impl Wire for ResetWire {
         }
         Ok(())
     }
-    fn recv(&self) -> Vec<(u64, Vec<u8>)> {
+    fn recv(&self, _: i32) -> Vec<(u64, Vec<u8>)> {
         Vec::new()
     }
     fn set_lobby_invite(&self, _: &str) -> bool {
@@ -292,7 +293,7 @@ fn dial_retires_old_stream_before_reset() {
         data_frames: Mutex::new(0),
     });
     let b = Bridge::new(wire.clone(), Log::discard());
-    let old = b.new_peer(&mut b.mu.lock().unwrap(), 123);
+    let old = b.new_peer(&mut b.mu.lock().unwrap(), 123, false);
     let dialed = {
         let b = b.clone();
         std::thread::spawn(move || b.dial(123).map(|_| ()))
@@ -345,8 +346,8 @@ fn dead_peer_ends_the_stream() {
     });
     let pump = |b: &Bridge, w: &Arc<super::switch::Endpoint>| {
         b.tick(MAX_TICK);
-        for (p, m) in w.recv() {
-            b.deliver(p, m);
+        for (p, m) in w.recv(CHANNEL) {
+            b.deliver(p, CHANNEL, m);
         }
     };
     let gc = gb.dial(HOST).unwrap();
@@ -390,8 +391,8 @@ fn peer_without_pings_is_kept() {
         .expect("the old peer was dropped");
 
     let ob = Bridge::new(old.clone(), Log::discard());
-    let p = ob.new_peer(&mut ob.mu.lock().unwrap(), 822);
-    let got = old.recv();
+    let p = ob.new_peer(&mut ob.mu.lock().unwrap(), 822, false);
+    let got = old.recv(CHANNEL);
     let pings = got.iter().filter(|(_, m)| m[..] == [OP_PING]).count();
     assert!((300..=400).contains(&pings), "{pings} pings in an hour");
     for (_, m) in got.into_iter().rev().take(5).rev() {
@@ -409,16 +410,16 @@ impl Wire for SmallBuffer {
     fn status(&self) -> Status {
         self.0.status()
     }
-    fn send(&self, peer: u64, msg: &[u8]) -> Result<(), String> {
+    fn send(&self, peer: u64, channel: i32, msg: &[u8]) -> Result<(), String> {
         let mut n = self.1.lock().unwrap();
         *n += 1;
-        if msg.len() > 1 && *n % 3 != 0 {
+        if msg.len() > 1 && !n.is_multiple_of(3) {
             return Err("SendMessageToUser failed: EResult 25".into());
         }
-        self.0.send(peer, msg)
+        self.0.send(peer, channel, msg)
     }
-    fn recv(&self) -> Vec<(u64, Vec<u8>)> {
-        self.0.recv()
+    fn recv(&self, channel: i32) -> Vec<(u64, Vec<u8>)> {
+        self.0.recv(channel)
     }
     fn set_lobby_invite(&self, invite: &str) -> bool {
         self.0.set_lobby_invite(invite)
@@ -455,6 +456,8 @@ fn tunnel_to_the_relay() {
         }
     };
     until("no ping", &|| gb.pings(HOST) && hb.pings(GUEST));
+    link.enable_tunnel(1);
+    hlink.enable_tunnel(1);
     let door = gb.relay_addr(HOST).unwrap();
     assert_eq!(gb.relay_addr(HOST).unwrap(), door);
     assert_eq!(gb.relay_host(&door), Some(HOST));
@@ -514,26 +517,37 @@ fn tunnel_refusals() {
     relay.set_nonblocking(true).unwrap();
     let (hb, _hr) = start(&sw, HOST);
     hb.set_relay(relay.local_addr().unwrap());
-    hb.set_on_peer(|_, _| {});
+    hb.set_on_peer(|c, _| c.enable_tunnel(1));
     let (gb, _gr) = start(&sw, GUEST);
     let link = gb.dial(HOST).unwrap();
     link.write_all(b"hello\n").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
     while !gb.pings(HOST) {
+        assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(10));
     }
     let say = |b: &Arc<Bridge>, host, what: &[u8]| {
         let mut c = std::net::TcpStream::connect(b.relay_addr(host).unwrap()).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
         let _ = io::Write::write_all(&mut c, what);
-        matches!(c.read(&mut [0; 1]), Ok(0) | Err(_))
+        match c.read(&mut [0; 1]) {
+            Ok(n) => n == 0,
+            Err(e) => !crate::conn::is_timeout(&e),
+        }
     };
+    // Ping support alone does not negotiate tunnels, in either direction.
+    assert!(say(&gb, HOST, b"GET / HTTP/1.1\r\n"));
+    assert!(relay.accept().is_err(), "ping was mistaken for a hello ack");
+    link.enable_tunnel(1);
     assert!(say(&gb, HOST, b"{\"uid\":1,\"cmd\":\"link/hello\"}\n"));
     assert!(relay.accept().is_err(), "a proxy-link reached the relay");
 
-    // v0.3.10 never pings.
+    // Even if a ping arrived from an earlier version of this link.
     let old = sw.add(HOST + 1);
     let _link = gb.dial(HOST + 1).unwrap();
+    gb.deliver(HOST + 1, CHANNEL, vec![OP_PING]);
     assert!(say(&gb, HOST + 1, b"GET / HTTP/1.1\r\n"));
-    let sent = old.recv();
+    assert_eq!(old.recv(GAME_CHANNEL), []);
+    let sent = old.recv(CHANNEL);
     assert!(sent.iter().all(|(_, m)| m[0] <= OP_PING), "{sent:?}");
 }

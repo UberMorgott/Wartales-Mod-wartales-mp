@@ -62,6 +62,7 @@ pub trait Peer: Send + Sync {
     fn tunnel(&self) -> bool {
         false
     }
+    fn retire_sdr(&self) {}
     /// Sends a server initiated command; never waits on the peer.
     fn push(&self, cmd: &str, args: &RawValue);
 }
@@ -94,6 +95,9 @@ impl Peer for link::Peer {
     }
     fn tunnel(&self) -> bool {
         link::Peer::tunnel(self)
+    }
+    fn retire_sdr(&self) {
+        self.retire();
     }
     fn push(&self, cmd: &str, args: &RawValue) {
         link::Peer::push(self, cmd, &args);
@@ -419,9 +423,6 @@ impl Server {
     pub fn new(opt: Options) -> Arc<Server> {
         let mut nonce = [0u8; 4];
         crate::rand_bytes(&mut nonce);
-        if let Some(b) = &opt.bridge {
-            b.set_relay(([127, 0, 0, 1], opt.relay_port).into());
-        }
         Arc::new_cyclic(|me| Server {
             opt,
             me: me.clone(),
@@ -698,11 +699,12 @@ impl Server {
                 );
                 anyhow::bail!("Invalid join code");
             }
-            if !u.steam.is_empty() && uid::steam_id64(&u.steam) != Some(peer) {
+            if uid::steam_id64(&u.game) != Some(peer)
+                || (!u.steam.is_empty() && uid::steam_id64(&u.steam) != Some(peer)) {
                 logf!(
                     log,
-                    "sdr-link: stream from {peer} refused: its hello claims Steam id {:?}",
-                    u.steam
+                    "sdr-link: stream from {peer} refused: its hello claims Steam id {:?}, game id {:?}",
+                    u.steam, u.game
                 );
                 anyhow::bail!("Steam id does not match the connection");
             }
@@ -725,6 +727,7 @@ impl Server {
             sdr,
             |u| {
                 accept(u)?;
+                u.tunnel &= sdr && self.opt.bridge.as_ref().is_some_and(|b| b.has_relay());
                 self.note_guest_mod(&u.name, u.r#mod.as_ref());
                 Ok(())
             },
@@ -927,29 +930,17 @@ impl Server {
     ///     bridge (sdrbridge::tunnel). Those with an older wartales-mp cannot:
     ///     then a message naming them. It is not a platform id, so the same
     ///     callback shows it and the start fails cleanly;
-    ///   - a lobby made under transport sdr whose members all have Steam ids:
-    ///     the host's id, what the game's own isSteamOnly test chose.
     ///
     /// Transport direct keeps the relay whatever the links.
     fn start_answer(&self) -> Value {
         let relay = self.instance_answer(&format!("127.0.0.1:{}", self.opt.relay_port));
-        if self.opt.transport == MODE_DIRECT {
-            return relay;
-        }
         let mut host: Option<PeerRef> = None;
         let (mut steam, mut direct) = (Vec::new(), Vec::new());
         let mut stuck = Vec::new(); // those of steam that cannot reach our relay
-        let mut steam_only = String::new(); // the owner of an SDR lobby of Steam ids only
         {
             let l = self.lobbies();
             if let Some(lb) = l.by_id.get(&l.invite_lobby) {
-                if lb.transport == Transport::Sdr && !lb.users.is_empty() {
-                    steam_only.clone_from(&lb.owner);
-                }
                 for u in &lb.users {
-                    if !uid::is_steam(&u.id) {
-                        steam_only.clear();
-                    }
                     if !u.peer.remote() {
                         if u.id == lb.owner {
                             host = Some(u.peer.clone());
@@ -967,13 +958,6 @@ impl Server {
         }
         let log = &self.opt.log;
         let host_game = host.map_or_default(|h| h.game_id());
-        if !steam_only.is_empty() {
-            logf!(
-                log,
-                "master: game start: SDR lobby of Steam ids: the game's Steam path ({steam_only})"
-            );
-            return json!({"serverID": steam_only});
-        }
         if steam.is_empty() {
             logf!(
                 log,
@@ -982,7 +966,7 @@ impl Server {
             );
             return relay;
         }
-        if direct.is_empty() && uid::is_steam(&host_game) {
+        if self.opt.transport != MODE_DIRECT && direct.is_empty() && uid::is_steam(&host_game) {
             logf!(
                 log,
                 "master: game start: {} guest(s), all over SDR: the game's Steam path ({host_game})",
@@ -999,7 +983,7 @@ impl Server {
             );
             return relay;
         }
-        if direct.is_empty() {
+        if direct.is_empty() && !uid::is_steam(&host_game) {
             logf!(
                 log,
                 "master: game start REFUSED: the guests joined over SDR, but the host has no Steam id"

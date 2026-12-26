@@ -2154,12 +2154,19 @@ fn build_uid(code: &mut Bytecode, c: &Ctx) -> Result<RefFun> {
     a.if_null(e, "ret");
     a.fld(id, u, c.user_id);
     a.if_null(id, "ret");
-    a.int(k, k1);
-    a.op(Opcode::Null { dst: ni });
-    a.call(id, c.substr, &[id, k, ni]);
-    a.gg(s, s_x);
-    a.call(s, c.add, &[s, e]);
-    a.call(s, c.add, &[s, id]);
+    if std::env::var("WARTALES_MP_TEST_SDR").as_deref() == Ok("1")
+        && std::env::var("WARTALES_MP_TEST_INSTANCE").as_deref() == Ok("2")
+    {
+        // Match the socket peer's synthetic SteamID in sdrbridge/harness.rs.
+        a.gg(s, str_global(code, c.str_t, "S02332211"));
+    } else {
+        a.int(k, k1);
+        a.op(Opcode::Null { dst: ni });
+        a.call(id, c.substr, &[id, k, ni]);
+        a.gg(s, s_x);
+        a.call(s, c.add, &[s, e]);
+        a.call(s, c.add, &[s, id]);
+    }
     a.fld(id, u, c.user_name);
     a.call(u, c.user_make, &[s, id]);
     a.gg(id, s_log);

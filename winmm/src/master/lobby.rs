@@ -540,7 +540,7 @@ impl Server {
             );
             bail!("Cannot join: your wartales-mp version does not send a player id; update it");
         }
-        let mut found = false;
+        let mut replaced = None;
         if let Some(u) = lb.users.iter_mut().find(|u| u.id == id) {
             // A guest reconnecting over a new link takes its slot over; the
             // local game's slot is never taken by a remote peer, whatever id
@@ -555,10 +555,10 @@ impl Server {
                 bail!("Already in lobby");
             }
             u.data.clone_from(&data);
-            u.peer = p.clone();
+            replaced = Some(std::mem::replace(&mut u.peer, p.clone()));
             u.name = p.name();
-            found = true;
         }
+        let found = replaced.is_some();
         if !found {
             if lb
                 .max_players
@@ -590,7 +590,10 @@ impl Server {
                 p.name()
             );
         }
-        if found {
+        if let Some(old) = replaced {
+            if !same(&old, p) && old.over_sdr() {
+                old.retire_sdr();
+            }
             logf!(log, "master: {} ({id}) rejoined lobby {lid}", p.name());
         } else {
             // MPLobby.onCommand@54985 runs haxe.Unserializer over args.data and
@@ -745,6 +748,11 @@ impl Server {
         let lid = text(a, "id");
         if !self.lobbies().by_id.contains_key(&lid) {
             bail!("Unknown lobby {lid}");
+        }
+        #[cfg(feature = "harness")]
+        if let Some(short) = crate::sdrbridge::harness::host_code(self.opt.link_key) {
+            self.lobbies().codes.insert(short.clone(), lid);
+            return Ok(Some(json!({"shortCode": short})));
         }
         let mut ep = self.endpoint_route_with_reachability(self.opt.endpoint.as_ref());
         let mut punch = self.punch_code(ep.as_ref().ok().copied());
@@ -907,19 +915,14 @@ impl Server {
         if let Ok(code::Code { reply: Some(r), .. }) = c {
             return Err(self.punch_reply(r));
         }
-        // A direct code asks for a direct link: the host takes the game's
-        // transport from the links, so a player told to join by code must not
-        // stay on the Steam link to the same host (start_answer's mixed lobby).
-        let direct = matches!(
-            c,
-            Ok(code::Code {
-                endpoint: Some(_),
-                steam: None,
-                ..
-            })
-        );
+        // Reuse a link only if this code offers its route. A Steam-only
+        // invitation after a direct join must really switch back to SDR.
         let old = self.uplink();
-        if let Some(cl) = old.as_ref().filter(|cl| !direct || cl.sdr_host().is_none()) {
+        if let Some(cl) = old.as_ref().filter(|cl| match c {
+            Ok(code) if cl.sdr_host().is_some() => code.steam.is_some(),
+            Ok(code) => code.endpoint.is_some(),
+            Err(_) => true, // a bare lobby id
+        }) {
             let ask = if cmd == "lobby/infoInvite" {
                 Some(to_raw(&json!({"invite": short}))) // may be a bare lobby id
             } else {

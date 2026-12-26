@@ -3,14 +3,14 @@
 //! master-to-master lobby traffic needs no public endpoint at all.
 //!
 //! The SDR side is a `Wire`: in the game `crate::steam::Sdr` (direct calls into
-//! the in-process transport, channel 100), in tests `switch::Switch`.
+//! the in-process transport, channels 100 and 101), in tests `switch::Switch`.
 //!
 //! Inside each SDR message the stream layer adds one byte: 1 = data, 2 = end
 //! of stream (the peer closed its side), 3 = ping. A process that dies sends no
 //! end of stream and Steam reports nothing, so both sides ping and a stream
 //! gone silent is closed. v0.3.10 reads a ping as empty data and sends none; a
 //! peer that never pinged is never closed for its silence. 4, 5 and 6 carry the
-//! game's relay connection (see tunnel) and go only to a peer that pings.
+//! game's relay connection (see tunnel) on channel 101 after a negotiated hello.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, ErrorKind};
@@ -23,6 +23,8 @@ use crate::conn::{Conn, ConnRef};
 use crate::sendq::Queue;
 use crate::{logf, Log};
 
+#[cfg(feature = "harness")]
+pub mod harness;
 mod tunnel;
 
 #[cfg(test)]
@@ -31,7 +33,8 @@ pub mod switch;
 /// The SDR channel the master-link uses. The game's SteamService only uses
 /// channel 0 and the shim serves it channels 0..7, so nothing the game does
 /// can reach this one.
-pub const CHANNEL: u32 = 100;
+pub const CHANNEL: i32 = 100;
+pub const GAME_CHANNEL: i32 = 101;
 
 const OP_DATA: u8 = 1;
 const OP_FIN: u8 = 2;
@@ -76,13 +79,13 @@ pub struct Status {
     pub reason: String,
 }
 
-/// What the bridge needs from SDR, on CHANNEL.
+/// What the bridge needs from SDR. Channels are ordered independently.
 pub trait Wire: Send + Sync {
     fn status(&self) -> Status;
     /// One reliable message to peer; Err(text) when Steam refused it.
-    fn send(&self, peer: u64, msg: &[u8]) -> Result<(), String>;
+    fn send(&self, peer: u64, channel: i32, msg: &[u8]) -> Result<(), String>;
     /// What arrived since the last call, with the sender; never blocks.
-    fn recv(&self) -> Vec<(u64, Vec<u8>)>;
+    fn recv(&self, channel: i32) -> Vec<(u64, Vec<u8>)>;
     /// The desired friends-list lobby invite ("" clears); false if invalid.
     fn set_lobby_invite(&self, invite: &str) -> bool;
 }
@@ -167,13 +170,15 @@ impl Bridge {
             let mut last = Instant::now();
             while !stop.load(Ordering::SeqCst) {
                 let now = Instant::now();
+                let mut idle = true;
+                for channel in [CHANNEL, GAME_CHANNEL] {
+                    for (peer, msg) in self.wire.recv(channel) {
+                        idle = false;
+                        self.deliver(peer, channel, msg);
+                    }
+                }
                 let game = self.tick((now - last).min(MAX_TICK));
                 last = now;
-                let got = self.wire.recv();
-                let idle = got.is_empty();
-                for (peer, msg) in got {
-                    self.deliver(peer, msg);
-                }
                 std::thread::sleep(Duration::from_millis(if idle && !game { 20 } else { 1 }));
             }
         });
@@ -216,7 +221,9 @@ impl Bridge {
                 let _w = self.wmu.lock().unwrap();
                 if p.st.lock().unwrap().end.is_none() {
                     // Not self.send: a hiccup must not end a stream nobody writes to.
-                    let _ = self.wire.send(p.id, &[OP_PING]);
+                    if self.wire.send(p.id, CHANNEL, &[OP_PING]).is_err() {
+                        p.st.lock().unwrap().ping_in = FIRST_PING;
+                    }
                 }
             }
         }
@@ -224,11 +231,21 @@ impl Bridge {
     }
 
     /// Routes one SDR message to its stream, opening one for a new peer.
-    fn deliver(&self, peer: u64, payload: Vec<u8>) {
+    fn deliver(&self, peer: u64, channel: i32, payload: Vec<u8>) {
         if payload.is_empty() {
             return;
         }
         let op = payload[0];
+        if channel == GAME_CHANNEL {
+            let p = self.mu.lock().unwrap().peers.get(&peer).cloned();
+            if let Some(p) = p {
+                p.tunnel_message(&payload);
+            }
+            return;
+        }
+        if !matches!(op, OP_DATA | OP_FIN | OP_PING) {
+            return;
+        }
         let mut s = self.mu.lock().unwrap();
         let p = if let Some(p) = s.peers.get(&peer).cloned() {
             drop(s);
@@ -245,9 +262,7 @@ impl Bridge {
                 );
                 return;
             };
-            let p = self.new_peer(&mut s, peer);
-            // Its stream is open, so it can hear at once that we ping.
-            p.st.lock().unwrap().ping_in = Duration::ZERO;
+            let p = self.new_peer(&mut s, peer, true);
             drop(s);
             logf!(self.log, "sdr-bridge: incoming stream from {peer}");
             let (c, log): (ConnRef, Log) = (p.clone(), self.log.clone());
@@ -262,10 +277,6 @@ impl Bridge {
         if op == OP_FIN {
             self.forget(peer, &p);
             p.remote_closed(End::Eof);
-            return;
-        }
-        if tunnel::is_tunnel(op) {
-            p.tunnel_message(&payload);
             return;
         }
         p.push(payload);
@@ -292,22 +303,24 @@ impl Bridge {
         }
         self.send(peer, &[OP_FIN])?;
         let mut s = self.mu.lock().unwrap();
-        Ok(self.new_peer(&mut s, peer))
+        Ok(self.new_peer(&mut s, peer, false))
     }
 
     /// Registers a stream; the caller holds mu (passes its guard).
-    fn new_peer(&self, s: &mut State, peer: u64) -> Arc<Peer> {
+    fn new_peer(&self, s: &mut State, peer: u64, incoming: bool) -> Arc<Peer> {
         let p = Arc::new(Peer {
             b: self.me.upgrade().expect("bridge alive while in use"),
             id: peer,
+            incoming,
             st: Mutex::new(PeerState {
                 q: VecDeque::new(),
                 rest: Vec::new(),
                 off: 0,
                 end: None,
-                ping_in: FIRST_PING,
+                ping_in: if incoming { Duration::ZERO } else { FIRST_PING },
                 silent: Duration::ZERO,
                 pings: false,
+                session: None,
                 tunnels: HashMap::new(),
             }),
             cv: Condvar::new(),
@@ -336,7 +349,12 @@ impl Bridge {
     /// Sends one message; the caller holds wmu. A refusal ends peer's stream
     /// with Steam's reason, but for WouldBlock: its send buffer is full.
     fn send(&self, peer: u64, payload: &[u8]) -> io::Result<()> {
-        self.wire.send(peer, payload).map_err(|text| {
+        let channel = if tunnel::is_tunnel(payload[0]) {
+            GAME_CHANNEL
+        } else {
+            CHANNEL
+        };
+        self.wire.send(peer, channel, payload).map_err(|text| {
             if text.ends_with(BUFFER_FULL) {
                 return io::Error::new(ErrorKind::WouldBlock, format!("SDR: {text}"));
             }
@@ -377,6 +395,7 @@ struct Peer {
     // process-lifetime bridge, use Weak if bridges are ever created per session.
     b: Arc<Bridge>,
     id: u64,
+    incoming: bool, // only guests can open tunnels to our relay
     st: Mutex<PeerState>,
     cv: Condvar,
 }
@@ -388,9 +407,10 @@ struct PeerState {
     off: usize,
     end: Option<End>,
     ping_in: Duration,
-    silent: Duration,             // since the peer's last message
-    pings: bool,                  // the peer has pinged, so it always will
-    tunnels: HashMap<u32, Queue>, // to the local end of each
+    silent: Duration,                      // since the peer's last message
+    pings: bool,                           // the peer has pinged, so it always will
+    session: Option<u64>,                  // established by link/hello, not a ping
+    tunnels: HashMap<u32, tunnel::Tunnel>, // to the local end of each
 }
 
 #[derive(Clone)]
@@ -448,6 +468,11 @@ impl Peer {
                 }
                 match self.b.send(self.id, msg) {
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                    Ok(()) if tunnel::is_tunnel(msg[0]) => {
+                        // A long one-way sync can fill Steam's shared buffer and delay pings.
+                        self.st.lock().unwrap().silent = Duration::ZERO;
+                        return Ok(());
+                    }
                     r => return r,
                 }
             }
@@ -466,14 +491,20 @@ impl Peer {
         self.cv.notify_all();
         let tunnels = std::mem::take(&mut st.tunnels);
         drop(st);
-        for q in tunnels.values() {
-            q.drain();
+        for t in tunnels.values() {
+            if let tunnel::Tunnel::Open(q) = t {
+                q.close();
+            }
         }
         true
     }
 }
 
 impl Conn for Peer {
+    fn enable_tunnel(&self, session: u64) {
+        self.st.lock().unwrap().session.get_or_insert(session);
+    }
+
     fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
         let mut st = self.st.lock().unwrap();
         loop {

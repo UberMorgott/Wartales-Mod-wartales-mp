@@ -1762,7 +1762,7 @@ fn sdr_hello_must_carry_the_peers_steam_id() {
         link_key: 0x1234,
         ..Options::default()
     });
-    let call = |steam: String, refused: bool| {
+    let call = |steam: String, game: String, refused: bool| {
         let (host_end, guest_end) = pipe();
         let s2 = s.clone();
         let srv = std::thread::spawn(move || s2.serve_sdr_link(&host_end, peer));
@@ -1771,6 +1771,7 @@ fn sdr_hello_must_carry_the_peers_steam_id() {
             id: uid::mint("g"),
             name: "G".into(),
             steam,
+            game,
             key: 0x1234,
             ..link::User::default()
         };
@@ -1791,13 +1792,18 @@ fn sdr_hello_must_carry_the_peers_steam_id() {
         srv.join().unwrap();
         r.map(|_| ())
     };
-    let err = call(uid::from_steam_id64(other), true).unwrap_err();
+    let own = uid::from_steam_id64(peer);
+    let err = call(uid::from_steam_id64(other), own.clone(), true).unwrap_err();
     assert!(
         err.to_string().contains("Steam id does not match"),
         "foreign Steam id: {err}"
     );
-    call(uid::from_steam_id64(peer), false).expect("own Steam id refused");
-    call(String::new(), false).expect("no Steam id refused");
+    for game in [uid::from_steam_id64(other), "G1234".into(), String::new()] {
+        let err = call(own.clone(), game, true).unwrap_err();
+        assert!(err.to_string().contains("Steam id does not match"), "{err}");
+    }
+    call(own.clone(), own.clone(), false).expect("own Steam id refused");
+    call(String::new(), own, false).expect("no optional Steam id refused");
 }
 
 // ------------------------------------------------------------ modcheck
@@ -2766,6 +2772,9 @@ fn direct_code_replaces_the_steam_link() {
     resolve_ok(&mut g, &direct, &id);
     g.call("lobby/join", json!({"id": id, "data": "og"}));
     assert_eq!(over_sdr(&hm), [false, false]);
+    g.call("lobby/infoInvite", json!({"invite": steam}));
+    g.call("lobby/join", json!({"id": id, "data": "og"}));
+    assert_eq!(over_sdr(&hm), [false, true]);
 }
 
 /// A guest that left a lobby and creates its own hosts it itself, while the
@@ -2956,11 +2965,17 @@ fn start_answer_follows_the_guests_links() {
             false,
             "S5d6de506",
         ),
-        ("SDR lobby alone", &[], "S5d6de506", true, "S5d6de506"),
+        (
+            "SDR lobby alone",
+            &[],
+            "R127.0.0.1:14250:",
+            true,
+            "S5d6de506",
+        ),
         (
             "SDR lobby, Steam ids over mixed links",
             &[("ab", false), ("cd", true)],
-            "S5d6de506",
+            "Игроки cd вошли через Steam",
             true,
             "S5d6de506",
         ),
@@ -3025,18 +3040,14 @@ fn start_answer_follows_the_guests_links() {
 /// GOG by code, and over Steam, whose game reaches the relay through the bridge.
 /// Then the next game starts with both of them in the lobby.
 #[test]
-fn game_started_alone_takes_steam_and_code_guests() {
-    // The host's relay: answers every connection with what it sent.
-    let relay = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = relay.local_addr().unwrap().port();
-    std::thread::spawn(move || {
-        for c in relay.incoming() {
-            let mut c = c.unwrap();
-            std::thread::spawn(move || io::copy(&mut c.try_clone().unwrap(), &mut c));
-        }
-    });
+fn mixed_rejoin_changes_route() {
+    use crate::relay::{self, tests as ws};
+    let relay = Arc::new(relay::Server::new(Log::discard()));
+    let addr = ws::listen(&relay, None, false);
+    let port = addr.port();
     let sw = Switch::new();
     let hb = start_bridge(sw.add(CASCADE_HOST_ID), true);
+    hb.b.set_relay(ws::listen(&relay, None, true));
     let hm = start_master(|o| {
         sdr_opts(o, &hb);
         o.link_key = 0xdead_beef;
@@ -3058,7 +3069,7 @@ fn game_started_alone_takes_steam_and_code_guests() {
     map_code(&hm, &direct, id);
 
     let steam_id = 0x0110_0001_0000_0007;
-    let (mut friend, _fm, _fb) = guest_for(&sw, steam_id, true, |_| {});
+    let (mut friend, fm, _fb) = guest_for(&sw, steam_id, true, |_| {});
     let (mut gog, _gm, _gb) = guest_for(&sw, 0x0110_0001_0000_0101, false, |_| {});
     gog.login("Gog", "G1234");
     let info = friend.call("lobby/infoInvite", json!({"invite": steam}));
@@ -3076,7 +3087,7 @@ fn game_started_alone_takes_steam_and_code_guests() {
     // The host's game tells them where it runs.
     let msg = haxe_string(&format!("W127.0.0.1%3A{port}%3Aspw"));
     host.call("lobby/chat", json!({"id": id, "msg": msg}));
-    let mut routes = [&mut friend, &mut gog].map(|g| {
+    let routes = [&mut friend, &mut gog].map(|g| {
         let v = g.read_push("lobby/chat");
         let m = unhaxe(v["msg"].as_str().unwrap());
         let a = m.strip_prefix('W').unwrap().strip_suffix(":spw").unwrap();
@@ -3085,18 +3096,93 @@ fn game_started_alone_takes_steam_and_code_guests() {
     assert_eq!(routes[1], link, "by code: over the route it joined by");
     let to = routes[0].port();
     assert!(routes[0].ip().is_loopback() && to != port, "{to}");
-    routes[1] = routes[0]; // and once more: a reconnect
-    for a in routes {
-        let mut c = TcpStream::connect(a).unwrap();
-        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        c.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
-        let mut b = [0; 18];
-        c.read_exact(&mut b).unwrap();
-        assert_eq!(&b, b"GET / HTTP/1.1\r\n\r\n");
+    let fake = ws::dial(routes[0]);
+    assert!(!ws::log_in(&fake, "@:remote", &relay.host_pw).1);
+    let local = ws::dial(addr);
+    assert!(ws::log_in(&local, "@:host", &relay.host_pw).1);
+    ws::wait_host(&relay);
+    let connect = |a| {
+        let c = ws::dial(a);
+        assert!(ws::log_in(&c, &want[1], &relay.slave_pw).1);
+        c
+    };
+    let old = connect(routes[0]);
+
+    // Another process takes the slot over TCP, without first closing the SDR link.
+    let u = link::User {
+        game: want[1].clone(),
+        ..link::User::default()
+    };
+    let direct_link = link::dial_conn(ws::dial(link), &u, |_, _| {}, || {}).unwrap();
+    direct_link
+        .call("lobby/join", Some(to_raw(&json!({"id": id}))))
+        .unwrap();
+    match old.read(&mut [0]) {
+        Ok(n) => assert_eq!(n, 0),
+        Err(e) => assert!(!crate::conn::is_timeout(&e), "old tunnel still open"),
     }
+    assert!(!hm.srv.lobbies().by_id[id].users[1].peer.over_sdr());
+    let direct_game = connect(addr);
+    direct_game.close();
+
+    // The same player returns via a fresh SDR link, on the same local door.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fm.srv.uplink().is_some() {
+        assert!(Instant::now() < deadline, "old link still active");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    friend.call("lobby/infoInvite", json!({"invite": steam}));
+    friend.call("lobby/join", json!({"id": id}));
+    let fresh = connect(routes[0]);
+    assert!(hm.srv.lobbies().by_id[id].users[1].peer.over_sdr());
+    direct_link.close();
+    fresh.close();
 
     // A mixed lobby starts too.
     assert_eq!(host.call("instance/get", json!({}))["serverID"], relay_id);
+}
+
+/// A v0.3.10 hello omits the capability. Even a ping cannot enable it.
+#[test]
+fn old_hello_never_tunnels() {
+    let sw = Switch::new();
+    let (hm, hb, _) = cascade_host(&sw, CASCADE_HOST_ID, false);
+    let relay = Arc::new(crate::relay::Server::new(Log::discard()));
+    hb.b.set_relay(crate::relay::tests::listen(&relay, None, true));
+    let (mut host, id) = create_lobby(&hm, CASCADE_HOST_ID);
+    host.call("instance/get", json!({}));
+    let gid = CASCADE_HOST_ID + 1;
+    let old = sw.add(gid);
+    let uid = uid::from_steam_id64(gid);
+    let hello =
+        json!({"uid":1,"cmd":"link/hello","args":{"game":uid,"steam":uid,"key":0xdead_beefu32}});
+    let join = json!({"uid":2,"cmd":"lobby/join","args":{"id":id}});
+    use crate::sdrbridge::{Wire, CHANNEL, GAME_CHANNEL};
+    old.send(
+        CASCADE_HOST_ID,
+        CHANNEL,
+        format!("\x01{hello}\n{join}\n").as_bytes(),
+    )
+    .unwrap();
+    old.send(CASCADE_HOST_ID, CHANNEL, &[3]).unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        for (_, msg) in old.recv(CHANNEL) {
+            if msg == [3] {
+                continue;
+            }
+            let reply: Value = serde_json::from_slice(&msg[1..]).unwrap();
+            assert_eq!(reply["uid"], -2, "unexpected hello ack: {reply}");
+            assert!(
+                reply["args"].as_str().unwrap().contains("join by code"),
+                "{reply}"
+            );
+            assert_eq!(old.recv(GAME_CHANNEL), []);
+            return;
+        }
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// A player whose link cannot carry the running game is told so before its
@@ -3104,7 +3190,8 @@ fn game_started_alone_takes_steam_and_code_guests() {
 #[test]
 fn running_game_refuses_a_link_it_cannot_use() {
     let sw = Switch::new();
-    let (hm, _hb, link) = cascade_host(&sw, CASCADE_HOST_ID, true);
+    let (hm, hb, link) = cascade_host(&sw, CASCADE_HOST_ID, true);
+    hb.b.set_relay(link.parse().unwrap());
     let steam = combined_code("", CASCADE_HOST_ID, 0xdead_beef);
     let a: std::net::SocketAddr = link.parse().unwrap();
     let direct = code::encode_direct(code::Endpoint::new(a.ip(), a.port())).unwrap();

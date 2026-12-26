@@ -170,7 +170,7 @@ impl Server {
         p: &PeerRef,
     ) -> anyhow::Result<Value> {
         let log = &self.opt.log;
-        let user = link::User {
+        let mut user = link::User {
             id: p.user_id(),
             name: p.name(),
             steam: p.steam_id(),
@@ -178,7 +178,7 @@ impl Server {
             key: 0,
             r#mod: self.local_mod(),
             nonce: self.nonce,
-            tunnel: true,
+            tunnel: false,
         };
         let deadline = Instant::now() + CASCADE_BUDGET;
         let mut failures: Vec<String> = Vec::new();
@@ -187,9 +187,9 @@ impl Server {
                              dial: &dyn Fn() -> io::Result<ConnRef>,
                              key: u32,
                              probe: Duration| {
-            let mut u = user.clone();
-            u.key = key;
-            self.probe_route(&u, args, what, relay, dial(), probe, deadline)
+            user.key = key;
+            user.tunnel = !relay.is_empty();
+            self.probe_route(&user, args, what, relay, dial(), probe, deadline)
         };
         let key = c.steam.map_or(0, |s| s.key);
         let mut lan = self.lan_search(c, args, false);

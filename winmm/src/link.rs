@@ -98,7 +98,7 @@ pub struct User {
     pub r#mod: Option<Info>,
     /// Its game reaches our relay over the SDR bridge too (sdrbridge::tunnel);
     /// an older wartales-mp's does not.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tunnel: bool,
 }
 
@@ -170,6 +170,9 @@ impl Peer {
     pub fn tunnel(&self) -> bool {
         self.user.tunnel
     }
+    pub fn retire(&self) {
+        self.out.close();
+    }
     /// This peer sits behind a proxy-link.
     pub fn remote(&self) -> bool {
         true
@@ -198,7 +201,7 @@ impl Peer {
 pub fn serve(
     c: &ConnRef,
     sdr: bool,
-    accept: impl FnOnce(&User) -> anyhow::Result<()>,
+    accept: impl FnOnce(&mut User) -> anyhow::Result<()>,
     h: impl FnMut(&str, Option<&RawValue>, &Arc<Peer>) -> anyhow::Result<Box<RawValue>>,
     on_close: impl FnOnce(&Arc<Peer>),
 ) {
@@ -211,7 +214,7 @@ fn serve_link(
     c: &ConnRef,
     sdr: bool,
     out: &Queue,
-    accept: impl FnOnce(&User) -> anyhow::Result<()>,
+    accept: impl FnOnce(&mut User) -> anyhow::Result<()>,
     mut h: impl FnMut(&str, Option<&RawValue>, &Arc<Peer>) -> anyhow::Result<Box<RawValue>>,
     on_close: impl FnOnce(&Arc<Peer>),
 ) {
@@ -240,7 +243,7 @@ fn serve_link(
     else {
         return;
     };
-    if let Err(e) = accept(&u) {
+    if let Err(e) = accept(&mut u) {
         let _ = send(
             out,
             &Envelope {
@@ -250,6 +253,21 @@ fn serve_link(
             },
         );
         return;
+    }
+    // Only a capable guest gets a hello reply. Old hosts send none on success.
+    if sdr && u.tunnel {
+        let mut bytes = [0; 8];
+        crate::rand_bytes(&mut bytes);
+        let session = u64::from_le_bytes(bytes);
+        c.enable_tunnel(session);
+        let ack = Envelope {
+            uid: first.uid.wrapping_neg(),
+            cmd: "link/tunnel".into(),
+            args: to_raw_value(&session).ok(),
+        };
+        if send(out, &ack).is_err() {
+            return;
+        }
     }
     // The guest announces itself, so its ids are not trusted as given: the
     // Session id must be one, or a Steam shaped id would travel into every
@@ -365,7 +383,7 @@ pub fn dial_conn(
         .name("link-client".into())
         .spawn(move || {
             let cl = reader;
-            let read = catch_unwind(AssertUnwindSafe(|| cl.read_loop(c, &mut on_push)));
+            let read = catch_unwind(AssertUnwindSafe(|| cl.read_loop(&c, &mut on_push)));
             if read.is_err() {
                 crate::applog::append("link: client reader thread panicked");
             }
@@ -380,8 +398,8 @@ pub fn dial_conn(
 }
 
 impl Client {
-    fn read_loop(&self, c: ConnRef, on_push: &mut impl FnMut(&str, Option<Box<RawValue>>)) {
-        let mut br = BufReader::new(Io(c));
+    fn read_loop(&self, c: &ConnRef, on_push: &mut impl FnMut(&str, Option<Box<RawValue>>)) {
+        let mut br = BufReader::new(Io(c.clone()));
         loop {
             let e = match read_envelope(&mut br, MAX_LINE) {
                 Ok(e) => e,
@@ -396,6 +414,12 @@ impl Client {
             };
             if e.uid < 0 {
                 let id = e.uid.wrapping_neg();
+                if id == HELLO_UID && e.cmd == "link/tunnel" {
+                    if let Some(session) = e.args.and_then(|a| serde_json::from_str(a.get()).ok()) {
+                        c.enable_tunnel(session);
+                    }
+                    continue;
+                }
                 if id == HELLO_UID && e.cmd == "err" {
                     // The host refused our hello: remember why, then end.
                     self.st.lock().unwrap().refused = err_text(e.args.as_deref());

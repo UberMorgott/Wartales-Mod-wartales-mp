@@ -19,6 +19,8 @@ pub trait Conn: Send + Sync {
     fn set_write_timeout(&self, d: Option<Duration>) -> io::Result<()>;
     /// Go's Close: both directions, unblocks a pending read. Idempotent.
     fn close(&self);
+    /// Bind game frames to this vetted SDR hello, across independently ordered channels.
+    fn enable_tunnel(&self, _session: u64) {}
     /// The remote address, when there is one (for logs and inbound checks).
     fn peer_addr(&self) -> Option<SocketAddr> {
         None

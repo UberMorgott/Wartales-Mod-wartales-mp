@@ -551,7 +551,7 @@ fn parse_from_host(b: &[u8]) -> Option<(u16, &[u8])> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::conn::{pipe, Io};
     use crate::wsx::{base64, hex, sha1};
@@ -560,18 +560,18 @@ mod tests {
     use std::time::Instant;
 
     /// Splits a relay -> host frame, as the game's RelayHost does on receive.
-    fn parse_to_host(b: &[u8]) -> Option<(u8, u16, &[u8])> {
+    pub(crate) fn parse_to_host(b: &[u8]) -> Option<(u8, u16, &[u8])> {
         (b.len() >= H_SIZE).then(|| (b[0], u16::from_le_bytes([b[1], b[2]]), &b[H_SIZE..]))
     }
 
     /// The identity string of a SConnect payload.
-    fn parse_connect(p: &[u8]) -> Option<String> {
+    pub(crate) fn parse_connect(p: &[u8]) -> Option<String> {
         let n = u16::from_le_bytes([*p.first()?, *p.get(1)?]) as usize;
         p.get(2..2 + n)
             .map(|s| String::from_utf8_lossy(s).into_owned())
     }
 
-    fn pack_from_host(cid: u16, payload: &[u8]) -> Vec<u8> {
+    pub(crate) fn pack_from_host(cid: u16, payload: &[u8]) -> Vec<u8> {
         let mut b = cid.to_le_bytes().to_vec();
         b.extend_from_slice(payload);
         b
@@ -667,7 +667,7 @@ mod tests {
     }
 
     /// The game's side of the websocket upgrade; whether the relay took it.
-    fn log_in(cli: &ConnRef, ident: &str, pass: &str) -> (BufReader<Io>, bool) {
+    pub(crate) fn log_in(cli: &ConnRef, ident: &str, pass: &str) -> (BufReader<Io>, bool) {
         let key = b"0123456789abcdef";
         let x_pass = hex(&sha1(format!("{}{pass}", hex(key)).as_bytes()));
         let req = format!(
@@ -692,7 +692,7 @@ mod tests {
 
     /// Waits until the relay has published its host: the handshake's 101
     /// reaches the peer before serve registers the connection.
-    fn wait_host(s: &Server) {
+    pub(crate) fn wait_host(s: &Server) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             if s.st.lock().unwrap().host_cid != 0 {
@@ -769,15 +769,21 @@ mod tests {
     }
 
     /// One unmasked binary frame (the relay takes either).
-    fn write_frame(c: &ConnRef, payload: &[u8]) {
-        let mut f = vec![0x82, 126];
-        f.extend_from_slice(&u16::try_from(payload.len()).unwrap().to_be_bytes());
+    pub(crate) fn write_frame(c: &ConnRef, payload: &[u8]) {
+        let mut f = vec![0x82];
+        if let Ok(n) = u16::try_from(payload.len()) {
+            f.push(126);
+            f.extend_from_slice(&n.to_be_bytes());
+        } else {
+            f.push(127);
+            f.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+        }
         f.extend_from_slice(payload);
         c.write_all(&f).unwrap();
     }
 
     /// One server frame's payload.
-    fn read_frame(br: &mut impl Read) -> io::Result<Vec<u8>> {
+    pub(crate) fn read_frame(br: &mut impl Read) -> io::Result<Vec<u8>> {
         let mut h = [0u8; 2];
         br.read_exact(&mut h)?;
         let mut n = (h[1] & 127) as usize;
@@ -870,19 +876,22 @@ mod tests {
 
     /// Serves loopback connections as if they came from `from` (None: as they
     /// are); returns where to connect.
-    fn listen(s: &Arc<Server>, from: Option<SocketAddr>, tunnels: bool) -> SocketAddr {
+    pub(crate) fn listen(s: &Arc<Server>, from: Option<SocketAddr>, tunnels: bool) -> SocketAddr {
         let ln = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = ln.local_addr().unwrap();
         let s = s.clone();
         std::thread::spawn(move || {
+            if tunnels {
+                return s.serve_tunnels(&ln, |c| c.close());
+            }
             let on_link: OnLink = Arc::new(|c| c.close());
             let accept = || ln.accept().map(|(c, a)| (c, from.unwrap_or(a)));
-            s.accept_loop(accept, tunnels, &on_link)
+            s.accept_loop(accept, false, &on_link)
         });
         addr
     }
 
-    fn dial(a: SocketAddr) -> ConnRef {
+    pub(crate) fn dial(a: SocketAddr) -> ConnRef {
         let c = TcpStream::connect(a).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         Arc::new(c)

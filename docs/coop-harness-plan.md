@@ -4,7 +4,7 @@ How to run isolated two-instance loopback co-op tests and silent solo perf fixtu
 
 ## Architecture (Single-DLL `winmm.dll`)
 
-The test seam is compiled **only** when the `harness` Cargo feature is enabled (`.\tools\build.ps1 -Test` → `dist-test\winmm.dll`, or `--features profiler,harness` for perf runs). Release builds reject `WMP_TEST_SEAM`, `WARTALES_MP_TEST_INSTANCE`, and `WMP_PROFILER` markers; `tools\harness\setup.ps1` refuses a DLL without `WMP_TEST_SEAM`.
+The test seam is compiled **only** when the `harness` Cargo feature is enabled (`.\tools\build.ps1 -Test` → `dist-test\winmm.dll`, or `--features profiler,harness` for perf runs). Release builds reject `WMP_TEST_SEAM`, `WARTALES_MP_TEST_INSTANCE`, `WARTALES_MP_TEST_SDR`, and `WMP_PROFILER` markers. `tools\harness\setup.ps1` refuses a DLL without `WMP_TEST_SEAM`.
 
 - **Per-instance isolation (`WARTALES_MP_TEST_INSTANCE=N`, `N = 1..9`):**
   - `winmm/src/net.rs`: mutex `Local\wartales-mp-running-N`, loopback master `127.0.0.N:60442`, relay port `1425N` (direct transport on loopback, no UPnP/STUN, no Steam lobby publication).
@@ -18,7 +18,7 @@ The test seam is compiled **only** when the `harness` Cargo feature is enabled (
   - `WARTALES_MP_TEST_PUNCH=1` — no direct TCP route; joins use the UDP punch route.
   - `WARTALES_MP_TEST_LAN=1` — both players behind one router without hairpin: a dial to the public address lands on the guest itself, a punch gets no answer, only the LAN search finds the host. `=off` — the LAN search finds nobody either.
   - `WARTALES_MP_TEST_LATE_LEAVE=1` — each `lobby/create` becomes create, create, late leave of the first.
-- **Note on Steam SDR:** two instances on one Steam account cannot SDR to themselves; loopback tests exercise the direct transport. Steam invites / SDR require two separate Steam accounts/machines.
+  - `WARTALES_MP_TEST_SDR=1` — A hosts on the direct relay and returns a Steam-only code. B uses synthetic Steam ID `S02332211`. The two bridges exchange messages on loopback TCP ports 14600 and 14601 for channels 100 and 101. Real Steam invites, authentication and SDR networking require separate accounts and machines.
 
 ## Quick Start (Co-op Loopback)
 
@@ -30,6 +30,17 @@ The test seam is compiled **only** when the `harness` Cargo feature is enabled (
 .\tools\harness\scenarios\regress.ps1 -Case chest          # chest | rats | confession
 .\tools\harness\coop.ps1 stop
 .\tools\harness\coop.ps1 logs -Inst A,B
+```
+
+## Direct host and SDR guest
+
+Run from the repo root in PowerShell 7 with the `save006` fixture available to A. The scenario sets `WARTALES_MP_TEST_SDR=1` for both test copies, waits for B to finish loading through a tunnel, starts a Rat Invasion battle, kills only B, restarts it and rejoins by the current lobby code. It checks that B is back in the battle after a second sync and A accepted a fresh tunnel. The processes remain available for inspection until `stop`.
+
+```powershell
+.\tools\build.ps1 -Test
+.\tools\harness\setup.ps1 -Saves
+.\tools\harness\scenarios\mixed.ps1 -Save save006
+.\tools\harness\coop.ps1 stop
 ```
 
 ## Driver Commands (`tools/harness/coop.ps1`)

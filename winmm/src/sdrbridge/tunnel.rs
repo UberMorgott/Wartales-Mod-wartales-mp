@@ -4,7 +4,7 @@
 //! (relay_addr), and what connects there travels beside the proxy-link to the
 //! host's relay, as punch::tunnel does over UDP.
 //!
-//! Messages: [op][id: u32 le][bytes]. 4 opens a tunnel and carries the first
+//! Messages: [op][id: u32 le][hello session: u64 le][bytes]. 4 opens a tunnel and carries the first
 //! bytes, 5 carries more, 6 ends it. Tunnels live no longer than the peer's
 //! stream, so a crashed guest leaves the relay when its silence is noticed.
 
@@ -17,13 +17,26 @@ use super::{
 const OP_OPEN: u8 = 4;
 const OP_BYTES: u8 = 5;
 const OP_END: u8 = 6;
-const HEAD: usize = 5;
+const HEAD: usize = 13;
 
 /// A guest's game holds one, and an old one for a moment when it reconnects.
 const MAX_TUNNELS: usize = 8;
 /// How far the local end may fall behind: two of the game's largest frames.
 const BUDGET: usize = 128 << 20;
-/// The relay is on this PC and answers at once; this holds up the receiver.
+
+pub(super) enum Tunnel {
+    Connecting(Vec<u8>),
+    Open(Queue),
+}
+
+fn header(op: u8, id: u32, session: u64) -> [u8; HEAD] {
+    let mut h = [0; HEAD];
+    h[0] = op;
+    h[1..5].copy_from_slice(&id.to_le_bytes());
+    h[5..].copy_from_slice(&session.to_le_bytes());
+    h
+}
+
 const CONNECT: Duration = Duration::from_millis(500);
 
 pub(super) fn is_tunnel(op: u8) -> bool {
@@ -34,6 +47,10 @@ impl Bridge {
     /// Where the tunnels of remote guests end: our relay.
     pub fn set_relay(&self, to: SocketAddr) {
         self.mu.lock().unwrap().relay = Some(to);
+    }
+
+    pub fn has_relay(&self) -> bool {
+        self.mu.lock().unwrap().relay.is_some()
     }
 
     /// The loopback address that leads to the relay of host, for as long as we run.
@@ -68,52 +85,50 @@ impl Bridge {
     /// Carries our game's connection to host's relay until it ends.
     fn open(&self, host: u64, c: TcpStream) {
         let p = self.mu.lock().unwrap().peers.get(&host).cloned();
-        // An older host would take our messages for bytes of the proxy-link.
-        let Some(p) = p.filter(|p| p.st.lock().unwrap().pings) else {
-            logf!(
-                self.log,
-                "sdr-bridge: no way to the relay of {host}: no link, or an older wartales-mp there"
-            );
+        let Some(p) = p.filter(|p| !p.incoming) else {
             return;
         };
-        let id = self.tunnel_id.fetch_add(1, Ordering::Relaxed) + 1;
-        if let Some(c) = p.add_tunnel(id, c) {
-            logf!(self.log, "sdr-bridge: tunnel {id} to the relay of {host}");
-            p.carry(id, &c, OP_OPEN);
+        let id = self
+            .tunnel_id
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        let _ = c.set_nodelay(true);
+        let c: ConnRef = Arc::new(c);
+        let mut st = p.st.lock().unwrap();
+        let Some(session) = st.session else { return };
+        if st.end.is_some() || st.tunnels.len() >= MAX_TUNNELS {
+            return;
         }
+        st.tunnels
+            .insert(id, Tunnel::Open(Queue::new(c.clone(), BUDGET)));
+        drop(st);
+        logf!(self.log, "sdr-bridge: tunnel {id} to the relay of {host}");
+        p.carry(id, session, &c, OP_OPEN);
     }
 }
 
 impl Peer {
-    /// Registers a tunnel's local end; None: no more of them, or the stream ended.
-    fn add_tunnel(&self, id: u32, c: TcpStream) -> Option<ConnRef> {
-        let _ = c.set_nodelay(true); // game frames are small and latency-bound
-        let c: ConnRef = Arc::new(c);
-        let mut st = self.st.lock().unwrap();
-        if st.end.is_some() || st.tunnels.len() >= MAX_TUNNELS || st.tunnels.contains_key(&id) {
-            return None;
-        }
-        st.tunnels.insert(id, Queue::new(c.clone(), BUDGET));
-        Some(c)
-    }
-
-    /// Sends what c reads until it ends, the first of it as op.
-    fn carry(&self, id: u32, c: &ConnRef, mut op: u8) {
+    fn carry(&self, id: u32, session: u64, c: &ConnRef, mut op: u8) {
         let mut buf = vec![0; HEAD + MAX_CHUNK];
-        buf[1..HEAD].copy_from_slice(&id.to_le_bytes());
-        while let Ok(n @ 1..) = c.read(&mut buf[HEAD..]) {
+        buf[..HEAD].copy_from_slice(&header(op, id, session));
+        // TCP may split even the GET prefix. The host checks all four bytes.
+        let mut n = HEAD;
+        while let Ok(got @ 1..) = c.read(&mut buf[n..]) {
+            n += got;
+            if op == OP_OPEN && n < HEAD + 4 {
+                continue;
+            }
             buf[0] = op;
-            if self.send(&buf[..HEAD + n]).is_err() {
+            if self.send(&buf[..n]).is_err() {
                 break;
             }
             op = OP_BYTES;
+            n = HEAD;
         }
-        // Gone from the table: the peer ended it and knows.
-        let q = self.st.lock().unwrap().tunnels.remove(&id);
-        if let Some(q) = q {
+        let t = self.st.lock().unwrap().tunnels.remove(&id);
+        if let Some(Tunnel::Open(q)) = t {
             q.close();
-            buf[0] = OP_END;
-            let _ = self.send(&buf[..HEAD]);
+            let _ = self.send(&header(OP_END, id, session));
         }
         logf!(
             self.b.log,
@@ -122,65 +137,175 @@ impl Peer {
         );
     }
 
-    /// One message of a tunnel. Never waits for its local end.
     pub(super) fn tunnel_message(self: &Arc<Self>, m: &[u8]) {
         let Some((head, bytes)) = m.split_at_checked(HEAD) else {
             return;
         };
-        let id = u32::from_le_bytes([head[1], head[2], head[3], head[4]]);
-        if head[0] == OP_OPEN {
-            if !self.accept_tunnel(id, bytes) {
-                logf!(
-                    self.b.log,
-                    "sdr-bridge: tunnel {id} from {} refused",
-                    self.id
-                );
-                let _w = self.b.wmu.lock().unwrap();
-                let _ = self.b.wire.send(self.id, &[&[OP_END], &head[1..]].concat());
-            }
+        let id = u32::from_le_bytes(head[1..5].try_into().unwrap());
+        let session = u64::from_le_bytes(head[5..].try_into().unwrap());
+        let mut st = self.st.lock().unwrap();
+        // A FIN on channel 100 may overtake the old game's frames on 101.
+        if st.end.is_some()
+            || st.session != Some(session)
+            || !is_tunnel(head[0])
+            || bytes.len() > MAX_CHUNK
+        {
             return;
         }
-        let mut st = self.st.lock().unwrap();
-        let q = if head[0] == OP_END {
-            st.tunnels.remove(&id)
-        } else {
-            st.tunnels.get(&id).cloned()
-        };
-        drop(st);
-        match q {
-            Some(q) if head[0] == OP_END => q.drain(),
-            Some(q) => _ = q.send(&[bytes]), // a failed one ends in carry
-            None => {}
+        st.silent = Duration::ZERO;
+        match head[0] {
+            OP_OPEN => {
+                // The shared listener also speaks proxy-link. Only allow WebSockets.
+                if self.incoming
+                    && bytes.starts_with(b"GET ")
+                    && st.tunnels.len() < MAX_TUNNELS
+                    && !st.tunnels.contains_key(&id)
+                {
+                    st.tunnels.insert(id, Tunnel::Connecting(bytes.to_vec()));
+                    drop(st);
+                    let relay = self.b.mu.lock().unwrap().relay;
+                    return self.connect(id, session, move || {
+                        TcpStream::connect_timeout(&relay.ok_or_else(super::not_ready)?, CONNECT)
+                    });
+                }
+            }
+            OP_END => {
+                // Keep the slot until its worker returns, even on cancellation.
+                if let Some(Tunnel::Connecting(buf)) = st.tunnels.get_mut(&id) {
+                    buf.clear();
+                    return;
+                }
+                let t = st.tunnels.remove(&id);
+                drop(st);
+                if let Some(Tunnel::Open(q)) = t {
+                    q.drain();
+                }
+                return;
+            }
+            _ if !bytes.is_empty() => match st.tunnels.get_mut(&id) {
+                Some(Tunnel::Open(q)) => {
+                    let q = q.clone();
+                    drop(st);
+                    let _ = q.send(&[bytes]);
+                    return;
+                }
+                Some(Tunnel::Connecting(buf)) if buf.is_empty() => return,
+                Some(Tunnel::Connecting(buf)) if buf.len() + bytes.len() <= BUDGET => {
+                    return buf.extend_from_slice(bytes)
+                }
+                Some(Tunnel::Connecting(buf)) => buf.clear(),
+                None => return,
+            },
+            _ => return,
         }
+        drop(st);
+        let _ = self
+            .b
+            .wire
+            .send(self.id, super::GAME_CHANNEL, &header(OP_END, id, session));
     }
 
-    /// Connects a new tunnel to our relay. Only a websocket: the relay's
-    /// password guards it, while the proxy-link behind the same port would
-    /// not ask a stranger for the key of the join code here.
-    fn accept_tunnel(self: &Arc<Self>, id: u32, first: &[u8]) -> bool {
-        let relay = self.b.mu.lock().unwrap().relay;
-        let Some(to) = relay.filter(|_| first.starts_with(b"GET ")) else {
-            return false;
-        };
-        let Ok(c) = TcpStream::connect_timeout(&to, CONNECT) else {
-            return false;
-        };
-        let Some(c) = self.add_tunnel(id, c) else {
-            return false;
-        };
-        let q = self.st.lock().unwrap().tunnels.get(&id).cloned();
-        if let Some(q) = q {
-            let _ = q.send(&[first]);
-        }
-        logf!(
-            self.b.log,
-            "sdr-bridge: tunnel {id} from {} to our relay",
-            self.id
-        );
+    /// Reserve the slot before spawning so later frames queue in wire order.
+    fn connect(
+        self: &Arc<Self>,
+        id: u32,
+        session: u64,
+        dial: impl FnOnce() -> io::Result<TcpStream> + Send + 'static,
+    ) {
         let p = self.clone();
         std::thread::spawn(move || {
-            guard(&p.b.log, "tunnel", || p.carry(id, &c, OP_BYTES));
+            guard(&p.b.log, "tunnel", || {
+                let result = dial();
+                let mut st = p.st.lock().unwrap();
+                let Some(Tunnel::Connecting(first)) = st.tunnels.remove(&id) else {
+                    return;
+                };
+                if first.is_empty() {
+                    return;
+                }
+                let Ok(c) = result else {
+                    drop(st);
+                    let _ = p.send(&header(OP_END, id, session));
+                    return;
+                };
+                let _ = c.set_nodelay(true);
+                let c: ConnRef = Arc::new(c);
+                let q = Queue::new(c.clone(), BUDGET);
+                let _ = q.send(&[&first]);
+                st.tunnels.insert(id, Tunnel::Open(q));
+                drop(st);
+                logf!(
+                    p.b.log,
+                    "sdr-bridge: tunnel {id} from {} to our relay",
+                    p.id
+                );
+                p.carry(id, session, &c, OP_BYTES);
+            });
         });
-        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::conn::Conn;
+    use crate::sdrbridge::{switch::Switch, Wire, CHANNEL, GAME_CHANNEL, OP_PING, SILENCE};
+    use crate::Log;
+    use std::sync::mpsc;
+
+    #[test]
+    fn connect_off_receiver() {
+        let sw = Switch::new();
+        let b = Bridge::new(sw.add(1), Log::discard());
+        let remote = sw.add(2);
+        let p = b.new_peer(&mut b.mu.lock().unwrap(), 2, false);
+        p.enable_tunnel(42);
+        let (tx, rx) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        p.st.lock()
+            .unwrap()
+            .tunnels
+            .insert(1, Tunnel::Connecting(b"GET ".to_vec()));
+        p.connect(1, 42, move || {
+            tx.send(std::thread::current().id()).unwrap();
+            let _ = wait.recv_timeout(Duration::from_secs(5));
+            Err(io::ErrorKind::ConnectionRefused.into())
+        });
+        assert_ne!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            std::thread::current().id()
+        );
+        b.deliver(2, GAME_CHANNEL, header(OP_END, 1, 41).to_vec());
+        b.deliver(
+            2,
+            GAME_CHANNEL,
+            [&header(OP_BYTES, 1, 42)[..], b"/"].concat(),
+        );
+        b.deliver(2, CHANNEL, vec![OP_PING]);
+        b.tick(Duration::from_secs(1));
+        assert_eq!(remote.recv(CHANNEL), [(1, vec![OP_PING])]);
+        assert!(
+            matches!(&p.st.lock().unwrap().tunnels[&1], Tunnel::Connecting(v) if v == b"GET /")
+        );
+        resume.send(()).unwrap();
+    }
+
+    #[test]
+    fn sync_progress_keeps_link_alive() {
+        let sw = Switch::new();
+        let b = Bridge::new(sw.add(1), Log::discard());
+        let remote = sw.add(2);
+        let p = b.new_peer(&mut b.mu.lock().unwrap(), 2, false);
+        p.enable_tunnel(42);
+        b.deliver(2, CHANNEL, vec![OP_PING]);
+        // No returning ping while a one-way transfer is still advancing.
+        let data = [&header(OP_BYTES, 1, 42)[..], b"chunk"].concat();
+        for _ in 0..6 {
+            b.tick(SILENCE / 2);
+            p.send(&data).unwrap();
+            assert_eq!(remote.recv(GAME_CHANNEL).len(), 1);
+        }
+        b.tick(SILENCE);
+        assert!(p.send(&data).is_err(), "a dead peer stayed connected");
     }
 }

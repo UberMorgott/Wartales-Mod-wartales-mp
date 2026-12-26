@@ -16,7 +16,8 @@ use std::sync::{Arc, Mutex};
 
 use super::fake::{self, *};
 use super::lobby::Lobby;
-use super::sdr::{Transport, BRIDGE_CHANNEL};
+use super::sdr::Transport;
+use crate::sdrbridge::{CHANNEL, GAME_CHANNEL};
 use crate::Log;
 
 type Lines = Arc<Mutex<Vec<String>>>;
@@ -183,7 +184,7 @@ fn nosdr_fails_closed() {
     assert!(!t.accept(1));
     assert!(t.close(1), "close reports nothing open");
     assert!(t.t.session_data().is_null());
-    assert_eq!(t.t.bridge_send(1, b"x"), -1);
+    assert_eq!(t.t.bridge_send(1, CHANNEL, b"x"), -1);
 }
 
 /// shimcheck "partial": one native could not be hooked; SDR never comes up.
@@ -789,27 +790,37 @@ fn bridge_channel() {
     const PEER: u64 = 0x0102_0304_0506_0708;
     const OTHER: u64 = 0x0000_0000_AABB_CCDD;
     let t = ready();
-    assert_eq!(t.t.bridge_send(PEER, b"lobby-hello"), 1);
+    assert_eq!(t.t.bridge_send(PEER, CHANNEL, b"lobby-hello"), 1);
     let st = stats();
-    assert!(
-        st.last_channel == BRIDGE_CHANNEL && st.last_flags == 8 | 1 | 32 && st.last_send_to == PEER
-    );
+    assert!(st.last_channel == CHANNEL && st.last_flags == 8 | 1 | 32 && st.last_send_to == PEER);
     assert_eq!(
-        t.t.bridge_receive(32),
+        t.t.bridge_receive(CHANNEL, 32),
         vec![(PEER, b"lobby-hello".to_vec())]
     );
-    inject(OTHER, BRIDGE_CHANNEL, b"from-other");
+    inject(OTHER, CHANNEL, b"from-other");
     assert!(
         t.avail(0).is_none(),
         "bridge traffic is invisible on channel 0"
     );
     assert_eq!(
-        t.t.bridge_receive(32),
+        t.t.bridge_receive(CHANNEL, 32),
         vec![(OTHER, b"from-other".to_vec())]
     );
     assert!(t.has("bridge: first message from 72623859790382856 on channel 100, 11 bytes"));
+    assert_eq!(t.t.bridge_send(PEER, GAME_CHANNEL, b"world"), 1);
+    assert_eq!(stats().last_channel, 101);
+    assert_eq!(t.t.bridge_receive(CHANNEL, 32), []);
+    assert_eq!(
+        t.t.bridge_receive(GAME_CHANNEL, 32),
+        vec![(PEER, b"world".to_vec())]
+    );
+    set_send_result(25);
+    for _ in 0..10 {
+        assert_eq!(t.t.bridge_send(PEER, GAME_CHANNEL, b"x"), 25);
+    }
+    assert!(!t.has("EResult 25"));
     set_send_result(3);
-    assert_eq!(t.t.bridge_send(PEER, b"x"), 3);
+    assert_eq!(t.t.bridge_send(PEER, CHANNEL, b"x"), 3);
     assert!(t.has("sdr: bridge send to 72623859790382856: 1 bytes on channel 100 = EResult 3"));
     set_send_result(1);
     let st = stats();
