@@ -1641,7 +1641,7 @@ fn add_cell(code: &mut Bytecode, p: &CellPlan, blink: RefFun, sound: RefFun) -> 
             reg: pass,
             offset: 0,
         },
-        "mat",
+        "next_mat",
     );
     a.op(Opcode::GetGlobal {
         dst: ccls,
@@ -1689,6 +1689,8 @@ fn add_cell(code: &mut Bytecode, p: &CellPlan, blink: RefFun, sound: RefFun) -> 
         field: p.p_next,
     });
     a.jmp(Opcode::JAlways { offset: 0 }, "pass");
+    a.label("next_mat");
+    a.jmp(Opcode::JAlways { offset: 0 }, "mat");
     a.label("tinted");
     // println("mp: ping cell " + key + " color=" + hex(color) + " passes=" + npass)
     let cat = |a: &mut Asm, x: Reg, y: Reg| {
@@ -1886,6 +1888,36 @@ pub(crate) fn patch_ping_cell(code: &mut Bytecode) {
 mod tests {
     use super::*;
     use crate::asm::testutil::*;
+
+    #[test]
+    fn ping_pass_loop_stays_inside_material_loop() {
+        for name in ["hlboot.dat", "sdlboot.dat"] {
+            let Ok(image) = std::fs::read(std::path::Path::new(HLBOOT).with_file_name(name)) else {
+                continue;
+            };
+            let mut code = read(&image);
+            let p = cell_plan(&code).unwrap();
+            cell_apply(&mut code, &p).unwrap();
+            let cell = code.functions.last().unwrap();
+            let heads: Vec<_> = cell
+                .ops
+                .iter()
+                .enumerate()
+                .filter_map(|(i, o)| matches!(o, Opcode::Label).then_some(i))
+                .collect();
+            let [mat, pass] = heads[..] else {
+                panic!("missing tint loops")
+            };
+            let exit = jump_targets(cell, pass + 1)[0];
+            assert!(
+                exit > pass
+                    && jump_targets(cell, exit - 1) == [pass]
+                    && jump_targets(cell, exit) == [mat],
+                "{name}: pass exit {exit}, headers {heads:?}"
+            );
+            assert!(overlapping_loops(cell).is_empty());
+        }
+    }
 
     /// Game.ping: 7 ops replaced + 1 inserted; ping__impl: 3 ops in front, the
     /// sfx call swapped; three well-typed functions appended; a second pass is a no-op.
