@@ -784,20 +784,11 @@ impl Server {
             "user/time" => Ok(Some(now_seconds())),
             "insight/event" => Ok(None),
             "code/redeem" => Ok(Some(json!({"code": 0}))),
-            "instance/get" => self.instance_get(args, p),
+            "instance/get" => self.instance_get(p),
             "instance/ingame" => Ok(Some(json!({"inGame": false}))),
             _ if cmd.starts_with("lobby/") => self.lobby_command(cmd, args, p),
             _ => Err(anyhow!("Unknown command {cmd}")),
         }
-    }
-
-    /// Proxies a command to the host's master; None when we are not linked to a host.
-    fn forward(&self, cmd: &str, args: Option<&RawValue>) -> Option<anyhow::Result<Value>> {
-        let cl = self.uplink()?;
-        Some(
-            cl.call(cmd, args.map(ToOwned::to_owned))
-                .map(|r| from_raw(r.as_deref())),
-        )
     }
 
     /// The link to the host's master, None when we are not a guest.
@@ -814,16 +805,25 @@ impl Server {
     /// SERVER-CONTRACT §2: the serverID decides the transport.
     /// "R<host>:<port>:<pass>" makes the game's host speak RelayP2P and its
     /// guests WServer, both against our relay.
-    fn instance_get(&self, args: Option<&RawValue>, p: &PeerRef) -> Out {
+    ///
+    /// Only the game that starts asks (Lobby.setupPlatform), so only our own
+    /// one is answered. A guest never needs it: the host's game sends the
+    /// serverID in a lobby message (guest_relay_addr).
+    fn instance_get(&self, p: &PeerRef) -> Out {
         if p.remote() {
-            // A guest asking the host's master: hand out our public endpoint.
-            let addr = self
-                .public_addr()
-                .map_err(|e| anyhow!("no public address: {e:#}"))?;
-            return Ok(Some(self.instance_answer(&addr)));
+            return Err(anyhow!("Only the host can start the game"));
         }
-        if let Some(r) = self.forward("instance/get", args) {
-            return r.map(Some); // we are a guest: the host's master decides
+        if self.uplink().is_some() {
+            // The host left its lobby to this guest. Not a platform id, so the
+            // game shows the text (start_answer).
+            logf!(
+                self.opt.log,
+                "master: game start REFUSED: the lobby is on another player's PC"
+            );
+            return Ok(Some(json!({"serverID":
+                "Игра не может начаться: хост вышел из лобби. Создай своё лобби и пригласи игроков заново. / \
+                 The game cannot start: the host left the lobby. Create your own lobby and invite the players again."
+            })));
         }
         let v = self.start_answer();
         let id = text(&v, "serverID");

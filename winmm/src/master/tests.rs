@@ -1676,6 +1676,45 @@ fn remote_peer_cannot_impersonate_local_owner() {
         .expect("the local game lost its ownership");
 }
 
+/// The host's own commands stay its own: a guest gets no start answer and no
+/// lobby from it, over either link, member or not. A guest the host left the
+/// lobby to is told why its start fails.
+#[test]
+fn host_commands_are_local() {
+    let sw = Switch::new();
+    let (hm, _hb, link) = cascade_host(&sw, CASCADE_HOST_ID, true);
+    let (mut host, id) = create_lobby(&hm, CASCADE_HOST_ID);
+    let steam = combined_code("", CASCADE_HOST_ID, 0xdead_beef);
+    let a: std::net::SocketAddr = link.parse().unwrap();
+    let direct = code::encode_direct(code::Endpoint::new(a.ip(), a.port())).unwrap();
+    map_code(&hm, &direct, &id);
+    for (short, guest) in [
+        (steam, 0x0110_0001_0000_0007),
+        (direct, 0x0110_0001_0000_0008),
+    ] {
+        let (mut g, gm, _gb) = guest_for(&sw, guest, true, |_| {});
+        resolve_ok(&mut g, &short, &id);
+        for member in [false, true] {
+            if member {
+                g.call("lobby/join", json!({"id": id, "data": "og"}));
+                host.read_push("lobby/join");
+            }
+            let cl = gm.srv.uplink().unwrap();
+            for cmd in ["instance/get", "lobby/create"] {
+                let r = cl.call(cmd, Some(to_raw(&json!({"props": {}}))));
+                assert!(r.is_err(), "{cmd} (member {member}): {r:?}");
+            }
+        }
+        assert_eq!(hm.srv.lobbies().by_id.len(), 1);
+        let start = g.call("instance/get", json!({}));
+        let text = start["serverID"].as_str().unwrap();
+        assert!(text.contains("the host left the lobby"), "{start}");
+        assert!(!start.to_string().contains("pw"), "{start}");
+    }
+    let start = host.call("instance/get", json!({}));
+    assert!(start["serverID"].is_string(), "{start}");
+}
+
 /// Steam authenticates an SDR stream's peer; a hello claiming another Steam id
 /// is refused, the peer's own one is served.
 #[test]

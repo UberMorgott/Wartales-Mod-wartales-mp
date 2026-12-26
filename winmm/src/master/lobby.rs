@@ -259,6 +259,10 @@ impl Server {
         }
         let a = args_of(args);
         match cmd {
+            // Guests host on their own master.
+            "lobby/create" if p.remote() => {
+                bail!("Cannot create a lobby on another player's PC; restart the game")
+            }
             "lobby/create" => {
                 #[cfg(feature = "harness")]
                 let ghost = self.harness_ghost(&a, p);
