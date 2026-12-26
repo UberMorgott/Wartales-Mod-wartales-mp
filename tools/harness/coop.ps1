@@ -471,7 +471,7 @@ switch ($Action) {
             $p = Game-Proc $run $i
             if (-not $p) { Write-Host "$i not running"; continue }
             $p.Kill() # TerminateProcess: a crash, no shutdown code runs
-            if (-not $p.WaitForExit(10000)) { throw "${i}: still running after kill (pid $($p.Id))" }
+            if (-not $p.WaitForExit(60000)) { throw "${i}: still running after kill (pid $($p.Id))" }
             Write-Host "${i}: terminated (pid $($p.Id))"
         }
     }
@@ -527,7 +527,7 @@ switch ($Action) {
             $ms = [Math]::Max(0, [int]($deadline - (Get-Date)).TotalMilliseconds)
             if (-not $procs[$i].WaitForExit($ms)) {
                 $procs[$i].Kill()
-                if (-not $procs[$i].WaitForExit(10000)) { throw "${i}: still running after kill (pid $($procs[$i].Id))" }
+                if (-not $procs[$i].WaitForExit(60000)) { throw "${i}: still running after kill (pid $($procs[$i].Id))" }
                 Write-Host "${i}: killed after WM_CLOSE timeout"
             }
         }

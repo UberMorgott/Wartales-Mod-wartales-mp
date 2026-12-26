@@ -1011,6 +1011,9 @@ $script:Cases = [ordered]@{
             $aLvl0 = if ($WhatIf) { 1 } else { $m = [regex]::Match([string](Get-Dump 'A').upg.selItem, ':(\d+)$'); if ($m.Success) { [int]$m.Groups[1].Value } else { 1 } }
             [void](Invoke-Cmd 'A' 'upgo')
             Wait-Inst 'A' ('$s.upg -and $s.upg.selItem -match ":' + ($aLvl0 + 1) + '$" -and $s.upg.btn -eq $true') 30
+            # The upgraded item joined A's stack of the same level: its old uid is gone, select again.
+            [void](Invoke-Cmd 'A' 'upsel 0')
+            Wait-Inst 'A' ('$s.upg -and $s.upg.selItem -match ":' + ($aLvl0 + 1) + '$" -and $s.upg.btn -eq $true') 30
             [void](Invoke-Cmd 'A' 'upgo')
             Wait-Inst 'A' ('$s.upg -and $s.upg.selItem -match ":' + ($aLvl0 + 2) + '$"') 30
             [void](Invoke-Cmd 'A' 'upclose')
