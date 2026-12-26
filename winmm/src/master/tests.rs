@@ -1372,6 +1372,27 @@ fn steam_join_game_over_sdr() {
     );
 }
 
+/// A Steam guest whose game crashed frees its place in the lobby: the bridge
+/// notices the silence, and the stream's end reaches peer_gone.
+#[test]
+fn crashed_steam_guest_leaves_the_lobby() {
+    let sw = Switch::new();
+    let (hm, hb, _) = cascade_host(&sw, CASCADE_HOST_ID, false);
+    let (mut host, id) = create_lobby(&hm, CASCADE_HOST_ID);
+    let steam = combined_code("", CASCADE_HOST_ID, 0xdead_beef);
+    let (mut g, _gm, gb) = guest_for(&sw, 0x0110_0001_0000_0007, true, |_| {});
+    g.call("lobby/infoInvite", json!({"invite": steam}));
+    g.call("lobby/join", json!({"id": id, "data": "og"}));
+    host.read_push("lobby/join");
+    std::thread::sleep(Duration::from_millis(1500)); // its first ping
+    drop(gb); // the guest's bridge stops: no FIN, no more pings
+    for _ in 0..50 {
+        hb.b.tick(Duration::from_secs(1));
+    }
+    host.read_push("lobby/leave");
+    assert_eq!(hm.srv.lobbies().by_id[&id].users.len(), 1);
+}
+
 #[test]
 fn rejoin_keeps_replacement_peer() {
     for full in [false, true] {

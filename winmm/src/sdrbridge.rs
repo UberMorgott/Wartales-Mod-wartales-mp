@@ -6,13 +6,16 @@
 //! the in-process transport, channel 100), in tests `switch::Switch`.
 //!
 //! Inside each SDR message the stream layer adds one byte: 1 = data, 2 = end
-//! of stream (the peer closed its side).
+//! of stream (the peer closed its side), 3 = ping. A process that dies sends no
+//! end of stream and Steam reports nothing, so both sides ping and a stream
+//! gone silent is closed. v0.3.10 reads a ping as empty data and sends none; a
+//! peer that never pinged is never closed for its silence.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, ErrorKind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::conn::{Conn, ConnRef};
 use crate::{logf, Log};
@@ -27,6 +30,18 @@ pub const CHANNEL: u32 = 100;
 
 const OP_DATA: u8 = 1;
 const OP_FIN: u8 = 2;
+const OP_PING: u8 = 3;
+
+/// The pings come from the bridge's own thread, so a loading or paused game
+/// still sends them.
+const PING_EVERY: Duration = Duration::from_secs(10);
+/// The first one is early: it tells the peer that our silence means something.
+const FIRST_PING: Duration = Duration::from_secs(1);
+/// How long a peer that pings may be silent.
+const SILENCE: Duration = Duration::from_secs(45);
+/// The most one round of run counts, so that a process that was suspended
+/// reads what waits for it before it judges anybody.
+const MAX_TICK: Duration = Duration::from_secs(1);
 
 /// Keeps one SDR message well under Steam's 512 KiB limit.
 const MAX_CHUNK: usize = 64 * 1024;
@@ -132,7 +147,11 @@ impl Bridge {
     /// open stream ends with NOT_READY and the lobby advert is withdrawn.
     pub fn run(&self, stop: &AtomicBool) {
         guard(&self.log, "receiver", || {
+            let mut last = Instant::now();
             while !stop.load(Ordering::SeqCst) {
+                let now = Instant::now();
+                self.tick((now - last).min(MAX_TICK));
+                last = now;
                 let got = self.wire.recv();
                 let idle = got.is_empty();
                 for (peer, msg) in got {
@@ -146,6 +165,42 @@ impl Bridge {
             p.remote_closed(End::Err(NOT_READY, not_ready().to_string()));
         }
         self.wire.set_lobby_invite("");
+    }
+
+    /// Sends the pings that are due and closes the streams whose peer is gone;
+    /// dt has passed since the last call.
+    pub(crate) fn tick(&self, dt: Duration) {
+        let peers: Vec<_> = self.mu.lock().unwrap().peers.values().cloned().collect();
+        for p in peers {
+            let (ping, gone) = {
+                let mut st = p.st.lock().unwrap();
+                st.silent += dt;
+                st.ping_in = st.ping_in.saturating_sub(dt);
+                let ping = st.ping_in.is_zero();
+                if ping {
+                    st.ping_in = PING_EVERY;
+                }
+                (ping, st.pings && st.silent >= SILENCE)
+            };
+            if gone {
+                logf!(
+                    self.log,
+                    "sdr-bridge: nothing from {} for {} s, closing its stream",
+                    p.id,
+                    SILENCE.as_secs()
+                );
+                p.end(End::Err(
+                    ErrorKind::TimedOut,
+                    "the other player's game stopped answering".into(),
+                ));
+            } else if ping {
+                let _w = self.wmu.lock().unwrap();
+                if p.st.lock().unwrap().end.is_none() {
+                    // Not self.send: a hiccup must not end a stream nobody writes to.
+                    let _ = self.wire.send(p.id, &[OP_PING]);
+                }
+            }
+        }
     }
 
     /// Routes one SDR message to its stream, opening one for a new peer.
@@ -177,6 +232,11 @@ impl Bridge {
             std::thread::spawn(move || guard(&log, "OnPeer", || on_peer(c, peer)));
             p
         };
+        p.st.lock().unwrap().silent = Duration::ZERO;
+        if op == OP_PING {
+            p.st.lock().unwrap().pings = true;
+            return;
+        }
         if op == OP_FIN {
             self.forget(peer, &p);
             p.remote_closed(End::Eof);
@@ -219,6 +279,9 @@ impl Bridge {
                 rest: Vec::new(),
                 off: 0,
                 end: None,
+                ping_in: FIRST_PING,
+                silent: Duration::ZERO,
+                pings: false,
             }),
             cv: Condvar::new(),
         });
@@ -287,6 +350,9 @@ struct PeerState {
     rest: Vec<u8>,
     off: usize,
     end: Option<End>,
+    ping_in: Duration,
+    silent: Duration, // since the peer's last message
+    pings: bool,      // the peer has pinged, so it always will
 }
 
 #[derive(Clone)]
@@ -316,6 +382,15 @@ impl Peer {
         );
         self.b.forget(self.id, self);
         self.remote_closed(End::Err(ErrorKind::Other, "stream overflow".into()));
+    }
+
+    /// Ends the stream from our side and tells the peer.
+    fn end(&self, end: End) {
+        let _w = self.b.wmu.lock().unwrap();
+        self.b.forget(self.id, self);
+        if self.remote_closed(end) {
+            let _ = self.b.send(self.id, &[OP_FIN]);
+        }
     }
 
     /// Ends the stream (first end wins): reads drain then fail.
@@ -381,16 +456,11 @@ impl Conn for Peer {
         Ok(())
     }
 
-    /// Ends the stream from our side and tells the peer.
     fn close(&self) {
-        let _w = self.b.wmu.lock().unwrap();
-        self.b.forget(self.id, self);
-        if self.remote_closed(End::Err(
+        self.end(End::Err(
             ErrorKind::NotConnected,
             "use of closed network connection".into(),
-        )) {
-            let _ = self.b.send(self.id, &[OP_FIN]);
-        }
+        ));
     }
 }
 

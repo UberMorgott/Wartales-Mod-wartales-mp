@@ -325,3 +325,79 @@ fn dial_retires_old_stream_before_reset() {
         "stale data followed reset"
     );
 }
+
+/// A guest whose process died sends no FIN: its stream ends once it has been
+/// silent for SILENCE, and not while it still pings.
+#[test]
+fn dead_peer_ends_the_stream() {
+    const HOST: u64 = 76_561_197_960_265_728 + 711;
+    const GUEST: u64 = 76_561_197_960_265_728 + 722;
+    let sw = Switch::new();
+    let host = sw.add(HOST);
+    let guest = sw.add(GUEST);
+    let (hb, gb) = (
+        Bridge::new(host.clone(), Log::discard()),
+        Bridge::new(guest.clone(), Log::discard()),
+    );
+    let (tx, incoming) = mpsc::channel();
+    hb.set_on_peer(move |c, _| {
+        let _ = tx.send(c);
+    });
+    let pump = |b: &Bridge, w: &Arc<super::switch::Endpoint>| {
+        b.tick(MAX_TICK);
+        for (p, m) in w.recv() {
+            b.deliver(p, m);
+        }
+    };
+    let gc = gb.dial(HOST).unwrap();
+    gc.write_all(b"hello\n").unwrap();
+    // The lobby or the loading screen: nobody says anything for ten minutes.
+    for _ in 0..600 {
+        pump(&gb, &guest);
+        pump(&hb, &host);
+    }
+    let hc = incoming.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(read_line(&hc).unwrap(), "hello\n");
+    hc.write_all(b"reply\n").expect("a quiet stream was closed");
+    pump(&gb, &guest);
+    assert_eq!(read_line(&gc).unwrap(), "reply\n");
+
+    // The guest's process is gone.
+    let rounds = (0..600)
+        .find(|_| {
+            pump(&hb, &host);
+            hc.write_all(b"x").is_err()
+        })
+        .expect("the dead guest was never dropped");
+    assert!((30..=60).contains(&rounds), "dropped after {rounds} s");
+    let err = hc.read(&mut [0u8; 1]).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::TimedOut, "{err}");
+}
+
+/// v0.3.10 sends no pings: its silence means nothing. What it does with ours
+/// is queue them like data (every op but FIN), where they add no byte.
+#[test]
+fn peer_without_pings_is_kept() {
+    const HOST: u64 = 76_561_197_960_265_728 + 811;
+    let sw = Switch::new();
+    let old = sw.add(HOST);
+    let b = Bridge::new(sw.add(76_561_197_960_265_728 + 822), Log::discard());
+    let c = b.dial(HOST).unwrap();
+    for _ in 0..3600 {
+        b.tick(MAX_TICK);
+    }
+    c.write_all(b"still here\n")
+        .expect("the old peer was dropped");
+
+    let ob = Bridge::new(old.clone(), Log::discard());
+    let p = ob.new_peer(&mut ob.mu.lock().unwrap(), 822);
+    let got = old.recv();
+    let pings = got.iter().filter(|(_, m)| m[..] == [OP_PING]).count();
+    assert!((300..=400).contains(&pings), "{pings} pings in an hour");
+    for (_, m) in got.into_iter().rev().take(5).rev() {
+        if m[0] != OP_FIN {
+            p.push(m);
+        }
+    }
+    assert_eq!(read_line(&(p as ConnRef)).unwrap(), "still here\n");
+}
