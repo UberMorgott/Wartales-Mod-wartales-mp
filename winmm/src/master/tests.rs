@@ -22,7 +22,7 @@ use serde_json::{json, Map, Value};
 
 use super::lobby::{haxe_true, Lobby, Member};
 use super::modcheck::{haxe_serialize, MOD_ERROR_FIELD, MOD_FIELD, MOD_MISMATCH_VERSION};
-use super::route::{normalize_resolve_args, rewrite_wserver, TryRoute};
+use super::route::{normalize_resolve_args, rewrite_wserver, TryRoute, UPLINK_PROBE_TIMEOUT};
 use super::transport::choose_transport;
 use super::*;
 use crate::conn::{pipe, ConnRef};
@@ -2207,14 +2207,14 @@ fn resolve_short_code_normalizes_on_host_and_forward() {
     let req = json!({"shortCode": formatted, "filters": {"version": "y1:1"}});
     let raw = to_raw(&req);
     let got = host_srv
-        .lobby_resolve_short_code(&req, Some(&raw), &remote_peer)
+        .lobby_resolve_short_code(&req, Some(&raw), &remote_peer, "lobby/resolveShortCode")
         .unwrap()
         .expect("remote host resolves formatted code");
     assert_eq!(got["id"], "L1D");
 
     // Local host pasting formatted code also resolves locally.
     let got_local = host_srv
-        .lobby_resolve_short_code(&req, Some(&raw), &owner)
+        .lobby_resolve_short_code(&req, Some(&raw), &owner, "lobby/resolveShortCode")
         .unwrap()
         .expect("local host resolves formatted code");
     assert_eq!(got_local["id"], "L1D");
@@ -2324,7 +2324,12 @@ fn punch_reply_code_on_host() {
     let reply = code::encode_reply(code::Endpoint::new([100, 64, 7, 9], 50123)).unwrap();
     let a = json!({"shortCode": reply});
     let err = s
-        .lobby_resolve_short_code(&a, Some(&to_raw(&a)), &fake("X1", "S1", "Host", false))
+        .lobby_resolve_short_code(
+            &a,
+            Some(&to_raw(&a)),
+            &fake("X1", "S1", "Host", false),
+            "lobby/resolveShortCode",
+        )
         .unwrap_err();
     assert!(
         err.to_string().contains("100.64.7.9:50123"),
@@ -2683,8 +2688,58 @@ fn dead_uplink_does_not_block_the_next_host() {
             let start = Instant::now();
             assert_eq!(g.call(cmd, json!({key: short}))["id"], id.as_str(), "{cmd}");
             let took = start.elapsed();
-            assert!(took < Duration::from_secs(4), "{cmd} took {took:?}");
+            assert!(
+                took < Duration::from_secs(8),
+                "{cmd} waited it out: {took:?}"
+            );
+            let now = gm.srv.uplink().unwrap();
+            now.call("lobby/info", None).expect("the old link was kept");
         }
+    }
+}
+
+/// A host that answers late (a high ping, a loading game) keeps its guest: a
+/// code of the same Steam host waits for it, and one that leads nowhere, or to
+/// another host that does not know it, leaves the player where it was.
+#[test]
+fn slow_host_keeps_its_guest() {
+    let sw = Switch::new();
+    let slow = UPLINK_PROBE_TIMEOUT + Duration::from_millis(500);
+    let old = combined_code("", CASCADE_HOST_ID, 1); // of an earlier lobby
+    let stale = old.clone();
+    let hb = start_bridge(sw.add(CASCADE_HOST_ID), true);
+    hb.b.set_on_peer(move |c, _| {
+        let h = |cmd: &str, args: Option<&RawValue>, _: &Arc<link::Peer>| {
+            if cmd == "lobby/infoInvite" || cmd == "lobby/resolveShortCode" {
+                std::thread::sleep(slow);
+            }
+            if args.is_some_and(|a| a.get().contains(&stale)) {
+                return Ok(RawValue::NULL.to_owned());
+            }
+            Ok(to_raw(&json!({"id": "Lslow", "users": []})))
+        };
+        link::serve(&c, true, |_| Ok(()), h, |_| {});
+    });
+    let steam = combined_code("", CASCADE_HOST_ID, 0xdead_beef);
+    let (other, _ob, addr) = cascade_host(&sw, CASCADE_HOST_ID + 1, true);
+    let (_h, _) = create_lobby(&other, CASCADE_HOST_ID + 1);
+    let a: std::net::SocketAddr = addr.parse().unwrap();
+    let wrong = code::encode_direct(code::Endpoint::new(a.ip(), a.port())).unwrap();
+    let nobody = combined_code("", CASCADE_HOST_ID + 2, 0xdead_beef);
+    let (mut g, gm, _gb) = guest_for(&sw, 0x0110_0001_0000_0009, true, |_| {});
+    resolve_ok(&mut g, &steam, "Lslow");
+    let cl = gm.srv.uplink().unwrap();
+    for (code, ok) in [
+        (&steam, true),
+        (&old, false),
+        (&wrong, false),
+        (&nobody, false),
+    ] {
+        let n = g.send("lobby/infoInvite", json!({"invite": code}));
+        assert_eq!(g.await_reply(n).is_ok(), ok, "{code}");
+        let now = gm.srv.uplink().expect("the player lost its host");
+        assert!(Arc::ptr_eq(&now, &cl) && !cl.closed(), "{code}");
+        assert_eq!(g.call("lobby/info", json!({"id": "Lslow"}))["id"], "Lslow");
     }
 }
 

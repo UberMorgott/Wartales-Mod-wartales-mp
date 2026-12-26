@@ -241,21 +241,16 @@ impl Server {
                 self.drop_link(&cl);
             }
         }
-        if !p.remote() && cmd != "lobby/resolveShortCode" {
+        if !p.remote() && !matches!(cmd, "lobby/resolveShortCode" | "lobby/infoInvite") {
             if let Some(cl) = self.uplink() {
-                if cmd != "lobby/infoInvite" {
-                    let r = cl
-                        .call(cmd, args.map(ToOwned::to_owned))
-                        .map(|r| from_raw(r.as_deref()));
-                    if let (Ok(v), "lobby/join") = (&r, cmd) {
-                        self.log_host_transport(v);
-                        self.state().joined = text(v, "id");
-                    }
-                    return r.map(Some);
+                let r = cl
+                    .call(cmd, args.map(ToOwned::to_owned))
+                    .map(|r| from_raw(r.as_deref()));
+                if let (Ok(v), "lobby/join") = (&r, cmd) {
+                    self.log_host_transport(v);
+                    self.state().joined = text(v, "id");
                 }
-                if let Some(v) = self.ask_uplink(&cl, cmd, args.map(ToOwned::to_owned)) {
-                    return Ok(Some(v));
-                }
+                return r.map(Some);
             }
         }
         let a = args_of(args);
@@ -298,34 +293,57 @@ impl Server {
                 );
                 Ok(Some(json!(short)))
             }
-            "lobby/resolveShortCode" => self.lobby_resolve_short_code(&a, args, p),
+            "lobby/resolveShortCode" => self.lobby_resolve_short_code(&a, args, p, cmd),
             _ => Err(anyhow!("Unknown command {cmd}")),
         }
     }
 
     /// The lobby a code or invitation names, as the host we are still linked to
     /// knows it. None: it is another host's, or this one does not answer; the
-    /// link is dropped and the code's own routes are next.
+    /// code's own routes are next. same: the code leads to this very host over
+    /// SDR. There is one stream per host, so another try would end the link and
+    /// the game on it: its answer, however late, is final.
     fn ask_uplink(
         &self,
         cl: &Arc<link::Client>,
         cmd: &str,
         args: Option<Box<RawValue>>,
-    ) -> Option<Value> {
-        match cl.call_within(cmd, args, super::route::UPLINK_PROBE_TIMEOUT) {
+        same: bool,
+    ) -> anyhow::Result<Option<Value>> {
+        let wait = if same {
+            super::route::SDR_CALL_TIMEOUT
+        } else {
+            super::route::UPLINK_PROBE_TIMEOUT
+        };
+        let e = match cl.call_within(cmd, args, wait) {
             Ok(r) => {
                 let v = from_raw(r.as_deref());
                 if is_lobby_info(&v) {
-                    return Some(self.host_answer(Some(cl), v));
+                    return Ok(Some(self.host_answer(Some(cl), v)));
                 }
+                anyhow!("the host does not know this join code")
             }
-            Err(e) => logf!(
-                self.opt.log,
-                "master: the previous host failed {cmd}: {e:#}; trying the code's own routes"
-            ),
+            Err(e) => e,
+        };
+        logf!(self.opt.log, "master: the current host failed {cmd}: {e:#}");
+        if same && !cl.closed() {
+            bail!("Cannot join over Steam: {e:#}. Try again");
         }
-        self.drop_link(cl);
-        None
+        Ok(None)
+    }
+
+    /// After a try of another host: the link that worked replaces the old one;
+    /// when none did, the player stays with the old host.
+    fn settle_uplink(&self, old: Arc<link::Client>) {
+        let mut st = self.state();
+        match &st.client {
+            None if !old.closed() => st.client = Some(old),
+            Some(cl) if !Arc::ptr_eq(cl, &old) => {
+                drop(st);
+                old.close();
+            }
+            _ => {}
+        }
     }
 
     /// WARTALES_MP_TEST_LATE_LEAVE=1: every lobby/create of the game becomes
@@ -862,16 +880,18 @@ impl Server {
         }
         let resolve = json!({"shortCode": invite, "filters": {}});
         let raw = to_raw(&resolve);
-        self.lobby_resolve_short_code(&resolve, Some(&raw), p)
+        self.lobby_resolve_short_code(&resolve, Some(&raw), p, "lobby/infoInvite")
     }
 
     /// Where a guest becomes a guest: it decodes the code, opens the
-    /// proxy-link to that host and asks the host's master for the lobby.
+    /// proxy-link to that host and asks the host's master for the lobby. cmd is
+    /// what the game sent.
     pub(super) fn lobby_resolve_short_code(
         &self,
         a: &Value,
         args: Option<&RawValue>,
         p: &PeerRef,
+        cmd: &str,
     ) -> Out {
         let short = text(a, "shortCode");
         let mapped = self.lobbies().codes.get(&code::normalize(&short)).cloned();
@@ -882,33 +902,40 @@ impl Server {
         if let Some(id) = mapped {
             return Ok(self.lobby_info(&id));
         }
+        let c = code::decode_any(&short);
         // A guest's reply code: the host punches back toward it.
-        if let Ok(code::Code { reply: Some(r), .. }) = code::decode_any(&short) {
+        if let Ok(code::Code { reply: Some(r), .. }) = c {
             return Err(self.punch_reply(r));
         }
         // A direct code asks for a direct link: the host takes the game's
         // transport from the links, so a player told to join by code must not
         // stay on the Steam link to the same host (start_answer's mixed lobby).
         let direct = matches!(
-            code::decode_any(&short),
+            c,
             Ok(code::Code {
                 endpoint: Some(_),
                 steam: None,
                 ..
             })
         );
-        if let Some(cl) = self.uplink() {
-            if direct && cl.sdr_host().is_some() {
-                self.drop_link(&cl);
-            }
-        }
-        if let Some(cl) = self.uplink() {
-            let args = super::route::normalize_resolve_args(args);
-            if let Some(v) = self.ask_uplink(&cl, "lobby/resolveShortCode", args) {
+        let old = self.uplink();
+        if let Some(cl) = old.as_ref().filter(|cl| !direct || cl.sdr_host().is_none()) {
+            let ask = if cmd == "lobby/infoInvite" {
+                Some(to_raw(&json!({"invite": short}))) // may be a bare lobby id
+            } else {
+                super::route::normalize_resolve_args(args)
+            };
+            let host = c.as_ref().ok().and_then(|c| c.steam);
+            let same = host.is_some_and(|s| cl.sdr_host() == Some(s.steam_id64()));
+            if let Some(v) = self.ask_uplink(cl, cmd, ask, same)? {
                 return Ok(Some(v));
             }
         }
-        let c = code::decode_any(&short).map_err(|_| anyhow!("Invalid join code"))?;
-        self.cascade(&c, args, p).map(Some)
+        let c = c.map_err(|_| anyhow!("Invalid join code"))?;
+        let r = self.cascade(&c, args, p);
+        if let Some(old) = old {
+            self.settle_uplink(old);
+        }
+        r.map(Some)
     }
 }
