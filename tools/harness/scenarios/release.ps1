@@ -696,7 +696,7 @@ $script:Cases = [ordered]@{
             [void](Invoke-Cmd 'A' 'codeclick')
             $copy = (Get-Dump 'A').codeCopy
             Assert-True ($copy -ceq $code) 'host click copied just the lobby code'
-            Assert-True ($code.Length -eq 15 -and $code.StartsWith('C')) '15-symbol code for the custom harness port'
+            Assert-True ($code.Length -eq 20 -and $code.StartsWith('P')) '20-symbol code with the harness punch address'
             $padded = "  `r`n" + ($copy -replace '(.{2})', '$1- ') + "`n  "
             [void](Invoke-Cmd 'B' "codepaste $padded")
             Assert-True ((Get-Dump 'B').codeInput -ceq $code) 'paste kept the full code without separators'
@@ -1210,9 +1210,7 @@ $script:Cases = [ordered]@{
                 while ((Get-Date) -lt $deadline -and (Get-InvCount (Get-Dump 'B') 'IronOre') -ne 1) { Start-Sleep -Seconds 1 }
             }
             Assert-True ((Get-InvCount (Get-Dump 'B') 'IronOre') -eq 1 -and (Get-InvCount (Get-Dump 'A') 'IronOre') -eq 0) 'IronOre spent exactly once (A=0, B=2->1)'
-            [void](Invoke-Cmd 'A' 'console win')
-            Wait-Inst 'A' '$s.mode -eq "world.World"' 60
-            Wait-Inst 'B' '$s.mode -eq "world.World"' 60
+            # The case ends in battle: console win stops at the debrief (regress.ps1 -Case rats checks that).
         }
     }
 
