@@ -473,7 +473,7 @@ struct Fake {
     steam: String,
     name: String,
     remote: bool,
-    verified: Option<u8>,
+    sdr: bool,
 }
 
 impl Peer for Fake {
@@ -492,39 +492,37 @@ impl Peer for Fake {
     fn remote(&self) -> bool {
         self.remote
     }
-    fn join_key(&self, _: &str, _: &Value) -> anyhow::Result<Vec<u8>> {
-        self.verified
-            .map(|v| vec![v])
-            .ok_or_else(|| anyhow!("Join by code first"))
+    fn over_sdr(&self) -> bool {
+        self.sdr
     }
     fn push(&self, _: &str, _: &RawValue) {}
 }
 
 #[test]
-fn reserved_slot_requires_the_same_profile() {
+fn only_authenticated_slots_require_steam_on_rejoin() {
     let s = quiet_server(None);
     let owner = fake("X1", "G1", "host", false);
     insert(&s, lobby_of("L", &owner, Transport::Direct));
-    let peer = |k| -> PeerRef {
+    let peer = |sdr| -> PeerRef {
         Arc::new(Fake {
             uid: "X2".into(),
-            game: "G2".into(),
+            game: "S12345678".into(),
+            steam: "S12345678".into(),
             remote: true,
-            verified: k,
+            sdr,
             ..Fake::default()
         })
     };
     let a = json!({"id":"L"});
-    let first = peer(Some(1));
-    assert!(s.lobby_join(&a, &peer(None)).is_err());
+    s.lobby_join(&a, &peer(false)).unwrap();
+    s.lobby_join(&a, &peer(false)).unwrap();
+    let first = peer(true);
     s.lobby_join(&a, &first).unwrap();
-    s.lobby_transfer(&json!({"id":"L","uid":"G2"}), &owner)
-        .unwrap();
-    assert!(s.lobby_join(&a, &peer(Some(2))).is_err());
+    assert!(s.lobby_join(&a, &peer(false)).is_err());
     assert!(same(&s.lobbies().by_id["L"].users[1].peer, &first));
     s.peer_gone(&first, "");
-    assert!(s.lobby_join(&a, &peer(Some(2))).is_err());
-    let back = peer(Some(1));
+    assert!(s.lobby_join(&a, &peer(false)).is_err());
+    let back = peer(true);
     s.lobby_join(&a, &back).unwrap();
     assert!(s
         .lobby_set_user_data(&json!({"id":"L","data":"x".repeat(65536)}), &back)
@@ -532,14 +530,59 @@ fn reserved_slot_requires_the_same_profile() {
 }
 
 #[test]
-fn private_code_is_bound_to_one_lobby() {
+fn admission_is_scoped_to_link_and_resolved_lobby() {
+    let m = start_master(|o| o.endpoint = fixed_endpoint(public_endpoint()));
+    let (mut host, id) = create_lobby(&m, CASCADE_HOST_ID);
+    let short = host.call("lobby/makeShortCode", json!({"id":id}))["shortCode"].clone();
+    let addr = link_listener(&m.srv).parse().unwrap();
+    let dial_guest = || {
+        link::dial_conn(
+            crate::relay::tests::dial(addr),
+            &link::User {
+                game: "G2".into(),
+                ..link::User::default()
+            },
+            |_, _| {},
+            || {},
+        )
+        .unwrap()
+    };
+    let cl = dial_guest();
+    let join = || Some(to_raw(&json!({"id":id})));
+    assert!(cl.call("lobby/list", None).is_err());
+    assert!(cl.call("lobby/join", join()).is_err());
+    cl.call(
+        "lobby/resolveShortCode",
+        Some(to_raw(&json!({"shortCode":short}))),
+    )
+    .unwrap();
+    assert!(cl
+        .call("lobby/join", Some(to_raw(&json!({"id":"other"}))))
+        .unwrap_err()
+        .to_string()
+        .contains("join by code"));
+    let other = dial_guest();
+    assert!(other.call("lobby/join", join()).is_err());
+    cl.call("lobby/join", join()).unwrap();
+    other.close();
+    cl.close();
+}
+
+#[test]
+fn manual_code_survives_reconnect_and_rehosting() {
     let m = start_master(|o| o.endpoint = fixed_endpoint(public_endpoint()));
     let mut host = dial(&m.addr);
     host.login("Host", "G1");
-    let id = host.call("lobby/create", json!({"props":{"isPrivate":true}}));
+    let id = host.call("lobby/create", json!({"props":{"isPrivate":null}}));
     let code = host.call("lobby/makeShortCode", json!({"id":id}));
     let short = code["shortCode"].as_str().unwrap();
     let ep = decode(short).endpoint.unwrap();
+    assert!(host
+        .call_err(
+            "lobby/resolveShortCode",
+            json!({"shortCode":code::encode_direct(ep).unwrap()})
+        )
+        .contains("Update wartales-mp"));
     let remote = fake("X2", "G2", "Guest", true);
     let resolve = |s: &str| {
         m.srv
@@ -549,8 +592,23 @@ fn private_code_is_bound_to_one_lobby() {
     assert!(resolve(&code::encode_direct(ep).unwrap()).is_none());
     assert!(resolve(id.as_str().unwrap()).is_none());
     assert_eq!(resolve(short).unwrap()["id"], id);
+    assert_eq!(short.len(), 25);
+    let reconnect = host.call(
+        "lobby/create",
+        json!({"props":{"data":{"isReconnect":"t"}}}),
+    );
+    host.call("lobby/leave", json!({"id":id}));
+    assert_eq!(resolve(short).unwrap()["id"], reconnect);
+    host.call("lobby/leave", json!({"id":reconnect}));
+    assert!(resolve(short).is_none());
+    let next = host.call("lobby/create", json!({}));
+    assert_eq!(resolve(short).unwrap()["id"], next);
+    assert_eq!(
+        host.call("lobby/makeShortCode", json!({"id":next}))["shortCode"],
+        short
+    );
     let punch = code::encode_punch(ep, 7777).unwrap();
-    let private = code::protect_direct(punch.clone(), Some([1; 6])).unwrap();
+    let private = code::protect_direct(&punch, [1; 6]).unwrap();
     assert_eq!(decode(&private), decode(&punch));
 }
 
@@ -576,7 +634,7 @@ fn lobby_of(id: &str, owner: &PeerRef, t: Transport) -> Lobby {
         id: id.into(),
         owner: owner.game_id(),
         master_steam: owner.steam_id(),
-        private_tag: [1; 6],
+        host_id: owner.game_id(),
         data: Map::new(),
         is_private: None,
         max_players: None,
@@ -711,7 +769,11 @@ fn lobby_transport_over_link() {
     let link = link_listener(&hm.srv);
     let (mut host, id) = create_lobby(&hm, CASCADE_HOST_ID);
     let a: std::net::SocketAddr = link.parse().unwrap();
-    let short = code::encode_direct(code::Endpoint::new(a.ip(), a.port())).unwrap();
+    let short = code::protect_direct(
+        &code::encode_direct(code::Endpoint::new(a.ip(), a.port())).unwrap(),
+        [1; 6],
+    )
+    .unwrap();
     map_code(&hm, &short, &id);
     let (mut guest, _gm, _gb) = guest_for(&sw, 0x0110_0001_0000_0007, false, |o| o.log = log);
     resolve_ok(&mut guest, &short, &id);
@@ -948,7 +1010,7 @@ fn manual_code_and_steam_invite_routes() {
     let short = short["shortCode"].as_str().unwrap().to_string();
     let c = decode(&short);
     assert!(
-        c.steam.is_none() && short.len() == 8,
+        c.steam.is_none() && short.len() == 25,
         "manual code {short} = {c:?}"
     );
     assert_eq!(c.endpoint.unwrap().addr().to_string(), hinted.addr);
@@ -1354,7 +1416,7 @@ fn lobby_lifecycle() {
     assert_eq!(w.call("lobby/list", json!({})), json!([info]));
     let short = w.call("lobby/makeShortCode", json!({"id": id}));
     let short = short["shortCode"].as_str().unwrap();
-    assert_eq!(short.len(), 8, "{short}");
+    assert_eq!(short.len(), 25);
     // our own code resolves locally, back to the same lobby
     resolve_ok(&mut w, short, id);
     w.call("lobby/leave", json!({"id": id}));
@@ -1536,6 +1598,17 @@ fn old_link_close_preserves_replacement() {
 /// The commands that carry secrets are logged by name only.
 #[test]
 fn secret_payloads_not_logged() {
+    let short = code::protect_direct(
+        &code::encode_direct(code::Endpoint::new([203, 0, 113, 7], 14250)).unwrap(),
+        [9; 6],
+    )
+    .unwrap();
+    for cmd in ["lobby/join", "lobby/resolveShortCode", "lobby/infoInvite"] {
+        assert_eq!(
+            error_text(cmd, &format!("refused {short}")),
+            "refused (code)"
+        );
+    }
     assert_eq!(payload("lobby/chat", START_CLIENTS), "(not logged)");
     for cmd in SECRET_CMDS {
         assert_eq!(
@@ -1624,7 +1697,7 @@ fn auto_invite_transfer_and_stale_peer() {
         steam: "S76561197960265799".into(),
         name: "Guest".into(),
         remote: true,
-        verified: None,
+        sdr: false,
     });
     // A remote guest creating its own lobby cannot replace our publication.
     s.lobby_create(&json!({}), &guest).unwrap();
@@ -1664,7 +1737,7 @@ fn auto_invite_transfer_and_stale_peer() {
         steam: old.steam_id(),
         name: old.name(),
         remote: false,
-        verified: None,
+        sdr: false,
     });
     for u in &mut s.lobbies().by_id.get_mut(&id).unwrap().users {
         if same(&u.peer, &old) {
@@ -1775,7 +1848,11 @@ fn host_commands_are_local() {
     let (mut host, id) = create_lobby(&hm, CASCADE_HOST_ID);
     let steam = combined_code("", CASCADE_HOST_ID, 0xdead_beef);
     let a: std::net::SocketAddr = link.parse().unwrap();
-    let direct = code::encode_direct(code::Endpoint::new(a.ip(), a.port())).unwrap();
+    let direct = code::protect_direct(
+        &code::encode_direct(code::Endpoint::new(a.ip(), a.port())).unwrap(),
+        [1; 6],
+    )
+    .unwrap();
     map_code(&hm, &direct, &id);
     for (short, guest) in [
         (steam, 0x0110_0001_0000_0007),
@@ -1814,7 +1891,11 @@ fn inherited_lobby_starts_over_steam() {
         let (hm, _hb, link) = cascade_host(&sw, CASCADE_HOST_ID, true);
         let (mut host, id) = create_lobby(&hm, CASCADE_HOST_ID);
         let a: std::net::SocketAddr = link.parse().unwrap();
-        let direct = code::encode_direct(code::Endpoint::new(a.ip(), a.port())).unwrap();
+        let direct = code::protect_direct(
+            &code::encode_direct(code::Endpoint::new(a.ip(), a.port())).unwrap(),
+            [1; 6],
+        )
+        .unwrap();
         map_code(&hm, &direct, &id);
         let (mut heir, gm, _b1) = guest_for(&sw, me, true, |_| {});
         let (mut other, _om, _b2) = guest_for(&sw, 0x0110_0001_0000_0008, true, |_| {});
@@ -1878,7 +1959,10 @@ fn sdr_hello_must_carry_the_peers_steam_id() {
         if refused {
             closed.recv_timeout(Duration::from_secs(5)).unwrap(); // the refusal is the hello's reply
         }
-        let r = cl.call("lobby/list", None);
+        let r = cl.call(
+            "lobby/resolveShortCode",
+            Some(to_raw(&json!({"shortCode":"unknown"}))),
+        );
         cl.close();
         srv.join().unwrap();
         r.map(|_| ())
@@ -2348,7 +2432,11 @@ fn resolve_short_code_normalizes_on_host_and_forward() {
     // 2. Forwarded probe_route sends normalized shortCode even to a strict (older) host.
     let ln = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = ln.local_addr().unwrap();
-    let code_for_addr = code::encode_endpoint(code::Endpoint::new(addr.ip(), addr.port())).unwrap();
+    let code_for_addr = code::protect_direct(
+        &code::encode_endpoint(code::Endpoint::new(addr.ip(), addr.port())).unwrap(),
+        [1; 6],
+    )
+    .unwrap();
     let munged_for_addr = format!(
         "{}-{}-{}",
         &code_for_addr[..4],
@@ -2765,7 +2853,7 @@ fn next_code_reaches_its_own_host() {
         json!({"shortCode": code_a, "filters": {}}),
     );
     assert!(
-        msg.contains("does not know this join code"),
+        msg.contains("ask the host for a new code"),
         "unknown code = {msg:?}"
     );
     resolve_ok(&mut g, &code_b, &id_b);
@@ -2830,9 +2918,7 @@ fn slow_host_keeps_its_guest() {
             if args.is_some_and(|a| a.get().contains(&stale)) {
                 return Ok(RawValue::NULL.to_owned());
             }
-            Ok(to_raw(
-                &json!({"id": "Lslow", "users": [],"_joinNonce":vec![0u8;32]}),
-            ))
+            Ok(to_raw(&json!({"id": "Lslow", "users": [],"_admission":1})))
         };
         link::serve(&c, true, |_| Ok(()), h, |_| {});
     });
@@ -2840,7 +2926,11 @@ fn slow_host_keeps_its_guest() {
     let (other, _ob, addr) = cascade_host(&sw, CASCADE_HOST_ID + 1, true);
     let (_h, _) = create_lobby(&other, CASCADE_HOST_ID + 1);
     let a: std::net::SocketAddr = addr.parse().unwrap();
-    let wrong = code::encode_direct(code::Endpoint::new(a.ip(), a.port())).unwrap();
+    let wrong = code::protect_direct(
+        &code::encode_direct(code::Endpoint::new(a.ip(), a.port())).unwrap(),
+        [1; 6],
+    )
+    .unwrap();
     let nobody = combined_code("", CASCADE_HOST_ID + 2, 0xdead_beef);
     let (mut g, gm, _gb) = guest_for(&sw, 0x0110_0001_0000_0009, true, |_| {});
     resolve_ok(&mut g, &steam, "Lslow");
@@ -2868,7 +2958,11 @@ fn direct_code_replaces_the_steam_link() {
     let (mut host, id) = create_lobby(&hm, CASCADE_HOST_ID);
     let steam = combined_code("", CASCADE_HOST_ID, 0xdead_beef);
     let a: std::net::SocketAddr = link.parse().unwrap();
-    let direct = code::encode_direct(code::Endpoint::new(a.ip(), a.port())).unwrap();
+    let direct = code::protect_direct(
+        &code::encode_direct(code::Endpoint::new(a.ip(), a.port())).unwrap(),
+        [1; 6],
+    )
+    .unwrap();
     map_code(&hm, &direct, &id);
     let (mut g, _gm, _gb) = guest_for(&sw, 0x0110_0001_0000_0007, true, |_| {});
     let over_sdr = |hm: &Master| -> Vec<bool> {
@@ -3152,7 +3246,7 @@ fn start_answer_follows_the_guests_links() {
 /// GOG by code, and over Steam, whose game reaches the relay through the bridge.
 /// Then the next game starts with both of them in the lobby.
 #[test]
-fn mixed_rejoin_changes_route() {
+fn mixed_rejoin_keeps_authenticated_route() {
     use crate::relay::{self, tests as ws};
     let relay = Arc::new(relay::Server::new(Log::discard()));
     let addr = ws::listen(&relay, None, false);
@@ -3168,7 +3262,11 @@ fn mixed_rejoin_changes_route() {
     on_peer(&hb, &hm.srv);
     let steam = combined_code("", CASCADE_HOST_ID, 0xdead_beef);
     let link: std::net::SocketAddr = link_listener(&hm.srv).parse().unwrap();
-    let direct = code::encode_direct(code::Endpoint::new(link.ip(), link.port())).unwrap();
+    let direct = code::protect_direct(
+        &code::encode_direct(code::Endpoint::new(link.ip(), link.port())).unwrap(),
+        [1; 6],
+    )
+    .unwrap();
     let relay_id = format!("R127.0.0.1:{port}:hpw");
 
     let (mut host, _) = create_lobby(&hm, CASCADE_HOST_ID);
@@ -3220,7 +3318,7 @@ fn mixed_rejoin_changes_route() {
     };
     let old = connect(routes[0]);
 
-    // Another process takes the slot over TCP, without first closing the SDR link.
+    // A TCP join cannot replace an authenticated Steam slot.
     let u = link::User {
         game: want[1].clone(),
         ..link::User::default()
@@ -3232,16 +3330,12 @@ fn mixed_rejoin_changes_route() {
             Some(to_raw(&json!({"shortCode":direct}))),
         )
         .unwrap();
-    direct_link
+    assert!(direct_link
         .call("lobby/join", Some(to_raw(&json!({"id": id}))))
-        .unwrap();
-    match old.read(&mut [0]) {
-        Ok(n) => assert_eq!(n, 0),
-        Err(e) => assert!(!crate::conn::is_timeout(&e), "old tunnel still open"),
-    }
-    assert!(!hm.srv.lobbies().by_id[id].users[1].peer.over_sdr());
-    let direct_game = connect(addr);
-    direct_game.close();
+        .is_err());
+    assert!(hm.srv.lobbies().by_id[id].users[1].peer.over_sdr());
+    fm.srv.uplink().unwrap().close();
+    old.close();
 
     // The same player returns via a fresh SDR link, on the same local door.
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -3252,7 +3346,10 @@ fn mixed_rejoin_changes_route() {
     friend.call("lobby/infoInvite", json!({"invite": steam}));
     friend.call("lobby/join", json!({"id": id}));
     let fresh = connect(routes[0]);
-    assert!(hm.srv.lobbies().by_id[id].users[1].peer.over_sdr());
+    assert!(hm.srv.lobbies().by_id[id]
+        .users
+        .iter()
+        .any(|u| u.id == want[1] && u.peer.over_sdr()));
     direct_link.close();
     fresh.close();
 
@@ -3321,7 +3418,11 @@ fn running_game_refuses_a_link_it_cannot_use() {
     hb.b.set_relay(link.parse().unwrap());
     let steam = combined_code("", CASCADE_HOST_ID, 0xdead_beef);
     let a: std::net::SocketAddr = link.parse().unwrap();
-    let direct = code::encode_direct(code::Endpoint::new(a.ip(), a.port())).unwrap();
+    let direct = code::protect_direct(
+        &code::encode_direct(code::Endpoint::new(a.ip(), a.port())).unwrap(),
+        [1; 6],
+    )
+    .unwrap();
     let refusal = |v: &Value| {
         let e = v["props"]["data"][MOD_ERROR_FIELD].as_str();
         e.map_or_default(unhaxe)
@@ -3482,7 +3583,11 @@ fn nat_host() -> NatHost {
     ps.set_lan(move |q| w.upgrade()?.lan_answer(q));
     let (h, id) = create_lobby(&m, CASCADE_HOST_ID);
     let port = ps.local_addr().port();
-    let short = code::encode_punch(code::Endpoint::new(WAN, port), port).unwrap();
+    let short = code::protect_direct(
+        &code::encode_punch(code::Endpoint::new(WAN, port), port).unwrap(),
+        [1; 6],
+    )
+    .unwrap();
     map_code(&m, &short, &id);
     NatHost {
         m,
@@ -3503,7 +3608,11 @@ fn loopback() -> Vec<crate::punch::lan::Iface> {
 #[test]
 fn self_connect_is_refused_and_verifies_nothing() {
     let mut n = nat_guest("G1234", None);
-    let short = code::encode_direct(code::Endpoint::new(WAN, 14250)).unwrap();
+    let short = code::protect_direct(
+        &code::encode_direct(code::Endpoint::new(WAN, 14250)).unwrap(),
+        [1; 6],
+    )
+    .unwrap();
     let args = json!({"shortCode": short, "filters": {}});
     let msg = n.g.call_err("lobby/resolveShortCode", args.clone());
     assert!(msg.contains("leads back to this PC"), "{msg}");
@@ -3514,12 +3623,16 @@ fn self_connect_is_refused_and_verifies_nothing() {
     // The same player on another PC (same uid and name) is not ourselves.
     let mut other = nat_guest("G1234", None);
     let a: std::net::SocketAddr = n.own.parse().unwrap();
-    let short = code::encode_direct(code::Endpoint::new(a.ip(), a.port())).unwrap();
+    let short = code::protect_direct(
+        &code::encode_direct(code::Endpoint::new(a.ip(), a.port())).unwrap(),
+        [1; 6],
+    )
+    .unwrap();
     let msg = other.g.call_err(
         "lobby/resolveShortCode",
         json!({"shortCode": short, "filters": {}}),
     );
-    assert!(msg.contains("does not know this join code"), "{msg}");
+    assert!(msg.contains("ask the host for a new code"), "{msg}");
     assert_eq!(n.inbound.lock().unwrap().len(), 1);
 }
 
@@ -3591,7 +3704,11 @@ fn join_elsewhere_does_not_wait_for_our_own_address() {
             |_, _| Err(io::ErrorKind::ConnectionRefused.into()),
         ));
     });
-    let short = code::encode_direct(code::Endpoint::new([88, 12, 200, 3], 14250)).unwrap();
+    let short = code::protect_direct(
+        &code::encode_direct(code::Endpoint::new([88, 12, 200, 3], 14250)).unwrap(),
+        [1; 6],
+    )
+    .unwrap();
     let start = Instant::now();
     let msg = n.g.call_err(
         "lobby/resolveShortCode",
@@ -3610,7 +3727,11 @@ fn lan_search_stops() {
         .set_read_timeout(Some(Duration::from_millis(600)))
         .unwrap();
     let mut buf = [0u8; 256];
-    let short = code::encode_direct(code::Endpoint::new(WAN, port)).unwrap();
+    let short = code::protect_direct(
+        &code::encode_direct(code::Endpoint::new(WAN, port)).unwrap(),
+        [1; 6],
+    )
+    .unwrap();
     let args = json!({"shortCode": short, "filters": {}});
     for close in [false, true] {
         let host = nat_host();

@@ -50,8 +50,8 @@ const ACCEPT_TRIES: u32 = 120;
 /// it closes its relay connection. Saves only go from the host to the guests.
 const MAX_GUEST_FRAME: usize = (10 << 20) - H_SIZE;
 
-/// Remote connections served at once, per IP and in all. Punch tunnels
-/// share a loopback IP and have their own per-source limits. A guest holds a link and
+/// Remote connections served at once, per source and in all. SDR and punch
+/// have separate buckets despite arriving on loopback. A guest holds a link and
 /// the game's websocket, and a few dead ones for a while after a drop.
 const MAX_PER_IP: usize = 32;
 const MAX_REMOTE: usize = 128;
@@ -78,6 +78,14 @@ struct State {
 /// Takes over a connection that is not a websocket (the proxy-link protocol).
 type OnLink = Arc<dyn Fn(ConnRef) + Send + Sync>;
 
+/// Loopback tunnel listeners account for remote guests by transport.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum Source {
+    Direct(IpAddr),
+    Punch,
+    Sdr,
+}
+
 /// The relay. It serves exactly one host at a time, which is all the game ever needs.
 pub struct Server {
     pub host_pw: String,
@@ -88,12 +96,12 @@ pub struct Server {
     /// connections, once it knows they are not our own (master on_inbound).
     pub on_inbound: Option<Arc<dyn Fn(SocketAddr) + Send + Sync>>,
     st: Mutex<State>,
-    remote: Mutex<HashMap<IpAddr, usize>>, // connections open per address
+    remote: Mutex<HashMap<Source, usize>>, // connections open per address
     refused: AtomicU64,
 }
 
 /// A remote connection's place in Server::remote.
-struct Place(Arc<Server>, IpAddr);
+struct Place(Arc<Server>, Source);
 
 impl Drop for Place {
     fn drop(&mut self) {
@@ -183,26 +191,26 @@ impl Server {
         }
     }
 
-    fn open(&self) -> MutexGuard<'_, HashMap<IpAddr, usize>> {
+    fn open(&self) -> MutexGuard<'_, HashMap<Source, usize>> {
         self.remote.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// A place for one more connection from ip; None when it has too many.
-    fn place(self: &Arc<Self>, ip: IpAddr) -> Option<Place> {
+    /// A place for one more connection from this source; None when it has too many.
+    fn place(self: &Arc<Self>, source: Source) -> Option<Place> {
         let mut open = self.open();
         let all: usize = open.values().sum();
-        let n = open.get(&ip).copied().unwrap_or(0);
+        let n = open.get(&source).copied().unwrap_or(0);
         if n >= MAX_PER_IP || all >= MAX_REMOTE {
             drop(open);
             let refused = self.refused.fetch_add(1, Ordering::Relaxed) + 1;
             if refused.is_power_of_two() {
-                logf!(self.log, "relay: too many connections ({n} from {ip}, {all} in all), {refused} refused so far");
+                logf!(self.log, "relay: too many connections ({n} from {source:?}, {all} in all), {refused} refused so far");
             }
             return None;
         }
-        open.insert(ip, n + 1);
+        open.insert(source, n + 1);
         drop(open);
-        Some(Place(self.clone(), ip))
+        Some(Place(self.clone(), source))
     }
 
     /// Owns the public port. Connections that do not look like an HTTP
@@ -214,17 +222,18 @@ impl Server {
     ) -> io::Result<()> {
         let ln = TcpListener::bind(addr)?;
         logf!(self.log, "relay listening on {addr}");
-        self.accept_loop(|| ln.accept(), false, &(Arc::new(on_link) as OnLink))
+        self.accept_loop(|| ln.accept(), None, &(Arc::new(on_link) as OnLink))
     }
 
-    /// Serves the loopback listener the punch tunnels end on: remote guests,
+    /// Serves the loopback listener the tunnels end on: remote guests,
     /// whatever their address says.
-    pub fn serve_tunnels(
+    pub(crate) fn serve_tunnels(
         self: &Arc<Self>,
         ln: &TcpListener,
+        source: Source,
         on_link: impl Fn(ConnRef) + Send + Sync + 'static,
     ) -> io::Result<()> {
-        self.accept_loop(|| ln.accept(), true, &(Arc::new(on_link) as OnLink))
+        self.accept_loop(|| ln.accept(), Some(source), &(Arc::new(on_link) as OnLink))
     }
 
     /// Serves every connection accept brings; returns only the error of a
@@ -232,7 +241,7 @@ impl Server {
     fn accept_loop(
         self: &Arc<Self>,
         mut accept: impl FnMut() -> io::Result<(TcpStream, SocketAddr)>,
-        tunnels: bool,
+        tunnel: Option<Source>,
         on_link: &OnLink,
     ) -> io::Result<()> {
         let mut failed = 0;
@@ -265,11 +274,11 @@ impl Server {
             };
             failed = 0;
             let _ = c.set_nodelay(true); // Go's default: game frames are small and latency-bound
-            let local = !tunnels && from.ip().is_loopback();
+            let local = tunnel.is_none() && from.ip().is_loopback();
             let place = if local {
                 None
             } else {
-                let Some(p) = self.place(from.ip()) else {
+                let Some(p) = self.place(tunnel.unwrap_or(Source::Direct(from.ip()))) else {
                     continue; // c closes
                 };
                 Some(p)
@@ -877,17 +886,25 @@ pub(crate) mod tests {
     /// Serves loopback connections as if they came from `from` (None: as they
     /// are); returns where to connect.
     pub(crate) fn listen(s: &Arc<Server>, from: Option<SocketAddr>, tunnels: bool) -> SocketAddr {
+        if tunnels {
+            return listen_tunnel(s, Source::Sdr);
+        }
         let ln = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = ln.local_addr().unwrap();
         let s = s.clone();
         std::thread::spawn(move || {
-            if tunnels {
-                return s.serve_tunnels(&ln, |c| c.close());
-            }
             let on_link: OnLink = Arc::new(|c| c.close());
             let accept = || ln.accept().map(|(c, a)| (c, from.unwrap_or(a)));
-            s.accept_loop(accept, false, &on_link)
+            s.accept_loop(accept, None, &on_link)
         });
+        addr
+    }
+
+    pub(crate) fn listen_tunnel(s: &Arc<Server>, source: Source) -> SocketAddr {
+        let ln = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = ln.local_addr().unwrap();
+        let s = s.clone();
+        std::thread::spawn(move || s.serve_tunnels(&ln, source, |c| c.close()));
         addr
     }
 
@@ -905,7 +922,7 @@ pub(crate) mod tests {
         let s = quiet();
         let game = listen(&s, None, false);
         let public = listen(&s, Some(([45, 154, 88, 66], 5000).into()), false);
-        let tunnels = listen(&s, None, true);
+        let tunnels = listen_tunnel(&s, Source::Punch);
         let stun: &[&str] = &[];
         let host_punch = crate::punch::open(0, &tunnels.to_string(), stun, Log::discard()).unwrap();
         let guest_punch = crate::punch::open(0, "", stun, Log::discard()).unwrap();
@@ -951,6 +968,23 @@ pub(crate) mod tests {
         }
         guest_punch.close();
         host_punch.close();
+    }
+
+    #[test]
+    fn punch_capacity_does_not_block_sdr() {
+        let s = quiet();
+        let _places: Vec<_> = (0..MAX_PER_IP)
+            .map(|_| s.place(Source::Punch).unwrap())
+            .collect();
+        assert!(s.place(Source::Punch).is_none());
+        let c = dial(listen_tunnel(&s, Source::Sdr));
+        let local = dial(listen(&s, None, false));
+        assert!(log_in(&local, "@host", &s.host_pw).1);
+        wait_host(&s);
+        assert!(log_in(&c, "guest", &s.slave_pw).1);
+        assert_eq!(s.open().get(&Source::Sdr), Some(&1));
+        local.close();
+        c.close();
     }
 
     #[test]
@@ -1076,7 +1110,7 @@ pub(crate) mod tests {
                     broken += 1;
                     Err(io::Error::from_raw_os_error(WSAENOTSOCK))
                 },
-                false,
+                None,
                 &on_link,
             )
             .unwrap_err();

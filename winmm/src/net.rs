@@ -117,33 +117,36 @@ fn remove_old_install(local: &std::path::Path, program_data: Option<&std::path::
     }
 }
 
-/// Both remote transports must enter the relay as guests, even without UDP.
+type TunnelListeners = Vec<(TcpListener, relay::Source)>;
+
+/// Separate listeners keep UDP and Steam in distinct relay buckets.
 fn open_tunnels(
     bridge: &sdrbridge::Bridge,
     log: &Log,
     open_udp: impl FnOnce(&str) -> anyhow::Result<Arc<punch::Socket>>,
-) -> (Option<TcpListener>, Option<Arc<punch::Socket>>) {
-    let bound = TcpListener::bind("127.0.0.1:0").and_then(|ln| Ok((ln.local_addr()?, ln)));
-    let (to, ln) = match bound {
-        Ok(pair) => pair,
-        Err(e) => {
-            logf!(
-                log,
-                "relay: no tunnel listener ({e}); UDP and SDR tunnels unavailable"
-            );
-            return (None, None);
-        }
+) -> (TunnelListeners, Option<Arc<punch::Socket>>) {
+    let mut listeners = Vec::new();
+    let mut bind = |source| {
+        let ln = TcpListener::bind("127.0.0.1:0")?;
+        let addr = ln.local_addr()?;
+        listeners.push((ln, source));
+        std::io::Result::Ok(addr)
     };
-    bridge.set_relay(to);
-    let ps = open_udp(&to.to_string())
+    match bind(relay::Source::Sdr) {
+        Ok(addr) => bridge.set_relay(addr),
+        Err(e) => logf!(log, "relay: no SDR tunnel listener ({e})"),
+    }
+    let ps = bind(relay::Source::Punch)
+        .map_err(anyhow::Error::from)
+        .and_then(|to| open_udp(&to.to_string()))
         .map_err(|e| {
             logf!(
                 log,
-                "punch: no UDP socket ({e:#}); join codes need a reachable TCP port"
+                "punch: unavailable ({e:#}); join codes need a reachable TCP port"
             );
         })
         .ok();
-    (Some(ln), ps)
+    (listeners, ps)
 }
 
 #[allow(
@@ -284,10 +287,10 @@ fn run() {
                 ms.serve_link(&c);
             }
         });
-        if let Some(ln) = tunnels {
+        for (ln, source) in tunnels {
             let (rl, log2, on_link) = (rl.clone(), log.clone(), on_link.clone());
             service(&log, "relay-tunnels", move || {
-                if let Err(e) = rl.serve_tunnels(&ln, move |c| on_link(c)) {
+                if let Err(e) = rl.serve_tunnels(&ln, source, move |c| on_link(c)) {
                     logf!(log2, "relay: the tunnel listener failed: {e}");
                 }
             });
@@ -546,7 +549,8 @@ mod tests {
         let b = sdrbridge::Bridge::new(sdrbridge::switch::Switch::new().add(1), Log::discard());
         let (ln, ps) = open_tunnels(&b, &Log::discard(), |_| anyhow::bail!("UDP failed"));
         assert!(ps.is_none() && b.has_relay());
-        assert!(ln.unwrap().local_addr().unwrap().ip().is_loopback());
+        assert_eq!(ln[0].1, relay::Source::Sdr);
+        assert!(ln[0].0.local_addr().unwrap().ip().is_loopback());
     }
 
     #[test]

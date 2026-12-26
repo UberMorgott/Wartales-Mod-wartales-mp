@@ -46,7 +46,7 @@ pub(super) struct Lobby {
     pub id: String,
     pub owner: String,
     pub master_steam: String,
-    pub private_tag: [u8; 6],
+    pub host_id: String,
     pub data: Map<String, Value>, // values are JSON strings (encodeData)
     pub is_private: Option<bool>,
     pub max_players: Option<i64>,
@@ -56,10 +56,6 @@ pub(super) struct Lobby {
 }
 
 impl Lobby {
-    fn private_code_tag(&self) -> Option<[u8; 6]> {
-        (self.is_private == Some(true)).then_some(self.private_tag)
-    }
-
     /// The id a member is known by inside this lobby: the id its own game
     /// calls itself (user/login "uid"), on either transport, as the vanilla
     /// master does. The game compares member ids with its own id and with the
@@ -111,8 +107,9 @@ impl Lobby {
 #[derive(Default)]
 pub(super) struct Lobbies {
     pub by_id: HashMap<String, Lobby>,
-    // Reservations survive disconnect and the switch to the in-game reconnect lobby.
-    keys: HashMap<String, Vec<u8>>,
+    // Retain authenticated slots across the switch to the reconnect lobby.
+    sdr_slots: std::collections::HashSet<String>,
+    manual: Option<String>,
     pub codes: HashMap<String, String>, // short code -> lobby id
     /// The latest locally created lobby; never a remote guest's lobby.
     pub invite_lobby: String,
@@ -230,6 +227,11 @@ impl Server {
                 let to = lb.recipients(&id);
                 affected.push((lb.id.clone(), id, lb.owner.clone(), lb.users.len(), to));
             }
+            // A voluntary pre-game leave frees the seat for a change of route.
+            // A lost link or the transition to a running game does not.
+            if !only.is_empty() && p.over_sdr() && l.running.is_none() && !affected.is_empty() {
+                l.sdr_slots.remove(&p.game_id());
+            }
             for id in emptied {
                 l.by_id.remove(&id);
                 l.codes.retain(|_, lid| *lid != id);
@@ -276,14 +278,6 @@ impl Server {
                 bail!("Cannot create a lobby on another player's PC; restart the game")
             }
             "lobby/create" => {
-                #[cfg(feature = "harness")]
-                let a = if let Ok(mode) = std::env::var("WARTALES_MP_TEST_PRIVATE") {
-                    let mut a = a;
-                    a["props"]["isPrivate"] = json!(mode == "1");
-                    a
-                } else {
-                    a
-                };
                 #[cfg(feature = "harness")]
                 let ghost = self.harness_ghost(&a, p);
                 let r = self.lobby_create(&a, p);
@@ -357,7 +351,11 @@ impl Server {
             }
             Err(e) => e,
         };
-        logf!(self.opt.log, "master: the current host failed {cmd}: {e:#}");
+        logf!(
+            self.opt.log,
+            "master: the current host failed {cmd}: {}",
+            code::mask(&format!("{e:#}"))
+        );
         if same && !cl.closed() {
             bail!("Cannot join over Steam: {e:#}. Try again");
         }
@@ -465,10 +463,8 @@ impl Server {
                 anyhow!("Cannot host: {e:#}")
             })?,
         };
-        let mut private_tag = [0; 6];
-        crate::rand_bytes(&mut private_tag);
         let mut lb = Lobby {
-            private_tag,
+            host_id: String::new(),
             id: new_lobby_id(transport),
             owner: String::new(),
             master_steam: p.steam_id(),
@@ -479,6 +475,7 @@ impl Server {
             transport,
         };
         lb.owner = lb.id_of(p);
+        lb.host_id.clone_from(&lb.owner);
         if lb.owner.is_empty() {
             logf!(
                 log,
@@ -506,14 +503,15 @@ impl Server {
         let (id, owner) = (lb.id.clone(), lb.owner.clone());
         {
             let mut l = self.lobbies();
-            if !p.remote() {
-                l.keys.insert(owner.clone(), Vec::new());
-            }
             l.by_id.insert(id.clone(), lb);
             if !p.remote() {
+                if let Some(short) = l.manual.clone() {
+                    l.codes.insert(short, id.clone());
+                }
                 l.invite_lobby.clone_from(&id);
                 self.sync_invite(&mut l);
                 if !reconnect {
+                    l.sdr_slots.clear();
                     l.game_transport = Some(transport);
                     l.running = None;
                 }
@@ -565,32 +563,24 @@ impl Server {
         if p.game_id().is_empty() {
             bail!("Cannot join: missing player id; update wartales-mp");
         }
-        let key = if p.remote() {
-            Some(p.join_key(&lid, &a["_joinProof"])?)
-        } else {
-            None
-        };
         let mut l = self.lobbies();
-        let Lobbies { by_id, keys, .. } = &mut *l;
+        let Lobbies {
+            by_id, sdr_slots, ..
+        } = &mut *l;
         let Some(lb) = by_id.get_mut(&lid) else {
             bail!("Unknown lobby {lid}")
         };
         let id = lb.id_of(p);
-        if let Some(public) = &key {
-            if let Some(previous) = keys.get(&id) {
-                if public != previous {
-                    bail!("This player slot belongs to a different profile")
-                }
-            } else if keys.len() >= 256 || lb.users.iter().any(|u| u.id == id) {
-                bail!("Player slot unavailable")
-            }
+        // serve_sdr_link binds both ids to the transport's authenticated peer.
+        if p.remote() && (id == lb.host_id || (sdr_slots.contains(&id) && !p.over_sdr())) {
+            bail!("Already in lobby or reserved for a Steam invitation");
         }
         let mut replaced = None;
         if let Some(u) = lb.users.iter_mut().find(|u| u.id == id) {
             // A guest reconnecting over a new link takes its slot over; the
             // local game's slot is never taken by a remote peer, whatever id
             // that peer claims.
-            if p.remote() && !u.peer.remote() {
+            if p.remote() && (!u.peer.remote() || (u.peer.over_sdr() && !p.over_sdr())) {
                 bail!("Already in lobby");
             }
             u.data.clone_from(&data);
@@ -612,8 +602,8 @@ impl Server {
                 peer: p.clone(),
             });
         }
-        if let Some(key) = key {
-            keys.entry(id.clone()).or_insert(key);
+        if p.over_sdr() {
+            sdr_slots.insert(id.clone());
         }
         let info = lb.info();
         let transport = lb.transport;
@@ -788,13 +778,11 @@ impl Server {
     /// endpoint that STUN does not confirm just now is not trusted from the cache.
     fn lobby_make_short_code(&self, a: &Value, p: &PeerRef) -> Out {
         let lid = text(a, "id");
-        let private = self
-            .lobbies()
+        self.lobbies()
             .by_id
             .get(&lid)
             .filter(|lb| lb.member_of(p).is_some())
-            .ok_or_else(|| anyhow!("Unknown lobby {lid}"))?
-            .private_code_tag();
+            .ok_or_else(|| anyhow!("Unknown lobby {lid}"))?;
         #[cfg(feature = "harness")]
         if let Some(short) = crate::sdrbridge::harness::host_code(self.opt.link_key) {
             self.lobbies().codes.insert(short.clone(), lid);
@@ -817,8 +805,12 @@ impl Server {
                 Ok((e, _)) => code::encode_direct(*e)?,
             },
         };
-        let short = code::protect_direct(short, private)?;
-        self.lobbies().codes.insert(short.clone(), lid.clone());
+        let short = code::protect_direct(&short, self.code_tag)?;
+        {
+            let mut l = self.lobbies();
+            l.manual = Some(short.clone());
+            l.codes.insert(short.clone(), lid.clone());
+        }
         match code::decode_any(&short) {
             Ok(code::Code {
                 endpoint: Some(e),
@@ -847,7 +839,7 @@ impl Server {
     /// must reach the original master even after ownership transfers.
     fn issue_invite(&self, lid: &str, p: &PeerRef) -> anyhow::Result<String> {
         let log = &self.opt.log;
-        let (transport, steam, private) = {
+        let (transport, steam) = {
             let l = self.lobbies();
             let Some(lb) = l.by_id.get(lid) else {
                 bail!("Unknown lobby {lid}")
@@ -855,7 +847,7 @@ impl Server {
             if lb.member_of(p).is_none() {
                 bail!("Not in lobby")
             }
-            (lb.transport, lb.master_steam.clone(), lb.private_code_tag())
+            (lb.transport, lb.master_steam.clone())
         };
         let ep = self.confirmed_route();
         let (st, sdr_why) = self.steam_route(&steam);
@@ -876,7 +868,7 @@ impl Server {
                         }
                     }
                 }
-                code::protect_direct(code::encode_endpoint(*e)?, private)?
+                code::protect_direct(&code::encode_endpoint(*e)?, self.code_tag)?
             }
             (Err(ep_err), None) => {
                 logf!(
@@ -954,6 +946,17 @@ impl Server {
         if let Ok(code::Code { reply: Some(r), .. }) = c {
             return Err(self.punch_reply(r));
         }
+        if matches!(
+            c,
+            Ok(code::Code {
+                endpoint: Some(_),
+                steam: None,
+                ..
+            })
+        ) && code::normalize(&short).len() != code::COMBINED_LENGTH
+        {
+            bail!(link::UPDATE);
+        }
         // Reuse a link only if this code offers its route. A Steam-only
         // invitation after a direct join must really switch back to SDR.
         let old = self.uplink();
@@ -973,7 +976,7 @@ impl Server {
                 return Ok(Some(v));
             }
         }
-        let c = c.map_err(|_| anyhow!("Invalid join code"))?;
+        let c = c.map_err(|_| anyhow!(link::UPDATE))?;
         let r = self.cascade(&c, args, p);
         if let Some(old) = old {
             self.settle_uplink(old);

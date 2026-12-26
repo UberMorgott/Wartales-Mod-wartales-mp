@@ -62,9 +62,6 @@ pub trait Peer: Send + Sync {
     fn tunnel(&self) -> bool {
         false
     }
-    fn join_key(&self, _lid: &str, _proof: &Value) -> anyhow::Result<Vec<u8>> {
-        anyhow::bail!("Join by code first")
-    }
     fn retire_sdr(&self) {}
     /// Sends a server initiated command; never waits on the peer.
     fn push(&self, cmd: &str, args: &RawValue);
@@ -98,9 +95,6 @@ impl Peer for link::Peer {
     }
     fn tunnel(&self) -> bool {
         link::Peer::tunnel(self)
-    }
-    fn join_key(&self, lid: &str, proof: &Value) -> anyhow::Result<Vec<u8>> {
-        self.grant.verify(lid, self.game_id(), proof)
     }
     fn retire_sdr(&self) {
         self.retire();
@@ -216,6 +210,7 @@ pub struct Server {
     me: Weak<Server>,
     /// Tells our own link hello from everybody else's; never 0.
     nonce: u32,
+    code_tag: [u8; 6],
     /// How many of our own links came back to us.
     self_links: AtomicU32,
     st: Mutex<State>,
@@ -295,6 +290,17 @@ fn payload(cmd: &str, v: &str) -> String {
         return "(not logged)".into();
     }
     trunc(v)
+}
+
+fn error_text(cmd: &str, msg: &str) -> String {
+    if matches!(
+        cmd,
+        "lobby/join" | "lobby/resolveShortCode" | "lobby/infoInvite"
+    ) {
+        trunc(&code::mask(msg))
+    } else {
+        payload(cmd, &code::mask(msg))
+    }
 }
 
 fn now_ms() -> u64 {
@@ -433,9 +439,15 @@ impl Peer for Session {
 
 impl Server {
     pub fn new(opt: Options) -> Arc<Server> {
+        static CODE_TAG: std::sync::OnceLock<[u8; 6]> = std::sync::OnceLock::new();
         let mut nonce = [0u8; 4];
         crate::rand_bytes(&mut nonce);
         Arc::new_cyclic(|me| Server {
+            code_tag: *CODE_TAG.get_or_init(|| {
+                let mut tag = [0; 6];
+                crate::rand_bytes(&mut tag);
+                tag
+            }),
             opt,
             me: me.clone(),
             nonce: u32::from_ne_bytes(nonce) | 1,
@@ -626,7 +638,7 @@ impl Server {
                     "master: -> #{} {} err {}",
                     e.uid,
                     e.cmd,
-                    payload(&e.cmd, &code::mask(&msg))
+                    error_text(&e.cmd, &msg)
                 );
                 link::Envelope {
                     uid: e.uid.wrapping_neg(),
@@ -663,7 +675,7 @@ impl Server {
     /// Handles one guest's proxy-link connection over TCP (host role, direct
     /// transport). A guest holding a code with our key presents it and it
     /// must match: a stale address may now be somebody else's host. A guest
-    /// with an endpoint-only code (no key) is still served, as it always was.
+    /// without a key must resolve a host-issued code before other commands.
     pub fn serve_link(&self, c: &ConnRef) {
         let addr = c.peer_addr().map_or("pipe".into(), |a| a.to_string());
         let (log, key, a) = (self.opt.log.clone(), self.opt.link_key, addr.clone());
@@ -684,7 +696,7 @@ impl Server {
                     log,
                     "proxy-link: connection from {a} refused: wrong join code key"
                 );
-                anyhow::bail!("Invalid join code");
+                anyhow::bail!(link::UPDATE);
             }
             Ok(())
         });
@@ -704,7 +716,7 @@ impl Server {
                     log,
                     "sdr-link: stream from {peer} refused: wrong join code key"
                 );
-                anyhow::bail!("Invalid join code");
+                anyhow::bail!(link::UPDATE);
             }
             if uid::steam_id64(&u.game) != Some(peer)
                 || (!u.steam.is_empty() && uid::steam_id64(&u.steam) != Some(peer)) {
@@ -731,6 +743,9 @@ impl Server {
     ) {
         let log = &self.opt.log;
         logf!(log, "link: accepted {kind} from {addr}");
+        // Commands on this connection are processed serially. Only a successful
+        // resolution grants access, and only to the lobby it returned.
+        let mut grant = None::<String>;
         link::serve(
             c,
             sdr,
@@ -750,21 +765,34 @@ impl Server {
                 );
                 let p: PeerRef = peer.clone();
                 let resolving = matches!(cmd, "lobby/resolveShortCode" | "lobby/infoInvite");
-                if resolving && args_of(args)["_proofVersion"] != 1 {
-                    anyhow::bail!(link::UPDATE)
-                }
-                let mut v = self.handle(cmd, args, &p, None);
+                let mut v = if resolving {
+                    if args_of(args)["_admission"] == 1 {
+                        self.handle(cmd, args, &p, None)
+                    } else {
+                        Err(anyhow!(link::UPDATE))
+                    }
+                } else if grant.is_none()
+                    || (cmd == "lobby/join" && grant.as_deref() != args_of(args)["id"].as_str())
+                {
+                    Err(anyhow!(
+                        "Please join by code first. Update wartales-mp on both PCs."
+                    ))
+                } else {
+                    self.handle(cmd, args, &p, None)
+                };
                 if resolving {
                     if let Ok(Some(info)) = &mut v {
-                        let lid = text(info, "id");
-                        info["_joinNonce"] = peer.grant.issue(&lid);
+                        if lobby::is_lobby_info(info) {
+                            grant = Some(text(info, "id"));
+                            info["_admission"] = 1.into();
+                        }
                     }
                 }
                 match &v {
                     Err(e) => logf!(
                         log,
                         "link: -> {cmd} err {}",
-                        payload(cmd, &format!("{e:#}"))
+                        error_text(cmd, &format!("{e:#}"))
                     ),
                     Ok(v) => logf!(
                         log,

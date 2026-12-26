@@ -21,9 +21,8 @@ punch → SDR** ladder:
    Steam invitations and friends-list "Join Game" carry the host's details
    automatically.
 
-There are two ways to join. A manually entered code carries the host's IPv4
-endpoint (8 symbols on default port `14250`, 11 on a custom port, or 16 when
-carrying hole-punch data, 25 for a private lobby) and connects to the host's master directly. If no
+A manual join code has 25 symbols. It carries the host's IPv4 address,
+TCP port, optional UDP port and a random six-byte tag. If no
 direct/punched path is reachable, use Steam's "Join Game" or a friend
 invitation (SDR); manual codes do not silently fall back to SDR. At game start,
 `start_transport.rs` always queries `instance/get` and `master::start_answer`
@@ -121,10 +120,15 @@ Until verified, the lobby runs over SDR, but the join code still offers the
 hinted address; the first guest who gets through over TCP
 verifies it, and the next lobby is direct.
 
-Paste the code as shown by the host. Private lobby codes include a random
-lobby tag. Steam invitations retain their format. Both players need the
-updated mod for the join handshake. A guest reconnecting over another
-route must use the same Windows profile and player key.
+A click copies the code. Paste it with Ctrl+V. The host generates the tag once
+per process and registers its last manual code for reconnects and new lobbies.
+Keep it private and restart the game to revoke it. Both sides must update.
+Steam invitations retain their Steam route key. Each guest link must resolve
+a valid code or invitation before it can join the returned lobby.
+Steam-authenticated slots require the same Steam account over SDR after a
+disconnect. A voluntary leave before starting frees the slot. On other routes
+the shared code admits the group and the game ID selects the slot. It does
+not authenticate individual players. No player key is stored on disk.
 
 **Windows Firewall.** No rule is needed. SDR is outbound-only, like the
 vanilla game's relay. The direct route is optional: a guest tries it for a
@@ -215,8 +219,8 @@ needs no patch for it.
    that is never true, so the crash cannot fire. Four more relax the
    title screen's "join by code" field, which is built around 5-symbol codes
    (input cap, truncation, validation, submit check), to accept at least 5
-   and up to 32 symbols, so the mod's 8/11/13/16/25-symbol codes are accepted and
-   vanilla codes still work. The last one lifts the requirement that every
+   and up to 32 symbols. The input removes whitespace and dashes before
+   truncation, including for 25-symbol join codes and 13-symbol replies. The last one lifts the requirement that every
    player own a human unit; DLC checks are left as in vanilla. This allows four
    players to start with a modded party of three humans and one animal.
    Units still need owners, and players must finish joining before starting.
@@ -268,18 +272,12 @@ the game down. It runs three things:
 | relay | public TCP port (default `14250`) | carries game traffic between host and guests |
 | proxy-link | the same public port | forwards a guest's master commands to the host's master |
 
-The host's lobby state is authoritative. When the host asks for a join code, the
-master encodes its endpoint (`ip:port`, re-discovered via UPnP then STUN for
-each code, since the address can change) and, when the SDR bridge is up, its
-Steam account plus a key, into one Crockford-base32 code. A guest entering
-that code tries the routes in order: a proxy-link over TCP to the endpoint
-(3 s to connect, 5 s for the first answer), beside it a search on the local
-network when the host shares the guest's public address (`punch/lan.rs`: a UDP
-broadcast on the host's port from every interface, 2 s, with a hash of the code
-instead of the code; a host found this way is joined and its relay reached at its
-LAN address), then a stream over the SDR bridge
-to that Steam id (8 s per command) — well inside the game's own 20 s — and
-from then on both games see one lobby. The guest's game then
+The host's master issues a Crockford base32 code. The guest tries TCP
+and, for a shared public address, LAN discovery using a hash of the code
+on the local network. When the code offers UDP, the guest can also try
+hole punching. The host verifies a round trip before opening a relay
+connection. SDR and punch tunnels have separate connection limits.
+A Steam invitation can combine a direct route with SDR fallback. The guest's game then
 connects to the host's relay directly (direct transport) or, when the host's
 master decided on SDR, both games take their Steam path and the DLL carries
 it over Valve's relay network. The decision travels inside the code and the

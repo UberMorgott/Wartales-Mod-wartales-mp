@@ -5,8 +5,8 @@
 //! same {uid, cmd, args} envelope as the master websocket, carried over any
 //! Conn (the host's public TCP port, an SDR bridge stream, a punch loopback).
 
-mod proof;
-pub(crate) use proof::UPDATE;
+pub(crate) const UPDATE: &str =
+    "Invalid join code. Update wartales-mp on both PCs and ask the host for a new code.";
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -136,7 +136,6 @@ fn err_text(args: Option<&RawValue>) -> String {
 
 /// A guest as seen by the host's master.
 pub struct Peer {
-    pub(crate) grant: proof::Grant,
     user: User,
     out: Queue,
     sdr: bool,
@@ -288,7 +287,6 @@ fn serve_link(
         u.steam.clear();
     }
     let peer = Arc::new(Peer {
-        grant: proof::Grant::default(),
         user: u,
         out: out.clone(),
         sdr,
@@ -326,8 +324,6 @@ fn serve_link(
 
 /// The guest's connection to the host's master.
 pub struct Client {
-    grant: proof::Grant,
-    game: String,
     out: Queue,
     st: Mutex<ClientState>,
 }
@@ -373,8 +369,6 @@ pub fn dial_conn(
         ..Default::default()
     };
     let cl = Arc::new(Client {
-        grant: proof::Grant::default(),
-        game: uid::steam_id64(&u.game).map_or_else(|| u.game.clone(), uid::from_steam_id64),
         out: Queue::new(c.clone(), SEND_BUDGET),
         st: Mutex::new(st),
     });
@@ -503,16 +497,7 @@ impl Client {
         let args = if matches!(cmd, "lobby/resolveShortCode" | "lobby/infoInvite") {
             let mut a: serde_json::Map<String, serde_json::Value> =
                 serde_json::from_str(args.as_deref().map_or("{}", RawValue::get))?;
-            a.insert("_proofVersion".into(), 1.into());
-            Some(to_raw_value(&a)?)
-        } else if cmd == "lobby/join" {
-            let mut a: serde_json::Value =
-                serde_json::from_str(args.as_deref().map_or("null", RawValue::get))?;
-            let id = a["id"]
-                .as_str()
-                .ok_or_else(|| anyhow!("Missing lobby id"))?;
-            let proof = self.grant.sign(id, &self.game, &proof::local_key()?)?;
-            a["_joinProof"] = proof;
+            a.insert("_admission".into(), 1.into());
             Some(to_raw_value(&a)?)
         } else {
             args
@@ -544,11 +529,7 @@ impl Client {
             Ok(e) if matches!(cmd, "lobby/resolveShortCode" | "lobby/infoInvite") => {
                 let Some(raw) = e.args else { return Ok(None) };
                 let mut info: serde_json::Value = serde_json::from_str(raw.get())?;
-                if let Some(nonce) = info.as_object_mut().and_then(|o| o.remove("_joinNonce")) {
-                    let id = info["id"]
-                        .as_str()
-                        .ok_or_else(|| anyhow!("Missing lobby id"))?;
-                    self.grant.set(id, serde_json::from_value(nonce)?);
+                if info.as_object_mut().and_then(|o| o.remove("_admission")) == Some(1.into()) {
                     return Ok(Some(to_raw_value(&info)?));
                 }
                 if info["id"].is_string() {
