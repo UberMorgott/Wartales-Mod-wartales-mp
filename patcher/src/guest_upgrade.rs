@@ -28,10 +28,17 @@
 //     a read-only list must never write its stale snapshot back to me.inventory,
 //     which otherwise resurrects items moved out and deletes items moved in
 //     (e.g. via all_inv) while the window is open.
-//   - applyUpgrade checks PlayerInventory.getExactCount(me.inventory, selectedItem)
-//     before useExactItem / addItem: if a peer moved the item out during tryUse,
-//     it skips the swap and continues with next = null (no host localUseExactItem
-//     throw, no guest newItem dupe).
+//   - upgrade() checks PlayerInventory.getExactCount(me.inventory, selectedItem)
+//     before calling tryUse (for both Host and Guest): if the item was already
+//     moved out, it clears selectedItem, rebuilds, and returns without paying
+//     Gold. On a Guest, it also records the item in global `upgrade_lock`
+//     (cleared on Game.dispose and in paid() for both ok and !ok), and
+//     st.Inventory._networkOperation refuses slot ops on `upgrade_lock` during
+//     the 1-RTT tryUse window.
+//   - applyUpgrade keeps PlayerInventory.getExactCount(me.inventory, selectedItem)
+//     before useExactItem / addItem as defense-in-depth: if a peer still moved
+//     the item out before applyUpgrade, it skips the swap and continues with
+//     next = null (no host localUseExactItem throw, no guest newItem dupe).
 // Its X then reaches the host, which closes both windows and runs the script on.
 //
 // Validated before editing; a mismatch skips the pass (logged).
@@ -42,6 +49,7 @@ struct Plan {
     upgrade: usize,
     game_reg: Reg,
     item_reg: Reg,
+    inv_reg: Reg,
     ret: Reg,
     paid: usize,
     /// Op `onClose = applyUpgrade`, the register of applyUpgrade's captures.
@@ -59,6 +67,11 @@ struct Plan {
     fake_upd: usize,
     fake_mode: (RefField, RefType),
     view_only: i32,
+    dispose: usize,
+    net_op: usize,
+    /// Op right after the 5-op `cell.k` load window in `st.Inventory._networkOperation`.
+    net_op_at: usize,
+    net_op_item: Reg,
     conv_t: RefType,
     game: (RefField, RefType),
     is_auth: RefField,
@@ -145,6 +158,56 @@ fn plan(code: &Bytecode) -> Result<Plan> {
         bail!("Element.set_enable does not return Bool");
     }
 
+    let dispose = crate::game_dispose_fi(code)?;
+    let net_op_fn = method(code, inv_t, "_networkOperation")?;
+    if sig(code, net_op_fn.findex)?.1 != bool_t {
+        bail!("st.Inventory._networkOperation does not return Bool");
+    }
+    let net_op = fun_index(code, net_op_fn.findex)?;
+    let cell_k_hits: Vec<(usize, Reg)> = net_op_fn
+        .ops
+        .windows(5)
+        .enumerate()
+        .filter_map(|(start, w)| match *w {
+            [Opcode::JNotNull {
+                reg: cell,
+                offset: 2,
+            }, Opcode::Null { dst: item0 }, Opcode::JAlways { offset: 2 }, Opcode::NullCheck { reg: checked }, Opcode::Field {
+                dst: item1,
+                obj,
+                field: k_field,
+            }] if cell == checked
+                && cell == obj
+                && item0 == item1
+                && net_op_fn.regs[item1.0 as usize] == selected.1
+                && matches!(
+                    &code.types[net_op_fn.regs[cell.0 as usize].0],
+                    Type::Virtual { fields }
+                        if fields.get(k_field.0).is_some_and(|f| s(code, f.name) == "k")
+                ) =>
+            {
+                Some((start + 5, item1))
+            }
+            _ => None,
+        })
+        .collect();
+    let [(net_op_at, net_op_item)] = cell_k_hits[..] else {
+        bail!(
+            "st.Inventory._networkOperation: {} cell.k load windows (want 1)",
+            cell_k_hits.len()
+        );
+    };
+    if (0..net_op_fn.ops.len()).any(|i| {
+        !(net_op_at - 5..net_op_at).contains(&i)
+            && jump_targets(net_op_fn, i)
+                .iter()
+                .any(|&t| (net_op_at - 2..net_op_at).contains(&t))
+    }) {
+        bail!("st.Inventory._networkOperation: external jump into cell.k load");
+    }
+
+    let me = field(code, game_t, "me")?;
+    let inv_field = typed(code, me.1, "inventory", inv_t)?;
     let up = method(code, conv_t, "upgrade")?;
     let (paid, this) = closure(up)?;
     let [Opcode::GetThis {
@@ -153,7 +216,15 @@ fn plan(code: &Bytecode) -> Result<Plan> {
     }, Opcode::JNull { reg, .. }, Opcode::GetThis {
         dst: game_reg,
         field: gf,
-    }, Opcode::NullCheck { reg: checked }, .., Opcode::InstanceClosure { dst, .. }, Opcode::Call4 { fun, arg3, .. }, Opcode::Ret { ret }] =
+    }, Opcode::NullCheck { reg: checked }, Opcode::Field {
+        dst: me_reg,
+        obj: me_obj,
+        field: me_f,
+    }, Opcode::NullCheck { reg: me_checked }, Opcode::Field {
+        dst: inv_reg,
+        obj: inv_obj,
+        field: inv_f,
+    }, .., Opcode::InstanceClosure { dst, .. }, Opcode::Call4 { fun, arg3, .. }, Opcode::Ret { ret }] =
         up.ops[..]
     else {
         bail!("upgrade(): unexpected shape")
@@ -163,9 +234,16 @@ fn plan(code: &Bytecode) -> Result<Plan> {
         || item_reg != reg
         || gf != game.0
         || game_reg != checked
+        || me_obj != game_reg
+        || me_f != me.0
+        || me_checked != me_reg
+        || inv_obj != me_reg
+        || inv_f != inv_field
+        || up.regs[inv_reg.0 as usize] != inv_t
         || dst != arg3
         || fname(code, fun) != "tryUse"
         || jump_targets(up, 1) != [up.ops.len() - 1]
+        || (0..up.ops.len()).any(|i| jump_targets(up, i).iter().any(|&t| (4..=7).contains(&t)))
     {
         bail!("upgrade(): expected a guarded tryUse on the selection");
     }
@@ -264,6 +342,7 @@ fn plan(code: &Bytecode) -> Result<Plan> {
         upgrade: fun_index(code, up.findex)?,
         game_reg,
         item_reg,
+        inv_reg,
         ret,
         paid,
         set_close: n - 3,
@@ -279,6 +358,10 @@ fn plan(code: &Bytecode) -> Result<Plan> {
         fake_upd,
         fake_mode,
         view_only,
+        dispose,
+        net_op,
+        net_op_at,
+        net_op_item,
         conv_t,
         game,
         is_auth: typed(code, game_t, "isAuth", bool_t)?,
@@ -296,6 +379,8 @@ fn plan(code: &Bytecode) -> Result<Plan> {
 
 fn apply(code: &mut Bytecode, p: &Plan) -> Result<()> {
     let [pending] = append_fields(code, p.conv_t, [("mpUpgradeItem", p.selected.1)])?;
+    let upgrade_lock = add_global(code, p.selected.1);
+    crate::forget_on_game_dispose(code, p.dispose, &[upgrade_lock]);
     let view_only_int = int_const(code, p.view_only);
     let zero_int = int_const(code, 0);
 
@@ -329,31 +414,76 @@ fn apply(code: &mut Bytecode, p: &Plan) -> Result<()> {
     a.op(Opcode::Ret { ret: v });
     a.label("cont");
     insert_ops(f, 0, a.finish());
+
+    // Part A: Guest in-flight guard, pre-payment item presence check (Host + Guest),
+    // and Guest lock + button disable right after `inv_reg = me.inventory`.
     let f = &mut code.functions[p.upgrade];
-    let (b, btn) = (new_reg(f, p.bool_t), new_reg(f, p.btn.1));
+    let (b, btn, cur) = (
+        new_reg(f, p.bool_t),
+        new_reg(f, p.btn.1),
+        new_reg(f, p.selected.1),
+    );
+    let (cnt, zero, v) = (
+        new_reg(f, p.i32_t),
+        new_reg(f, p.i32_t),
+        new_reg(f, p.void_t),
+    );
     let mut a = asm::Asm::new();
     a.op(Opcode::Field {
         dst: b,
         obj: p.game_reg,
         field: p.is_auth,
     });
-    a.jmp(Opcode::JTrue { cond: b, offset: 0 }, "end");
-    let item = new_reg(f, p.selected.1);
+    a.jmp(Opcode::JTrue { cond: b, offset: 0 }, "check_present");
     a.op(Opcode::GetThis {
-        dst: item,
+        dst: cur,
         field: pending,
     });
     a.jmp(
         Opcode::JNull {
-            reg: item,
+            reg: cur,
             offset: 0,
         },
-        "send",
+        "check_present",
     );
     a.op(Opcode::Ret { ret: p.ret });
-    a.label("send");
+    a.label("check_present");
+    a.jmp(
+        Opcode::JNull {
+            reg: p.inv_reg,
+            offset: 0,
+        },
+        "missing",
+    );
+    a.call(cnt, p.get_exact, &[p.inv_reg, p.item_reg]);
+    a.op(Opcode::Int {
+        dst: zero,
+        ptr: zero_int,
+    });
+    a.jmp(
+        Opcode::JSGt {
+            a: cnt,
+            b: zero,
+            offset: 0,
+        },
+        "present",
+    );
+    a.label("missing");
+    a.op(Opcode::Null { dst: cur });
+    a.op(Opcode::SetThis {
+        field: p.selected.0,
+        src: cur,
+    });
+    a.call(v, p.rebuild, &[Reg(0)]);
+    a.op(Opcode::Ret { ret: p.ret });
+    a.label("present");
+    a.jmp(Opcode::JTrue { cond: b, offset: 0 }, "end");
     a.op(Opcode::SetThis {
         field: pending,
+        src: p.item_reg,
+    });
+    a.op(Opcode::SetGlobal {
+        global: upgrade_lock,
         src: p.item_reg,
     });
     a.op(Opcode::GetThis {
@@ -373,12 +503,13 @@ fn apply(code: &mut Bytecode, p: &Plan) -> Result<()> {
     });
     a.call(b, p.set_enable, &[btn, b]);
     a.label("end");
-    insert_ops(f, 4, a.finish());
+    insert_ops(f, 7, a.finish());
 
     let apply_fun = code.functions[p.apply].findex;
     let f = &mut code.functions[p.paid];
     let (v, b) = (new_reg(f, p.void_t), new_reg(f, p.bool_t));
     let (game, parent) = (new_reg(f, p.game.1), new_reg(f, p.parent.1));
+    let (item, cur) = (new_reg(f, p.selected.1), new_reg(f, p.selected.1));
     let mut a = asm::Asm::new();
     a.op(Opcode::GetThis {
         dst: game,
@@ -397,7 +528,6 @@ fn apply(code: &mut Bytecode, p: &Plan) -> Result<()> {
         field: p.is_auth,
     });
     a.jmp(Opcode::JTrue { cond: b, offset: 0 }, "host");
-    let item = new_reg(f, p.selected.1);
     a.op(Opcode::GetThis {
         dst: item,
         field: pending,
@@ -409,6 +539,25 @@ fn apply(code: &mut Bytecode, p: &Plan) -> Result<()> {
         },
         "ret",
     );
+    // Part B: clear upgrade_lock on both ok and !ok (before synchronous applyUpgrade).
+    a.op(Opcode::GetGlobal {
+        dst: cur,
+        global: upgrade_lock,
+    });
+    a.jmp(
+        Opcode::JNotEq {
+            a: cur,
+            b: item,
+            offset: 0,
+        },
+        "keep_lock",
+    );
+    a.op(Opcode::Null { dst: cur });
+    a.op(Opcode::SetGlobal {
+        global: upgrade_lock,
+        src: cur,
+    });
+    a.label("keep_lock");
     a.op(Opcode::GetThis {
         dst: parent,
         field: p.parent.0,
@@ -547,12 +696,45 @@ fn apply(code: &mut Bytecode, p: &Plan) -> Result<()> {
     g.label("ok");
     insert_ops(f, p.use_at, g.finish());
 
+    // Part C: refuse slot ops on the item currently locked in-flight by a guest upgrade.
+    let f = &mut code.functions[p.net_op];
+    let (lock, ret_b) = (new_reg(f, p.selected.1), new_reg(f, p.bool_t));
+    let mut a = asm::Asm::new();
+    a.op(Opcode::GetGlobal {
+        dst: lock,
+        global: upgrade_lock,
+    });
+    a.jmp(
+        Opcode::JNull {
+            reg: lock,
+            offset: 0,
+        },
+        "allow",
+    );
+    a.jmp(
+        Opcode::JNotEq {
+            a: p.net_op_item,
+            b: lock,
+            offset: 0,
+        },
+        "allow",
+    );
+    a.op(Opcode::Bool {
+        dst: ret_b,
+        value: hlbc::types::ValBool(false),
+    });
+    a.op(Opcode::Ret { ret: ret_b });
+    a.label("allow");
+    insert_ops(f, p.net_op_at, a.finish());
+
     eprintln!(
-        "patched guest upgrade: upgrade fn@{}, paid fn@{}, apply fn@{}, fake_upd fn@{}: guest keeps shared window, ViewOnly skips writeback, applyUpgrade checks item presence",
+        "patched guest upgrade: upgrade fn@{}, paid fn@{}, apply fn@{}, fake_upd fn@{}, net_op fn@{}, dispose fn@{}: guest keeps shared window, ViewOnly skips writeback, pre-payment + applyUpgrade item checks, in-flight upgrade lock",
         code.functions[p.upgrade].findex.0,
         code.functions[p.paid].findex.0,
         apply_fun.0,
-        code.functions[p.fake_upd].findex.0
+        code.functions[p.fake_upd].findex.0,
+        code.functions[p.net_op].findex.0,
+        code.functions[p.dispose].findex.0
     );
     Ok(())
 }
@@ -584,8 +766,10 @@ mod tests {
             patch_guest_upgrade(&mut code);
             let back = read(&write(&code));
             assert_eq!(back.functions.len(), orig.functions.len());
+            assert_eq!(back.globals.len(), orig.globals.len() + 1);
             for (i, (a, b)) in orig.functions.iter().zip(&back.functions).enumerate() {
-                let ours = [p.upgrade, p.paid, p.apply, p.fake_upd].contains(&i);
+                let ours =
+                    [p.upgrade, p.paid, p.apply, p.fake_upd, p.net_op, p.dispose].contains(&i);
                 assert_eq!(same(a, b), !ours, "fn@{}", a.findex.0);
                 if ours {
                     check_flow(b);
@@ -602,6 +786,23 @@ mod tests {
                     );
                 }
             }
+            shifted(
+                &orig.functions[p.net_op],
+                &back.functions[p.net_op],
+                p.net_op_at,
+                5,
+            );
+            shifted(&orig.functions[p.dispose], &back.functions[p.dispose], 0, 2);
+            assert_eq!(
+                crate::jit_names::offending(&back).len(),
+                crate::jit_names::offending(&orig).len(),
+                "{name}: jit_names"
+            );
+            assert_eq!(
+                crate::jit_globals::offending(&back).len(),
+                crate::jit_globals::offending(&orig).len(),
+                "{name}: jit_globals"
+            );
             exercise(&back, &p, false);
             exercise(&back, &p, true);
         }
@@ -948,13 +1149,14 @@ mod tests {
                 let other = sim.c.obj(&[]);
                 let item = sim.c.obj(&[]);
                 sim.c.key_set(&item, "level".into(), V::I(7));
-                let mut entries = vec![sim.c.obj(&[(k_f, other)])];
-                if present {
-                    entries.push(sim.c.obj(&[(k_f, item.clone())]));
-                }
+                // Item is present when upgrade() is clicked, then moved out before paid/applyUpgrade.
+                let entries = vec![
+                    sim.c.obj(&[(k_f, other.clone())]),
+                    sim.c.obj(&[(k_f, item.clone())]),
+                ];
                 let arr = sim.c.arr(arr_len, arr_raw, entries);
                 let content = sim.c.obj(&[(content_arr_f, arr)]);
-                let inventory = sim.c.obj(&[(content_f.0, content)]);
+                let inventory = sim.c.obj(&[(content_f.0, content.clone())]);
                 let player = sim.c.obj(&[(inv_f, inventory)]);
                 let btn = sim.c.obj(&[]);
                 let game =
@@ -970,7 +1172,13 @@ mod tests {
                     (on_close_f, prev_close),
                 ]);
                 sim.run(up, vec![w.clone()]);
+                assert_eq!(sim.c.take("pay").len(), 1);
                 sim.c.log.clear();
+                if !present {
+                    let cell = sim.c.obj(&[(k_f, other)]);
+                    let moved = sim.c.arr(arr_len, arr_raw, vec![cell]);
+                    sim.c.set(&content, content_arr_f, moved);
+                }
                 if closed {
                     sim.c.set(&w, p.parent.0, V::Null);
                 }
@@ -1036,6 +1244,264 @@ mod tests {
             );
             assert_ne!(sel, V::Null);
             assert_ne!(sel, item);
+        }
+    }
+
+    /// Pre-click move-out (Host and Guest): if selectedItem is already absent
+    /// from me.inventory (or inventory is null), upgrade() clears selectedItem,
+    /// calls rebuild(), and never calls tryUse (0 Gold spent) or locks the item.
+    #[test]
+    fn pre_click_move_out_skips_payment() {
+        for name in ["hlboot.dat", "sdlboot.dat"] {
+            let Ok(image) = std::fs::read(std::path::Path::new(HLBOOT).with_file_name(name)) else {
+                continue;
+            };
+            let orig = read(&image);
+            let p = plan(&orig).unwrap();
+            let mut code = read(&image);
+            patch_guest_upgrade(&mut code);
+            let back = read(&write(&code));
+            let lock_global = RefGlobal(orig.globals.len());
+            let pending_f = field(&back, p.conv_t, "mpUpgradeItem").unwrap().0;
+            let me = field(&back, p.game.1, "me").unwrap();
+            let inv_f = field(&back, me.1, "inventory").unwrap().0;
+            let cost_f = field(&back, p.conv_t, "cost").unwrap().0;
+            let up = back.functions[p.upgrade].findex;
+
+            for auth in [true, false] {
+                for has_inv in [true, false] {
+                    let mut sim = Sim::new(
+                        &back,
+                        0,
+                        |c, f, a| {
+                            let event = match fname(&back, f) {
+                                "getExactCount" => return Some(V::I(0)),
+                                "rebuild" => "rebuild",
+                                "tryUse" => "pay",
+                                "set_enable" => "disable",
+                                other => panic!("unexpected {other}"),
+                            };
+                            c.log.push((event, a.to_vec()));
+                            Some(V::Null)
+                        },
+                        |c, _, _| c.obj(&[]),
+                    );
+                    let inventory = if has_inv { sim.c.obj(&[]) } else { V::Null };
+                    let player = sim.c.obj(&[(inv_f, inventory)]);
+                    let btn = sim.c.obj(&[]);
+                    let game = sim.c.obj(&[(me.0, player), (p.is_auth, V::B(auth))]);
+                    let item = sim.c.obj(&[]);
+                    let w = sim.c.obj(&[
+                        (p.game.0, game),
+                        (p.parent.0, btn.clone()),
+                        (p.btn.0, btn),
+                        (p.selected.0, item),
+                        (cost_f, V::I(100)),
+                    ]);
+                    sim.run(up, vec![w.clone()]);
+                    let events: Vec<&'static str> = sim.c.log.iter().map(|e| e.0).collect();
+                    assert_eq!(
+                        events,
+                        ["rebuild"],
+                        "{name}: auth={auth} has_inv={has_inv} must skip tryUse"
+                    );
+                    assert_eq!(sim.c.get(&w, p.selected.0), V::Null);
+                    assert_eq!(sim.c.get(&w, pending_f), V::Null);
+                    assert_eq!(sim.global(lock_global), V::Null);
+                }
+            }
+        }
+    }
+
+    /// In-flight 1-RTT lock: Guest upgrade() locks `L` in `upgrade_lock`,
+    /// `_networkOperation` refuses slots holding `L` while allowing other items
+    /// and empty cells, `paid(true)` (open or closed) and `paid(false)` clear
+    /// the lock, and `Game.dispose` also clears it. Host never sets the lock.
+    #[test]
+    fn in_flight_upgrade_lock_blocks_net_op_and_clears_on_paid_and_dispose() {
+        for name in ["hlboot.dat", "sdlboot.dat"] {
+            let Ok(image) = std::fs::read(std::path::Path::new(HLBOOT).with_file_name(name)) else {
+                continue;
+            };
+            let orig = read(&image);
+            let p = plan(&orig).unwrap();
+            let mut code = read(&image);
+            patch_guest_upgrade(&mut code);
+            let back = read(&write(&code));
+            let lock_global = RefGlobal(orig.globals.len());
+            assert_eq!(back.globals[lock_global.0], p.selected.1);
+
+            let net_op_fn = &back.functions[p.net_op];
+            let Opcode::Field {
+                obj: cell_reg,
+                field: k_field,
+                ..
+            } = net_op_fn.ops[p.net_op_at - 1]
+            else {
+                panic!("expected cell.k Field at net_op_at - 1");
+            };
+            let Opcode::Ret { ret: ret_b } = net_op_fn.ops[p.net_op_at + 4] else {
+                panic!("expected Ret at net_op_at + 4");
+            };
+
+            let up = back.functions[p.upgrade].findex;
+            let paid = back.functions[p.paid].findex;
+            let apply = back.functions[p.apply].findex;
+            let dispose_fn = &back.functions[p.dispose];
+            let me = field(&back, p.game.1, "me").unwrap();
+            let inv_f = field(&back, me.1, "inventory").unwrap().0;
+            let ui_f = field(&back, p.game.1, "ui").unwrap().0;
+            let cost_f = field(&back, p.conv_t, "cost").unwrap().0;
+
+            let mut sim = Sim::new(
+                &back,
+                0,
+                |c, f, a| {
+                    if f == apply {
+                        return None;
+                    }
+                    let event = match fname(&back, f) {
+                        "getExactCount" => return Some(V::I(1)),
+                        "tryUse" => "pay",
+                        "set_enable" => "disable",
+                        "removeChildren" => "clear",
+                        "rebuild" => "rebuild",
+                        "toQuality" => return Some(a[0].clone()),
+                        "getOriginalLevel" => return Some(c.key_get(&a[0], "level")),
+                        "setLevel" => {
+                            c.key_set(&a[0], "level".into(), a[1].clone());
+                            "level"
+                        }
+                        "useExactItem" => "use",
+                        "addItem" => "add",
+                        "rebuildInventory" => "refresh",
+                        other => panic!("unexpected {other}"),
+                    };
+                    c.log.push((event, a.to_vec()));
+                    Some(V::Null)
+                },
+                |c, _, _| c.obj(&[]),
+            );
+
+            let net_op_allows = |sim: &mut Sim<'_>, cell: V| -> bool {
+                let mut r = vec![V::Null; net_op_fn.regs.len()];
+                r[cell_reg.0 as usize] = cell;
+                r[ret_b.0 as usize] = V::B(true);
+                let pc = sim.span(
+                    net_op_fn.findex,
+                    &mut r,
+                    p.net_op_at - 5,
+                    &[p.net_op_at + 4, p.net_op_at + 5],
+                );
+                if pc == p.net_op_at + 4 {
+                    assert_eq!(r[ret_b.0 as usize], V::B(false));
+                    false
+                } else {
+                    assert_eq!(pc, p.net_op_at + 5);
+                    true
+                }
+            };
+
+            let inventory = sim.c.obj(&[]);
+            let player = sim.c.obj(&[(inv_f, inventory)]);
+            let btn = sim.c.obj(&[]);
+            let game = sim.c.obj(&[
+                (me.0, player),
+                (ui_f, btn.clone()),
+                (p.is_auth, V::B(false)),
+            ]);
+            let item_l = sim.c.obj(&[]);
+            sim.c.key_set(&item_l, "level".into(), V::I(5));
+            let item_other = sim.c.obj(&[]);
+            let cell_l = sim.c.obj(&[(k_field, item_l.clone())]);
+            let cell_other = sim.c.obj(&[(k_field, item_other)]);
+            let w = sim.c.obj(&[
+                (p.game.0, game.clone()),
+                (p.parent.0, btn.clone()),
+                (p.btn.0, btn.clone()),
+                (p.selected.0, item_l.clone()),
+                (cost_f, V::I(100)),
+            ]);
+
+            // Before click: unlocked.
+            assert!(net_op_allows(&mut sim, cell_l.clone()), "{name}: unlocked");
+
+            // Guest clicks upgrade on L -> locked; L blocked, other & null allowed.
+            sim.run(up, vec![w.clone()]);
+            assert_eq!(sim.c.take("pay").len(), 1);
+            assert_eq!(sim.global(lock_global), item_l);
+            assert!(!net_op_allows(&mut sim, cell_l.clone()), "{name}: L locked");
+            assert!(
+                net_op_allows(&mut sim, cell_other),
+                "{name}: other item allowed"
+            );
+            assert!(
+                net_op_allows(&mut sim, V::Null),
+                "{name}: empty cell allowed"
+            );
+
+            // paid(true) (open window) clears lock -> L allowed again.
+            sim.c.log.clear();
+            sim.run(paid, vec![w.clone(), V::B(true)]);
+            assert_eq!(sim.global(lock_global), V::Null);
+            assert!(
+                net_op_allows(&mut sim, cell_l.clone()),
+                "{name}: unlocked after paid(true)"
+            );
+
+            // Closed window keeps lock active until paid(true) runs, then clears it.
+            sim.c.log.clear();
+            sim.c.set(&w, p.selected.0, item_l.clone());
+            sim.run(up, vec![w.clone()]);
+            assert_eq!(sim.global(lock_global), item_l);
+            sim.c.set(&w, p.parent.0, V::Null);
+            assert!(
+                !net_op_allows(&mut sim, cell_l.clone()),
+                "{name}: stays locked while window closed"
+            );
+            sim.run(paid, vec![w.clone(), V::B(true)]);
+            assert_eq!(sim.global(lock_global), V::Null);
+            assert!(
+                net_op_allows(&mut sim, cell_l.clone()),
+                "{name}: unlocked after closed paid(true)"
+            );
+
+            // paid(false) clears lock -> L allowed again.
+            sim.c.log.clear();
+            sim.c.set(&w, p.parent.0, btn);
+            sim.c.set(&w, p.selected.0, item_l.clone());
+            sim.run(up, vec![w.clone()]);
+            assert_eq!(sim.global(lock_global), item_l);
+            assert!(!net_op_allows(&mut sim, cell_l.clone()));
+            sim.run(paid, vec![w.clone(), V::B(false)]);
+            assert_eq!(sim.global(lock_global), V::Null);
+            assert!(
+                net_op_allows(&mut sim, cell_l.clone()),
+                "{name}: unlocked after paid(false)"
+            );
+
+            // Game.dispose clears an in-flight upgrade_lock to null.
+            sim.c.log.clear();
+            sim.c.set(&w, p.selected.0, item_l.clone());
+            sim.run(up, vec![w.clone()]);
+            assert_eq!(sim.global(lock_global), item_l);
+            assert!(!net_op_allows(&mut sim, cell_l.clone()));
+            let mut d = vec![V::Null; dispose_fn.regs.len()];
+            assert_eq!(sim.span(dispose_fn.findex, &mut d, 0, &[2]), 2);
+            assert_eq!(sim.global(lock_global), V::Null);
+            assert!(
+                net_op_allows(&mut sim, cell_l.clone()),
+                "{name}: unlocked after Game.dispose"
+            );
+
+            // Host upgrade() never sets upgrade_lock.
+            sim.c.log.clear();
+            sim.c.set(&game, p.is_auth, V::B(true));
+            sim.c.set(&w, p.selected.0, item_l);
+            sim.run(up, vec![w]);
+            assert_eq!(sim.c.take("pay").len(), 1);
+            assert_eq!(sim.global(lock_global), V::Null);
+            assert!(net_op_allows(&mut sim, cell_l), "{name}: host never locks");
         }
     }
 }
