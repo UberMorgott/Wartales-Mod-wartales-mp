@@ -565,11 +565,11 @@ fn admission_is_scoped_to_link_and_resolved_lobby() {
     assert!(other.call("lobby/join", join()).is_err());
     cl.call("lobby/join", join()).unwrap();
     // A second link behind the same address can exhaust only new lookups.
-    for _ in 0..10 {
+    for i in 0..10 {
         other
             .call(
                 "lobby/infoInvite",
-                Some(to_raw(&json!({"invite":"invalid"}))),
+                Some(to_raw(&json!({"invite":format!("invalid{i}")}))),
             )
             .unwrap();
     }
@@ -591,22 +591,25 @@ fn admission_is_scoped_to_link_and_resolved_lobby() {
 fn wrong_codes_expire_after_one_minute_without_extending_on_refusal() {
     let mut l = lobby::Lobbies::default();
     let now = Instant::now();
+    for i in 0..100 {
+        assert!(l.check_code(None, now, &i.to_string()).unwrap().is_none());
+    }
     let ip = |i| Some(IpAddr::from([192, 0, 2, i]));
     for i in 1..=6 {
-        for _ in 0..10 {
-            assert!(l.check_code(ip(i), now, |_| Some(())).unwrap().is_some());
-            assert!(l.check_code(ip(i), now, |_| None::<()>).unwrap().is_none());
+        for j in 0..10 {
+            for _ in 0..2 {
+                assert!(l.check_code(ip(i), now, &j.to_string()).unwrap().is_none());
+            }
         }
-        assert!(l.check_code(ip(i), now, |_| Some(())).is_err());
+        assert!(l.check_code(ip(i), now, "next").is_err());
     }
     let late = now + Duration::from_secs(59);
-    assert!(l.check_code(ip(7), late, |_| Some(())).is_err());
-    assert!(l.check_code(ip(1), late, |_| None::<()>).is_err());
-    assert_eq!(
-        l.check_code(ip(1), now + Duration::from_secs(60), |_| Some(()))
-            .unwrap(),
-        Some(())
-    );
+    assert!(l.check_code(ip(7), late, "new").is_err());
+    assert!(l.check_code(ip(1), late, "late").is_err());
+    assert!(l.check_code(ip(1), late, "0").unwrap().is_none());
+    assert!(l
+        .check_code(ip(1), now + Duration::from_secs(60), "ok")
+        .is_ok());
 }
 
 #[test]
@@ -737,6 +740,19 @@ fn join_over_sdr() {
         "join code {short} = {sc:?}"
     );
 
+    // Unrelated manual-code misses cannot block authenticated Steam guests.
+    for i in 1..=6 {
+        for j in 0..10 {
+            hm.srv
+                .lobbies()
+                .check_code(
+                    Some(IpAddr::from([192, 0, 2, i])),
+                    Instant::now(),
+                    &j.to_string(),
+                )
+                .unwrap();
+        }
+    }
     let mut guest = dial(&gm.addr);
     guest.login("Guest", &guest_steam);
     let info = guest.call(
@@ -3609,7 +3625,11 @@ impl Drop for NatHost {
 fn nat_host() -> NatHost {
     let relay = TcpListener::bind("127.0.0.1:0").unwrap();
     let link = relay.local_addr().unwrap();
-    let m = start_master(|o| o.relay_port = link.port());
+    let ps = crate::punch::open(0, &link.to_string(), &[], Log::discard()).unwrap();
+    let m = start_master(|o| {
+        o.relay_port = link.port();
+        o.punch = Some(ps.clone());
+    });
     let w = Arc::downgrade(&m.srv);
     std::thread::spawn(move || {
         for c in relay.incoming() {
@@ -3619,9 +3639,8 @@ fn nat_host() -> NatHost {
             std::thread::spawn(move || s.serve_link(&(Arc::new(c) as ConnRef)));
         }
     });
-    let ps = crate::punch::open(0, "", &[], Log::discard()).unwrap();
     let w = Arc::downgrade(&m.srv);
-    ps.set_lan(move |q, ip| w.upgrade()?.lan_answer(q, ip));
+    ps.set_lan(move |q| w.upgrade()?.lan_answer(q));
     let (h, id) = create_lobby(&m, CASCADE_HOST_ID);
     let port = ps.local_addr().port();
     let short = code::protect_direct(
@@ -3677,11 +3696,66 @@ fn self_connect_is_refused_and_verifies_nothing() {
     assert_eq!(n.inbound.lock().unwrap().len(), 1);
 }
 
+#[test]
+fn repeated_old_code_then_join_direct_and_punch() {
+    for punch in [false, true] {
+        let host = nat_host();
+        let udp = crate::punch::open(0, "", &[], Log::discard()).unwrap();
+        let target = if punch {
+            udp.dial(&format!("127.0.0.1:{}", host.ps.local_addr().port()))
+                .unwrap()
+        } else {
+            host.link.clone()
+        };
+        let c = link::dial_conn(
+            crate::relay::tests::dial(target.parse().unwrap()),
+            &link::User {
+                game: "G2".into(),
+                ..link::User::default()
+            },
+            |_, _| {},
+            || {},
+        )
+        .unwrap();
+        let resolve = |short: &str| {
+            let raw = c
+                .call(
+                    "lobby/resolveShortCode",
+                    Some(to_raw(&json!({"shortCode":short}))),
+                )
+                .unwrap();
+            from_raw(raw.as_deref())
+        };
+        let old = code::protect_direct(&host.short, [2; 2]).unwrap();
+        host.m.srv.lobbies().codes.clear();
+        for _ in 0..12 {
+            assert!(resolve(&old).is_null());
+            assert!(resolve(&host.short).is_null());
+        }
+        map_code(&host.m, &host.short, &host.id);
+        assert_eq!(resolve(&host.short)["id"], host.id);
+        c.call("lobby/join", Some(to_raw(&json!({"id":host.id}))))
+            .unwrap();
+        c.close();
+        udp.close();
+    }
+}
+
 /// The host is found on the local network, and the game's relay connection is
 /// pointed at that address too.
 #[test]
 fn lan_search_finds_the_host_and_its_relay() {
     let mut host = nat_host();
+    // One early search on two interfaces retransmits more than ten queries.
+    host.m.srv.lobbies().codes.clear();
+    crate::punch::lan::find(
+        &host.short,
+        host.ps.local_addr().port(),
+        &loopback().repeat(2),
+        &|| false,
+        |_| panic!("no lobby yet"),
+    );
+    map_code(&host.m, &host.short, &host.id);
     let mut n = nat_guest("G1234", Some(loopback));
     resolve_ok(&mut n.g, &host.short, &host.id);
     n.g.call("lobby/join", json!({"id": host.id, "data": "og"}));
@@ -3720,13 +3794,13 @@ fn lan_search_tries_the_next_address() {
     drop(dead);
     let w = Arc::downgrade(&host.m.srv);
     let first = AtomicBool::new(true);
-    host.ps.set_lan(move |q, ip| {
+    host.ps.set_lan(move |q| {
         let s = w.upgrade()?;
         if first.swap(false, Ordering::SeqCst) {
             let l = s.lobbies();
             return crate::punch::lan::answer(q, l.codes.keys().map(String::as_str), blocked);
         }
-        s.lan_answer(q, ip)
+        s.lan_answer(q)
     });
     let mut n = nat_guest("G1234", Some(loopback));
     resolve_ok(&mut n.g, &host.short, &host.id);
@@ -3834,7 +3908,7 @@ fn one_router_failure_text() {
     let port = dead.local_addr().unwrap().port();
     drop(dead);
     let w = Arc::downgrade(&host.m.srv);
-    host.ps.set_lan(move |q, _| {
+    host.ps.set_lan(move |q| {
         let s = w.upgrade()?;
         let l = s.lobbies();
         crate::punch::lan::answer(q, l.codes.keys().map(String::as_str), port)

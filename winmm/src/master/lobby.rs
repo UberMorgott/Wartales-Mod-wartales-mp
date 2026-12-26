@@ -112,7 +112,7 @@ pub(super) struct Lobbies {
     // Retain authenticated slots across the switch to the reconnect lobby.
     sdr_slots: std::collections::HashSet<String>,
     manual: Option<String>,
-    misses: Vec<(Option<IpAddr>, Instant)>,
+    misses: Vec<(IpAddr, Instant, Box<str>)>,
     pub codes: HashMap<String, String>, // short code -> lobby id
     /// The latest locally created lobby; never a remote guest's lobby.
     pub invite_lobby: String,
@@ -129,21 +129,34 @@ pub(super) struct Lobbies {
 impl Lobbies {
     // Under the lobby lock: parallel links share one rolling window. Refusals
     // never extend it, and existing members need no lookup to keep playing.
-    pub(super) fn check_code<T>(
-        &mut self,
-        from: Option<IpAddr>,
-        now: Instant,
-        lookup: impl FnOnce(&Self) -> Option<T>,
-    ) -> anyhow::Result<Option<T>> {
-        let ip = from.map(|a| a.to_canonical());
+    pub(super) fn check_code(&mut self, from: Option<IpAddr>, now: Instant, short: &str) -> Out {
+        // Never retain arbitrary request text in the window.
+        if short.len() > code::COMBINED_LENGTH {
+            return Ok(None);
+        }
+        let info = |l: &Self| l.by_id.get(l.codes.get(short)?).map(Lobby::info);
+        let Some(ip) = from.map(|a| a.to_canonical()) else {
+            return Ok(info(self));
+        };
         self.misses
-            .retain(|(_, at)| now.duration_since(*at) < Duration::from_secs(60));
-        if self.misses.len() >= 60 || self.misses.iter().filter(|(a, _)| *a == ip).count() >= 10 {
+            .retain(|(_, at, _)| now.duration_since(*at) < Duration::from_secs(60));
+        // A code tried too early may be valid now. Retrying a known miss
+        // checks no new candidate and never extends its expiry.
+        let mut count = 0;
+        for (a, _, previous) in &self.misses {
+            if *a == ip {
+                if previous.as_ref() == short {
+                    return Ok(info(self));
+                }
+                count += 1;
+            }
+        }
+        if self.misses.len() >= 60 || count >= 10 {
             bail!("Too many wrong codes. Try again in a minute.");
         }
-        let result = lookup(self);
+        let result = info(self);
         if result.is_none() {
-            self.misses.push((ip, now));
+            self.misses.push((ip, now, short.into()));
         }
         Ok(result)
     }
@@ -932,11 +945,15 @@ impl Server {
 
     fn remote_code(&self, short: &str, p: &PeerRef) -> Out {
         let code = code::normalize(short);
-        let info = self
-            .lobbies()
-            .check_code(p.remote_ip(), Instant::now(), |l| {
-                l.by_id.get(l.codes.get(&code)?).map(Lobby::info)
-            })?;
+        let from = p.code_source().map(|a| {
+            self.opt
+                .punch
+                .as_ref()
+                .filter(|_| a.ip().is_loopback())
+                .and_then(|ps| ps.udp_peer(a))
+                .unwrap_or_else(|| a.ip())
+        });
+        let info = self.lobbies().check_code(from, Instant::now(), &code)?;
         Ok(self.for_guest(info, p))
     }
 

@@ -58,6 +58,10 @@ const LAN_HEAD_START: Duration = Duration::from_millis(300);
 pub trait Puncher: Send + Sync {
     /// Whether our UDP address is known (a code can carry it).
     fn ready(&self) -> bool;
+    /// The guest behind a loopback connection from the punch tunnel.
+    fn udp_peer(&self, _relay: SocketAddr) -> Option<IpAddr> {
+        None
+    }
     /// The address STUN last saw us at, without asking again.
     fn mapped(&self) -> Option<IpAddr>;
     /// Asks STUN for our UDP address now.
@@ -348,14 +352,10 @@ impl Server {
     }
 
     /// Answers a guest's LAN query for the code of one of our lobbies (host role).
-    pub fn lan_answer(&self, query: &[u8], from: IpAddr) -> Option<Vec<u8>> {
-        self.lobbies()
-            .check_code(Some(from), Instant::now(), |l| {
-                let codes = l.codes.iter().filter(|(_, id)| l.by_id.contains_key(*id));
-                punch::lan::answer(query, codes.map(|(c, _)| c.as_str()), self.opt.relay_port)
-            })
-            .ok()
-            .flatten()
+    pub fn lan_answer(&self, query: &[u8]) -> Option<Vec<u8>> {
+        let l = self.lobbies();
+        let codes = l.codes.iter().filter(|(_, id)| l.by_id.contains_key(*id));
+        punch::lan::answer(query, codes.map(|(c, _)| c.as_str()), self.opt.relay_port)
     }
 
     /// One route of the cascade over an open (or failed) connection: the link,

@@ -1,10 +1,24 @@
 # wartales-mp
 
-A mod for **Wartales co-op through Steam on Windows** (tested on **Wartales `v1.0.50034`**, Steam BuildID `27594722`, both **DX11 (`hlboot.dat`)** and **OpenGL/SDL (`sdlboot.dat`)**).
+A mod for **Wartales co-op on Windows (Steam and GOG)** (tested on **Wartales `v1.0.50034`**, Steam BuildID `27594722`, both **DX11 (`hlboot.dat`)** and **OpenGL/SDL (`sdlboot.dat`)**).
 
 The mod replaces Wartales' old connection system, which prevented players in different countries from playing together. It removes the dependency on the developers' servers and adds direct connections between players.
 
 [**Download the mod**](https://github.com/UberMorgott/Wartales-Mod-wartales-mp/releases) · [**Описание на русском**](README.ru.md)
+
+## What's new in v0.3.11
+
+**Every player must update.** v0.3.11 cannot play with older versions.
+
+- Join by code now finds hosts behind the same router. Local discovery also checks Radmin VPN, Hamachi and ZeroTier adapters (#17). Click a lobby code (12, 15 or 20 characters) or a reply code (13) to copy it. Ctrl+V accepts spaces, line breaks and dashes.
+- Steam and GOG players can share a game. If a GOG player might join later, have at least one guest **join by code before the host starts**. A game started over Steam alone cannot accept a non-Steam player later.
+- Guests can upgrade legendary weapons at the Brotherhood and ping cells or units in battle without crashing (#13). If the weapon has already moved, the upgrade stops before spending gold. Other players cannot move it while payment is pending.
+- Shared purchases preserve item quality, skip disconnected players and no longer spend the same item twice. A stack given to a player who disconnects during the transfer is kept for their return.
+- Rejoin after a crash or a quick restart. A host reload keeps a returning player's units and items. The four-player limit also applies to returning players.
+- **Continue** and solo-to-co-op conversion now check for damaged saves. Fixed a Fief crash, a black screen during overlapping transitions, stuck battle controls after a cancelled skill, and camera and input issues after watching minigames. Other windows can now cover the loading screen.
+- Hardened joining and connections, updating is recommended.
+
+We tested mixed play with two and three copies of the game on one PC using an emulated Steam connection. We haven't tested real Steam and GOG accounts together over the internet yet. If it fails, please [send logs from the host and guests](#if-it-does-not-work).
 
 ## What it does
 
@@ -19,7 +33,7 @@ Everything below is in the one **winmm.dll**. The game patches are applied in me
 - Fixes identified reconnection errors and a crash caused by waiting in the lobby.
 - Mod-file check on join: a player whose mod files (winmm.dll, and res1.pak if any) differ from the host's is refused at the join with a clear message instead of crashing later in the game.
 - Join by code (direct connection) now works for loaded co-op saves, and a host can start the game over the direct connection without hanging. Players are now identified by the game's own player id on both Steam and direct connections.
-- Join by code works between different PCs: a guest who joined by code now connects its game to the host's address instead of its own PC, and the game plays over the direct connection instead of Steam. The connection is chosen when the host starts the game from how the guests joined; a lobby that mixes Steam and code guests shows a message naming the Steam players instead of starting.
+- At game start the host checks how guests joined. In a mixed group, Steam guests reach the host's relay through Steam and code guests connect directly.
 - A guest on another PC who joined by code no longer hangs on the loading screen when the host loads a save, restarts a battle or reloads during the game: the guest's game now reconnects to the host over the same connection it joined by, instead of trying to reach the host on the guest's own PC.
 - A guest whose Steam join never connects now gets the game's normal connection error instead of an endless loading screen.
 - NAT hole punching for join codes *(experimental, not yet confirmed on a real router)*: when the host's port is not reachable, the guest tries to open a direct UDP path to the host. If the host does not answer within a few seconds, the guest's game shows a reply code; the host enters it in the game's code field, and the guest joins again within 2 minutes.
@@ -69,7 +83,7 @@ Everything below is in the one **winmm.dll**. The game patches are applied in me
 
 ### Co-op play
 
-- Drop-in: a new player can join a running co-op game by code or Steam invite while the party has fewer than 4 players. A newcomer owns no units until someone gives them some (camp, unit sheet, Stats tab, **Transfer**). A player who was absent when the save was loaded gets their own units back when they join (units already given away, dismissed or dead stay as they are; after a host restart use **Transfer**).
+- Drop-in: a new player can join a running co-op game by code or Steam invite if the connection is compatible and the party has fewer than 4 players. A newcomer owns no units until someone gives them some (camp, unit sheet, Stats tab, **Transfer**). A player who was absent when the save was loaded gets their own units back when they join (units already given away, dismissed or dead stay as they are; after a host restart use **Transfer**).
 - No more "waiting for the other players" after the world is loaded: the first player's click decides, as holding the button used to. A burst of clicks runs the action once.
 - Leaving a town, the tavern, a place or the owned tavern is never blocked by another player's business: windows and confirms tied to that place are closed, and the shared dialog is ended once no choice is being resolved. Personal windows (unit sheet, inventory) stay open and do not block. A sheet of a unit outside the party (a recruit, a prisoner, an NPC, a class preview) closes when the party leaves; sheets of party units stay open through towns, camps and dialogs and close only for a battle. Only a running mini-game still holds the leave.
 - Leaving the camp for the world map is no longer silently refused while another player is busy (strategy table, camp chest, banner editor, an unstarted craft): the request stays pending, their camp window is closed the way its X / Escape does (a strategy choice already made stays, nothing half-applied), and everyone switches to the world map together. Started crafts and a modal window open on the host are waited for; a rest still refuses the leave.
@@ -141,9 +155,9 @@ Everything below is in the one **winmm.dll**. The game patches are applied in me
 
 1. Download **winmm.dll** from **Assets** in the newest release. You do not need the **Source code** archives.
 2. Close Wartales.
-3. In Steam, right-click Wartales → **Manage** → **Browse local files**.
+3. Open the folder containing **Wartales.exe**. In Steam, right-click Wartales → **Manage** → **Browse local files**.
 4. Copy **winmm.dll** into that folder, next to **Wartales.exe**. Replace the old mod DLL when updating.
-5. Launch the game through Steam as usual. For the first few seconds a small **Wartales Co-op Fix** window shows that the mod is preparing the game; it closes by itself when the game window appears. No console windows open. If the mod cannot apply its patches or its network part stops, a message box says so and names the log.
+5. Launch the game as usual. For the first few seconds a small **Wartales Co-op Fix** window shows that the mod is preparing the game; it closes by itself when the game window appears. No console windows open. If the mod cannot apply its patches or its network part stops, a message box says so and names the log.
 
 Install the mod on every player's machine. **All players need the same version**: a guest whose mod files differ from the host's cannot join.
 
@@ -155,7 +169,9 @@ Install the mod on every player's machine. **All players need the same version**
 
 **Through Steam:** the host creates a co-op game. Once Steam is ready, friends can select **Join Game** in the Steam friends list without waiting for an invitation. Normal invitations still work. Try this first; it usually needs no router configuration.
 
-**By code.** Click the lobby code to copy it. It has **12 symbols** on the default port, **15** on a custom port or **20** with NAT hole punching. Send it privately to your friend, who can paste it into Join by code with Ctrl+V. The code also works for reconnects and later games hosted in the same session. Restart Wartales to change it. Both players should update the mod before joining. This method needs a reachable direct connection to the host (hole punching may find one through the router). If it fails, join through Steam instead.
+**By code.** On both Steam and GOG, the host sees **12 symbols** on the default port, **15** on a custom port or **20** with NAT hole punching. Steam sends the 16 or 25 symbols for invitations automatically. They never appear in the lobby.
+
+Click the lobby code to copy it and send it privately to your friend. They can paste it into Join by code with Ctrl+V. The code also works for reconnects and later games hosted in the same session. Restart Wartales to change it. Both players should update the mod before joining. This method needs a reachable direct connection to the host (hole punching may find one through the router). If everyone has Steam, you can also use an invitation.
 
 **Windows Firewall:** the direct route of a code join needs inbound connections to **Wartales.exe** on the host. Allow access if Windows asks. If the prompt was dismissed, the host can add the rules in a command prompt run as administrator (put the game folder in place of `<full path>`):
 
@@ -172,7 +188,7 @@ To update, close the game and replace **winmm.dll** with the new version. To uni
 
 ## Known issues
 
-- Joining **by code** needs the host's port to be reachable from the internet (an open / forwarded port or UPnP on the host's router), unless NAT hole punching gets through; hole punching will not work behind some routers (symmetric NAT). Joining through a Steam invite or the friends list (SDR) is not affected.
+- **Join by code** needs a working path to the host. Local discovery checks LAN and VPN adapters when players share a public IP or the connection loops back to the guest. Over the internet you may need UPnP or a forwarded port if NAT hole punching fails. If everyone has Steam, try a Steam invitation.
 - If a co-op edge case still hangs or misbehaves, send **wartales-mp.log** and **shim.log** from every player.
 
 ## If it does not work

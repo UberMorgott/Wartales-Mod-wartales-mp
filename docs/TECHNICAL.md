@@ -7,40 +7,29 @@ and then carries the session over a Steam relay. Both hops are the part that
 fails for players in Russia: the rendezvous never completes, or the relay does,
 and the session is unusable. The game itself is fine — the meeting place is not.
 
-wartales-mp replaces the rendezvous with an in-process local master inside
-`winmm.dll`. The game talks plain WebSocket to `127.0.0.1` instead of Shiro's
-servers, and that master selects the transport along the **direct / UDP hole
-punch → SDR** ladder:
-
-1. **Direct (and UDP hole punch)** — straight to the host's machine, when the
-   host's public port is reachable or NAT hole punching opens a UDP path.
-   Neither Shiro's infrastructure nor any relay is in the path.
-2. **SDR** — Valve's modern relay network (Steam Datagram Relay) through
-   `ISteamNetworkingMessages`, for both the lobby link (channel 100) and game
-   traffic (channels 0..7). The host needs no open port or public address —
-   Steam invitations and friends-list "Join Game" carry the host's details
-   automatically.
+Wartales connects over WebSocket to a local master inside `winmm.dll`
+instead of Shiro's servers. Guests reach the host's master by code or
+through Steam. Guests in the same lobby can use different routes.
 
 Manual codes carry an IPv4 address and a two-byte random tag. The marker
 identifies the layout. D uses the default TCP port (12 symbols), C carries
 a custom port (15) and P includes TCP and UDP ports for hole punching (20).
-The payload checksum covers the tag. Steam-only invitations still use 16
-symbols, combined invitations 25 and replies 13. If no
+Steam and GOG hosts see only these manual formats in the lobby.
+Reply codes have 13 symbols. Steam handles the invitation data separately
+and does not display it as a lobby code. It uses 16 symbols for SDR alone
+or 25 when the invitation also offers a direct route. If no
 direct/punched path is reachable, use Steam's "Join Game" or a friend
 invitation (SDR); manual codes do not silently fall back to SDR. At game start,
 `start_transport.rs` always queries `instance/get` and `master::start_answer`
 selects the game transport from how the guests actually joined.
 
-The game's own legacy Steam P2P path (`ISteamNetworking`, the old relay that
-fails) has been removed: the mod diverts those six calls for good and never
-lets them carry traffic, not even as a fallback. If SDR is not available
-either, hosting fails with the reasons instead of quietly running on the old
-relay.
+The DLL redirects six legacy Steam P2P calls to SDR. If SDR is unavailable,
+players can still use a code when they have a direct route to the host.
 
 ## Status & Supported Build
 
-Current single-DLL architecture (`winmm.dll`, `VERSION` `0.3.6+`), verified on
-**Wartales `v1.0.49997`** (Steam BuildID `27409922`, HashLink v7 bytecode &
+Current single-DLL architecture (`winmm.dll`, `VERSION` `0.3.11`), verified on
+**Wartales `v1.0.50034`** (Steam BuildID `27594722`, HashLink v7 bytecode &
 SSA JIT), for both **DirectX 11 (`hlboot.dat`)** and **OpenGL/SDL
 (`sdlboot.dat`)**. Both Steam SDR sessions and direct join-by-code sessions
 (including cross-PC loads, reloads, mid-battle rejoins, and drop-in) are in
@@ -51,7 +40,7 @@ active use and covered by unit tests and the local two-instance harness.
 1. Copy `winmm.dll` into the Wartales game folder — the one containing
    `Wartales.exe` (normally
    `...\Steam\steamapps\common\Wartales`).
-2. Launch the game the way you always do (Steam, "Play").
+2. Launch the game as usual.
 
 That is the whole installation. No launch options, no `hosts` file, no
 certificates, no second program, no registry change, no administrator
@@ -92,14 +81,10 @@ one of theirs), and it will not break the game if it does not fit any more.
 
 ## Hosting
 
-- **Host:** nothing is required. Only Steam has to be running: the session
-  runs over SDR behind CGNAT, a locked-down router, "ten routers deep". If
-  the host's public port (`14250` by default) is reachable — the mod tries
-  UPnP and learns the external address via STUN, `stun.l.google.com:19302`,
-  and Windows Firewall lets `Wartales.exe` in — guests connect direct instead,
-  which is faster.
-- **Guest:** needs nothing either. Enter the join code the host gives you, or
-  use "Join Game" on the host in your Steam friends list.
+For Steam and GOG to play together, have at least one guest join by code
+before starting. If all guests joined over SDR and the game started on
+Steam, a non-Steam player cannot join later. To change modes, the host
+must open a new lobby and wait for a guest to join by code.
 
 **Steam visibility and invitations.** When the local player creates a game
 lobby, the local master hands its Steam invitation code to the in-process
@@ -114,14 +99,9 @@ friends-list visibility has not yet been checked with a second live Steam
 account. The earlier manual invitation path was verified end to end in
 v0.1.3: a guest joined from the Steam friends list and played over SDR.
 
-The lobby's own transport is chosen when it is created and logged with the
-reason. Direct is chosen only once the port has been **verified**: a
-connection from the internet actually arrived on it during this run. A UPnP
-mapping plus a public address from STUN is treated as a hint, not proof — on a
-real machine it claimed reachability while the port was refused from outside.
-Until verified, the lobby runs over SDR, but the join code still offers the
-hinted address; the first guest who gets through over TCP
-verifies it, and the next lobby is direct.
+Lobby creation checks which routes are available. A Steam invitation
+can offer a direct route with SDR fallback. The connections guests
+actually use at start determine how the game runs.
 
 A click copies the code. Paste it with Ctrl+V. The host generates the tag once
 per process and registers its last manual code for reconnects and new lobbies.
@@ -133,26 +113,21 @@ disconnect. A voluntary leave before starting frees the slot. On other routes
 the shared code admits the group and the game ID selects the slot. It does
 not authenticate individual players. No player key is stored on disk.
 
-The host limits failed lookups in a rolling minute to 10 per source IP
-and 60 total, including LAN discovery. Punch connections arrive through
-the same loopback address. Refusals do not extend the wait or interrupt
-an existing connection.
+The host counts distinct wrong manual codes per source IP over a rolling
+minute (10 per IP, 60 total). Punch uses the guest's UDP address. Repeats
+do not extend the window. LAN discovery and links with a verified invitation
+key are exempt. A full global window temporarily blocks new manual codes
+from all addresses without interrupting existing connections.
 
-**Windows Firewall.** No rule is needed. SDR is outbound-only, like the
-vanilla game's relay. The direct route is optional: a guest tries it for a
-few seconds, and if the host's firewall drops it, the guest falls back to
-SDR on its own. The mod never checks the firewall and never asks for
-elevation; the listener is `Wartales.exe` itself, so Windows may ask once
-whether to allow it. Power users who want the direct route can add the
-inbound rules once, from an administrator prompt (the UDP one is for hole
-punching and optional):
+**Windows Firewall.** SDR uses outbound connections only and needs no
+inbound rule. Joining by code needs inbound connections to
+`Wartales.exe` on the host. To add rules manually, run these commands as
+administrator. The UDP rule is only needed for NAT hole punching.
 
 ```powershell
 netsh advfirewall firewall add rule name="wartales-mp TCP" dir=in action=allow program="<full path>\Wartales.exe" protocol=TCP localport=14250
 netsh advfirewall firewall add rule name="wartales-mp UDP" dir=in action=allow program="<full path>\Wartales.exe" protocol=UDP localport=14250
 ```
-
-SDR needs no rule; without one, sessions still work, over Valve's relay.
 
 Timing: the network side starts before the game's Steam client is ready. Manual
 codes need an IPv4 endpoint and do not wait for SDR. If no endpoint is available,
@@ -194,22 +169,35 @@ Attach both files to any bug report.
   sessions over loopback direct transport — join by code, reload, battle rejoin,
   host takeover, skill sync, loot, camp/confession, shared chests, spectating,
   and regressions (see [coop-harness-plan.md](coop-harness-plan.md)).
-- **Live two-machine & multi-player sessions:** verified end-to-end over both
+- **Mixed Steam and GOG play** was tested with two and three game copies on
+  one PC using an emulated Steam connection. Real Steam and GOG accounts
+  together over the internet remain untested. Please send logs from both
+  sides if it fails.
+- **Separate live multiplayer sessions** were verified across machines over both
   Steam SDR (friends-list "Join Game" and invites) and direct join-by-code
   (including cross-PC save loads, battle restarts, drop-in, and 3+ player co-op).
 - **Isolated performance profiling (`tools/bench-desktop/`, `tools/summarize/`):**
   private-desktop benchmarks on DX11 and OpenGL (`--opengl`) with opt-in
   `--features profiler,harness` builds (see [profiling.md](profiling.md)).
 - **Remaining network caveat:** UDP NAT hole punching depends on router NAT
-  behaviour (symmetric NAT blocks it; Steam SDR remains the fallback).
+  behaviour (symmetric NAT blocks it). Steam users can try an invitation.
 
 ## How it works
 
-The game does not choose its own transport — the master server does. When a
-lobby starts, the game asks the master for an instance and the master answers
-with a `serverID`; the first character of that string selects the transport.
-Whoever controls the master therefore controls how players connect, and the game
-needs no patch for it.
+The `start_transport.rs` pass changes `Lobby.setupPlatform` so the host
+always requests `instance/get`. For a locally owned lobby,
+`Server::start_answer` in `winmm/src/master.rs` chooses the game transport.
+
+- With no guests or only direct connections, the game uses the host's relay.
+- If all guests joined over SDR and the host has a Steam ID, the master
+  returns that ID. The game uses its Steam path over SDR (channels 0–7).
+- Mixed groups use the host's relay. Steam guests reach it through an SDR
+  tunnel on channel 101, separate from lobby commands on channel 100.
+  Other guests keep their direct routes.
+
+If lobby ownership changes, the original creator still runs its master.
+`inherited_start` uses Steam when everyone can use it. Otherwise it asks
+the new host to create a lobby.
 
 `winmm.dll` is loaded by the game at startup and does four things:
 
@@ -280,19 +268,11 @@ the game down. It runs three things:
 | relay | public TCP port (default `14250`) | carries game traffic between host and guests |
 | proxy-link | the same public port | forwards a guest's master commands to the host's master |
 
-The host's master issues a Crockford base32 code. The guest tries TCP
-and, for a shared public address, LAN discovery using a hash of the code
-on the local network. When the code offers UDP, the guest can also try
-hole punching. The host verifies a round trip before opening a relay
-connection. SDR and punch tunnels have separate connection limits.
-A Steam invitation can combine a direct route with SDR fallback. The guest's game then
-connects to the host's relay directly (direct transport) or, when the host's
-master decided on SDR, both games take their Steam path and the DLL carries
-it over Valve's relay network. The decision travels inside the code and the
-player ids the host's master renders, so the guest's master cannot disagree.
-
-On the direct transport, game traffic goes guest to host machine, and nowhere
-else.
+When the external addresses match or a connection loops back to the
+guest, `master/route.rs` looks for the host by code on local interfaces,
+including VPN adapters. Codes with a UDP port also support NAT hole
+punching. The guest's master rewrites the relay address in the start
+message to use the route that reached the lobby.
 
 The full design is in [DESIGN.md](../DESIGN.md) (Russian).
 
