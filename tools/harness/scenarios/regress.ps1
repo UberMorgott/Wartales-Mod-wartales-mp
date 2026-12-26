@@ -219,25 +219,18 @@ $script:RegressCases = [ordered]@{
                 Write-Host "[WhatIf] battle loop: dismiss tutorial, endturn by player owner on isPlayerTurn until round >= $requestedRounds"
                 $round = $requestedRounds
             } else {
-                $first = ''; $seenOther = $false
                 for ($k = 0; $k -lt 120 -and $round -lt $requestedRounds; $k++) {
                     foreach ($i in 'A', 'B') { [void](Invoke-Cmd $i 'tutorial' -AllowFail) }
                     $j = Get-Dump 'A'
                     Assert-True ($j.mode -eq 'battle.Battle') "rats: left battle.Battle early (mode='$($j.mode)')"
+                    # One "There are AvB units" line at the start and one per round; units die, so they cannot count rounds.
+                    $lines = @((Get-LogLines 'A' 'shim.log' $aShimOff) -match 'There are \d+v\d+ units').Count
+                    $round = [Math]::Max(0, $lines - 2)
                     $cu = if ($j.battle) { $j.battle.currentUnit } else { $null }
                     if ($j.battle -and $j.battle.isPlayerTurn -eq $true -and $cu) {
                         $owner = [string]$cu.owner
                         $who = if ($aMe -and $owner -eq $aMe) { 'A' } elseif ($bMe -and $owner -eq $bMe) { 'B' } else { $null }
                         if ($who) {
-                            $unitKey = "${owner}:$($cu.name)"
-                            if (-not $first) {
-                                $first = $unitKey
-                            } elseif ($unitKey -ne $first) {
-                                $seenOther = $true
-                            } elseif ($seenOther) {
-                                $round++
-                                $seenOther = $false
-                            }
                             if ($round -lt $requestedRounds) {
                                 [void](Invoke-Cmd $who 'endturn' -AllowFail)
                             }
