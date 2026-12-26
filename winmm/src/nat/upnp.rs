@@ -1,6 +1,7 @@
 //! UPnP Internet Gateway Device: SSDP discovery, then SOAP over a minimal
 //! HTTP/1.1 client (std TcpStream, one request per connection).
 
+use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
@@ -11,12 +12,32 @@ use quick_xml::events::Event;
 use quick_xml::Reader;
 
 /// A discovered UPnP Internet Gateway Device.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Igd {
     control_url: String,
     service_type: String,
     local_ip: Option<IpAddr>,
 }
+
+/// UPnP errorCode OnlyPermanentLeasesSupported.
+const ONLY_PERMANENT_LEASES: u32 = 725;
+
+/// The router's own refusal of a SOAP action.
+#[derive(Debug)]
+struct Fault {
+    action: String,
+    status: String,
+    code: Option<u32>, // UPnP errorCode
+}
+
+impl fmt::Display for Fault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "upnp: {} returned {}", self.action, self.status)?;
+        self.code.map_or(Ok(()), |c| write!(f, " (UPnP error {c})"))
+    }
+}
+
+impl std::error::Error for Fault {}
 
 const IGD_SERVICES: [&str; 3] = [
     "urn:schemas-upnp-org:service:WANIPConnection:1",
@@ -76,8 +97,10 @@ fn describe(location: &str) -> anyhow::Result<Igd> {
     services(&parse_xml(&body), &mut found);
     for want in IGD_SERVICES {
         if let Some((typ, ctl)) = found.iter().find(|(t, c)| t == want && !c.is_empty()) {
+            let control_url = resolve_ref(location, ctl)?;
+            split_url(&control_url)?;
             return Ok(Igd {
-                control_url: resolve_ref(location, ctl)?,
+                control_url,
                 service_type: typ.clone(),
                 local_ip: None,
             });
@@ -115,7 +138,13 @@ impl Igd {
             Duration::from_secs(8),
         )?;
         if status.split(' ').next() != Some("200") {
-            bail!("upnp: {action} returned {status}");
+            let code = inner_text(&out, "errorCode").trim().parse().ok();
+            return Err(Fault {
+                action: action.into(),
+                status,
+                code,
+            }
+            .into());
         }
         Ok(out)
     }
@@ -130,13 +159,37 @@ impl Igd {
             .map_err(|_| anyhow!("upnp: bad external ip {raw:?}"))
     }
 
-    /// Forwards a public TCP port to us.
+    /// Our LAN address may have changed since the discovery.
+    pub(super) fn refresh_local_ip(&mut self) {
+        let gateway = split_url(&self.control_url)
+            .ok()
+            .and_then(|(host, _)| host.split(':').next()?.parse().ok());
+        if let Some(ip) = gateway.and_then(local_ip_towards) {
+            self.local_ip = Some(ip);
+        }
+    }
+
+    /// Forwards a public TCP port to us, or renews that; returns the lease
+    /// granted (zero = permanent, for a router that takes nothing else).
     pub(super) fn add_port_mapping(
         &self,
         port: u16,
         description: &str,
         lease: Duration,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Duration> {
+        match self.map_for(port, description, lease) {
+            Err(e)
+                if e.downcast_ref::<Fault>()
+                    .is_some_and(|f| f.code == Some(ONLY_PERMANENT_LEASES)) =>
+            {
+                self.map_for(port, description, Duration::ZERO)?;
+                Ok(Duration::ZERO)
+            }
+            r => r.map(|()| lease),
+        }
+    }
+
+    fn map_for(&self, port: u16, description: &str, lease: Duration) -> anyhow::Result<()> {
         let Some(local) = self.local_ip else {
             bail!("upnp: local address unknown")
         };
@@ -162,9 +215,14 @@ impl Igd {
 
 // ---- HTTP/1.1 client ----
 
-/// Splits "http://host[:port]/path" into ("host[:port]", "/path").
+/// Splits "http://host[:port]/path" into ("host[:port]", "/path"). The URL is the
+/// router's and goes into our request: nothing that could end a line or a field
+/// of it is taken.
 /// shortcut: plain http, no redirects (IGDs serve both on the LAN directly); add if a router needs them.
 fn split_url(url: &str) -> anyhow::Result<(&str, &str)> {
+    if url.contains(|c: char| c.is_control() || c.is_whitespace()) {
+        bail!("upnp: malformed URL {url:?}");
+    }
     let rest = url
         .get(..7)
         .filter(|s| s.eq_ignore_ascii_case("http://"))
@@ -343,6 +401,10 @@ struct Node {
     kids: Vec<Node>,
 }
 
+/// The deepest nesting parsed (a device description needs about ten): the walks
+/// over the tree, and its drop, recurse.
+const MAX_DEPTH: usize = 64;
+
 /// Parses as much of doc as is well-formed: elements closed before an error or
 /// EOF are kept, unclosed ones dropped (Go's token loop + DecodeElement).
 fn parse_xml(doc: &str) -> Node {
@@ -357,8 +419,10 @@ fn parse_xml(doc: &str) -> Node {
     let mut stack = vec![Node::default()];
     loop {
         let ev = r.read_event();
+        let deep = stack.len() > MAX_DEPTH;
         let top = stack.last_mut().expect("root stays on the stack");
         match ev {
+            Ok(Event::Start(_)) if deep => break,
             Ok(Event::Start(e)) => stack.push(Node {
                 name: e.local_name().as_ref().to_string(),
                 ..Default::default()
@@ -418,9 +482,10 @@ fn inner_text(doc: &str, tag: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
     use std::thread;
 
     /// Serves one connection: records the request head (+ body for POST), sends
@@ -449,6 +514,74 @@ mod tests {
             String::from_utf8(req).unwrap()
         });
         (base, h)
+    }
+
+    /// A fake router on loopback: answer(request) for every SOAP request, all
+    /// of them recorded.
+    pub(in crate::nat) fn router(
+        answer: impl Fn(&str) -> String + Send + 'static,
+    ) -> (Igd, Arc<Mutex<Vec<String>>>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let igd = Igd {
+            control_url: format!("http://{}/ctl", l.local_addr().unwrap()),
+            service_type: IGD_SERVICES[0].into(),
+            local_ip: Some([127, 0, 0, 1].into()),
+        };
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                let (mut req, mut b) = (Vec::new(), [0u8; 4096]);
+                while !req.ends_with(b"</s:Envelope>") {
+                    match s.read(&mut b) {
+                        Ok(n) if n > 0 => req.extend_from_slice(&b[..n]),
+                        _ => break,
+                    }
+                }
+                let req = String::from_utf8(req).unwrap();
+                log.lock().unwrap().push(req.clone());
+                let _ = s.write_all(answer(&req).as_bytes());
+            }
+        });
+        (igd, seen)
+    }
+
+    impl Igd {
+        pub(in crate::nat) fn move_to(&mut self, ip: IpAddr) {
+            self.local_ip = Some(ip);
+        }
+    }
+
+    /// Error 725: the same mapping is asked for again without a lease time;
+    /// any other error is final.
+    #[test]
+    fn permanent_lease_when_the_router_takes_no_other() {
+        let fault = |code: u32| {
+            move |req: &str| {
+                if req.contains("<NewLeaseDuration>0<") {
+                    return "HTTP/1.1 200 OK\r\n\r\n".into();
+                }
+                format!(
+                    "HTTP/1.1 500 Internal Server Error\r\n\r\n<s:Envelope xmlns:s=\"x\"><s:Body><s:Fault>\
+                     <detail><UPnPError><errorCode>{code}</errorCode></UPnPError></detail></s:Fault></s:Body></s:Envelope>"
+                )
+            }
+        };
+        let two_hours = Duration::from_secs(7200);
+        let (igd, seen) = router(fault(725));
+        let lease = igd.add_port_mapping(14250, "wartales-mp", two_hours);
+        assert_eq!(lease.unwrap(), Duration::ZERO);
+        assert_eq!(seen.lock().unwrap().len(), 2);
+
+        let (igd, seen) = router(fault(718));
+        let e = igd
+            .add_port_mapping(14250, "wartales-mp", two_hours)
+            .unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "upnp: AddPortMapping returned 500 Internal Server Error (UPnP error 718)"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
     const DESC: &str = "<?xml version=\"1.0\"?>\
@@ -480,6 +613,42 @@ mod tests {
         let req = h.join().unwrap();
         assert!(req.starts_with("GET /dev/desc.xml HTTP/1.1\r\n"), "{req}");
         assert!(req.contains("Connection: close\r\n"), "{req}");
+    }
+
+    /// A control URL that would add lines to our request is not used, nor is
+    /// such a location.
+    #[test]
+    fn urls_cannot_split_a_request() {
+        for ctl in ["/ctl HTTP/1.1&#13;&#10;X-Evil: 1", "/ctl&#10;", "/a b"] {
+            let desc = format!(
+                "<root><service><serviceType>{}</serviceType><controlURL>{ctl}</controlURL></service></root>",
+                IGD_SERVICES[0]
+            );
+            let (base, h) = serve(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{desc}",
+                    desc.len()
+                ),
+                false,
+            );
+            assert!(describe(&format!("{base}/d.xml")).is_err(), "{ctl}");
+            h.join().unwrap();
+        }
+        assert!(split_url("http://h/d.xml\nX-Evil: 1").is_err());
+        assert!(split_url("http://h\r\nX-Evil: 1/").is_err());
+    }
+
+    /// Nesting that would overflow the stack of the walk (and take the game
+    /// down with it) is cut off; what came before it counts.
+    #[test]
+    fn xml_nesting_is_bounded() {
+        let n = 140_000; // fits BODY_LIMIT
+        let deep = format!("<r><a>x</a>{}{}</r>", "<b>".repeat(n), "</b>".repeat(n));
+        assert_eq!(inner_text(&deep, "a"), "x");
+        assert_eq!(inner_text(&deep, "missing"), "");
+        let mut out = Vec::new();
+        services(&parse_xml(&deep), &mut out);
+        assert_eq!(out, []);
     }
 
     #[test]

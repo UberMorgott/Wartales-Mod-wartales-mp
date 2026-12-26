@@ -2,7 +2,9 @@
 //!
 //! The game's host connects here with an identity starting with "@:" and the
 //! host password; every other connection is a guest and uses the slave
-//! password. The relay owns the public TCP port and multiplexes it: a
+//! password. The host is only ever this PC's own game, over loopback; what the
+//! punch tunnels bring is loopback too, so they have a listener of their own.
+//! The relay owns the public TCP port and multiplexes it: a
 //! connection whose first bytes are "GET " is a websocket (relay traffic),
 //! anything else is handed to the proxy-link handler.
 //!
@@ -14,10 +16,10 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{SocketAddr, TcpListener};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::conn::{Conn, ConnRef};
@@ -38,6 +40,22 @@ const TYPE_DATA: u8 = 3; // [3][cid][payload]
 const PING_INTERVAL: Duration = Duration::from_secs(20);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// How long the listener waits after an accept error that is its own (no
+/// buffers or handles left, say), and how many in a row end it: one minute.
+const ACCEPT_RETRY: Duration = Duration::from_millis(if cfg!(test) { 5 } else { 500 });
+const ACCEPT_TRIES: u32 = 120;
+
+/// The largest frame a guest may send: with the relay's header, the most the
+/// host's game takes (WSConnection.MAX_BUFFER_SIZE, 10 MiB); one byte more and
+/// it closes its relay connection. Saves only go from the host to the guests.
+const MAX_GUEST_FRAME: usize = (10 << 20) - H_SIZE;
+
+/// Remote connections served at once, from one address and in all, over TCP
+/// (the punch tunnels have their own bounds). A guest holds two, a link and
+/// the game's websocket, and a few dead ones for a while after a drop.
+const MAX_PER_IP: usize = 32;
+const MAX_REMOTE: usize = 128;
+
 /// How many frames pass between two relay traffic summaries.
 const FRAME_LOG_EVERY: u64 = 512;
 
@@ -57,6 +75,9 @@ struct State {
     host_cid: u16,
 }
 
+/// Takes over a connection that is not a websocket (the proxy-link protocol).
+type OnLink = Arc<dyn Fn(ConnRef) + Send + Sync>;
+
 /// The relay. It serves exactly one host at a time, which is all the game ever needs.
 pub struct Server {
     pub host_pw: String,
@@ -67,6 +88,23 @@ pub struct Server {
     /// connections, once it knows they are not our own (master on_inbound).
     pub on_inbound: Option<Arc<dyn Fn(SocketAddr) + Send + Sync>>,
     st: Mutex<State>,
+    remote: Mutex<HashMap<IpAddr, usize>>, // connections open per address
+    refused: AtomicU64,
+}
+
+/// A remote connection's place in Server::remote.
+struct Place(Arc<Server>, IpAddr);
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut open = self.0.open();
+        if let Some(n) = open.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                open.remove(&self.1);
+            }
+        }
+    }
 }
 
 fn random_password() -> String {
@@ -82,14 +120,18 @@ fn addr(c: &ConnRef) -> String {
     c.peer_addr().map_or("pipe".into(), |a| a.to_string())
 }
 
-/// Runs f on a thread of its own; a panic is logged, never kills the game.
+/// Runs f on a thread of its own; a panic, or no thread to be had, is logged and
+/// never kills the game.
 fn spawn(log: &Log, f: impl FnOnce() + Send + 'static) {
-    let log = log.clone();
-    std::thread::spawn(move || {
+    let tlog = log.clone();
+    let r = std::thread::Builder::new().spawn(move || {
         if catch_unwind(AssertUnwindSafe(f)).is_err() {
-            logf!(log, "relay: connection thread panicked");
+            logf!(tlog, "relay: connection thread panicked");
         }
     });
+    if let Err(e) = r {
+        logf!(log, "relay: cannot start a connection thread: {e}");
+    }
 }
 
 /// Hands the bytes the dispatch already read back to the next reader (Go's bufferedConn).
@@ -136,7 +178,31 @@ impl Server {
             log,
             on_inbound: None,
             st: Mutex::default(),
+            remote: Mutex::default(),
+            refused: AtomicU64::new(0),
         }
+    }
+
+    fn open(&self) -> MutexGuard<'_, HashMap<IpAddr, usize>> {
+        self.remote.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A place for one more connection from ip; None when it has too many.
+    fn place(self: &Arc<Self>, ip: IpAddr) -> Option<Place> {
+        let mut open = self.open();
+        let all: usize = open.values().sum();
+        let n = open.get(&ip).copied().unwrap_or(0);
+        if n >= MAX_PER_IP || all >= MAX_REMOTE {
+            drop(open);
+            let refused = self.refused.fetch_add(1, Ordering::Relaxed) + 1;
+            if refused.is_power_of_two() {
+                logf!(self.log, "relay: too many connections ({n} from {ip}, {all} in all), {refused} refused so far");
+            }
+            return None;
+        }
+        open.insert(ip, n + 1);
+        drop(open);
+        Some(Place(self.clone(), ip))
     }
 
     /// Owns the public port. Connections that do not look like an HTTP
@@ -148,17 +214,77 @@ impl Server {
     ) -> io::Result<()> {
         let ln = TcpListener::bind(addr)?;
         logf!(self.log, "relay listening on {addr}");
-        let on_link: Arc<dyn Fn(ConnRef) + Send + Sync> = Arc::new(on_link);
+        self.accept_loop(|| ln.accept(), false, &(Arc::new(on_link) as OnLink))
+    }
+
+    /// Serves the loopback listener the punch tunnels end on: remote guests,
+    /// whatever their address says.
+    pub fn serve_tunnels(
+        self: &Arc<Self>,
+        ln: &TcpListener,
+        on_link: impl Fn(ConnRef) + Send + Sync + 'static,
+    ) -> io::Result<()> {
+        self.accept_loop(|| ln.accept(), true, &(Arc::new(on_link) as OnLink))
+    }
+
+    /// Serves every connection accept brings; returns only the error of a
+    /// listener that stays broken.
+    fn accept_loop(
+        self: &Arc<Self>,
+        mut accept: impl FnMut() -> io::Result<(TcpStream, SocketAddr)>,
+        tunnels: bool,
+        on_link: &OnLink,
+    ) -> io::Result<()> {
+        let mut failed = 0;
         loop {
-            let (c, _) = ln.accept()?;
+            let (c, from) = match accept() {
+                Ok(c) => c,
+                // The peer hung up before it was accepted: the listener is fine.
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                Err(e) => {
+                    failed += 1;
+                    if failed == 1 {
+                        logf!(self.log, "relay: accept failed: {e}; trying again");
+                    }
+                    if failed == ACCEPT_TRIES {
+                        return Err(e);
+                    }
+                    std::thread::sleep(ACCEPT_RETRY);
+                    continue;
+                }
+            };
+            failed = 0;
             let _ = c.set_nodelay(true); // Go's default: game frames are small and latency-bound
+            let local = !tunnels && from.ip().is_loopback();
+            let place = if local || tunnels {
+                None
+            } else {
+                let Some(p) = self.place(from.ip()) else {
+                    continue; // c closes
+                };
+                Some(p)
+            };
             let (s, on_link) = (self.clone(), on_link.clone());
-            spawn(&self.log, move || s.dispatch(Arc::new(c), &*on_link));
+            spawn(&self.log, move || {
+                let _place = place;
+                s.dispatch(Arc::new(c), local, &*on_link);
+            });
         }
     }
 
-    /// Reads the first bytes to tell a websocket from a proxy-link.
-    fn dispatch(&self, c: ConnRef, on_link: &dyn Fn(ConnRef)) {
+    /// Reads the first bytes to tell a websocket from a proxy-link. local: the
+    /// connection comes from this PC, so it may be the host.
+    fn dispatch(&self, c: ConnRef, local: bool, on_link: &dyn Fn(ConnRef)) {
         // A connection that never speaks must not hold a thread forever; the
         // handshake that follows sets its own bounds.
         let until = Instant::now() + wsx::HANDSHAKE_TIMEOUT;
@@ -184,32 +310,33 @@ impl Server {
                 f(a); // it spoke: the port is reachable from there
             }
             logf!(self.log, "relay: accepted websocket from {}", addr(&c));
-            self.serve(&c);
+            self.serve(&c, local);
             return;
         }
         on_link(c);
     }
 
     /// Runs one relay websocket connection to completion.
-    fn serve(&self, c: &ConnRef) {
-        let r = catch_unwind(AssertUnwindSafe(|| self.serve_ws(c)));
+    fn serve(&self, c: &ConnRef, local: bool) {
+        let r = catch_unwind(AssertUnwindSafe(|| self.serve_ws(c, local)));
         c.close(); // connection is finished either way
         if let Err(p) = r {
             std::panic::resume_unwind(p);
         }
     }
 
-    fn serve_ws(&self, c: &ConnRef) {
+    fn serve_ws(&self, c: &ConnRef, local: bool) {
         let auth = |ident: &str| {
             let st = self.st.lock().unwrap();
-            // RelayServer.onClient: the first '@' connection becomes the host.
+            // RelayServer.onClient: the first '@' connection becomes the host;
+            // ours must also be local.
             if ident.starts_with('@') {
-                return (st.host_cid == 0).then(|| self.host_pw.clone());
+                return (local && st.host_cid == 0).then(|| self.host_pw.clone());
             }
             // "No host connected, slave connection refused"
             (st.host_cid != 0).then(|| self.slave_pw.clone())
         };
-        let ws = match wsx::accept(c.clone(), wsx::HANDSHAKE_TIMEOUT, Some(&auth)) {
+        let mut ws = match wsx::accept(c.clone(), wsx::HANDSHAKE_TIMEOUT, Some(&auth)) {
             Ok(ws) => ws,
             Err(e) => return logf!(self.log, "relay: handshake from {} refused: {e}", addr(c)),
         };
@@ -217,6 +344,9 @@ impl Server {
         // is checked again as it is: two host handshakes may both have passed
         // the check above, and the host may have left while a guest's was running.
         let is_host = ws.ident.starts_with('@');
+        if !is_host {
+            ws.max_frame = MAX_GUEST_FRAME;
+        }
         let me = {
             let mut st = self.st.lock().unwrap();
             if is_host == (st.host_cid != 0) {
@@ -530,8 +660,14 @@ mod tests {
         let srv = wrap(srv);
         let done = std::thread::spawn({
             let s = s.clone();
-            move || s.serve(&srv)
+            move || s.serve(&srv, true)
         });
+        let (br, ok) = log_in(&cli, ident, pass);
+        (cli, br, ok, done)
+    }
+
+    /// The game's side of the websocket upgrade; whether the relay took it.
+    fn log_in(cli: &ConnRef, ident: &str, pass: &str) -> (BufReader<Io>, bool) {
         let key = b"0123456789abcdef";
         let x_pass = hex(&sha1(format!("{}{pass}", hex(key)).as_bytes()));
         let req = format!(
@@ -542,13 +678,13 @@ mod tests {
         let mut br = BufReader::new(Io(cli.clone()));
         let mut line = String::new();
         if br.read_line(&mut line).is_err() || !line.contains(" 101 ") {
-            return (cli, br, false, done);
+            return (br, false);
         }
         loop {
             line.clear();
             match br.read_line(&mut line) {
-                Ok(0) | Err(_) => return (cli, br, false, done),
-                Ok(_) if line.trim().is_empty() => return (cli, br, true, done),
+                Ok(0) | Err(_) => return (br, false),
+                Ok(_) if line.trim().is_empty() => return (br, true),
                 Ok(_) => {}
             }
         }
@@ -732,6 +868,204 @@ mod tests {
         }
     }
 
+    /// Serves loopback connections as if they came from `from` (None: as they
+    /// are); returns where to connect.
+    fn listen(s: &Arc<Server>, from: Option<SocketAddr>, tunnels: bool) -> SocketAddr {
+        let ln = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = ln.local_addr().unwrap();
+        let s = s.clone();
+        std::thread::spawn(move || {
+            let on_link: OnLink = Arc::new(|c| c.close());
+            let accept = || ln.accept().map(|(c, a)| (c, from.unwrap_or(a)));
+            s.accept_loop(accept, tunnels, &on_link)
+        });
+        addr
+    }
+
+    fn dial(a: SocketAddr) -> ConnRef {
+        let c = TcpStream::connect(a).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        Arc::new(c)
+    }
+
+    /// Only this PC's game becomes the host, password or not: never a public
+    /// connection, never one out of a punch tunnel. The host may come back
+    /// after a drop, and guests join over either way.
+    #[test]
+    fn host_only_from_this_pc() {
+        let s = quiet();
+        let game = listen(&s, None, false);
+        let public = listen(&s, Some(([45, 154, 88, 66], 5000).into()), false);
+        let tunnels = listen(&s, None, true);
+        let stun: &[&str] = &[];
+        let host_punch = crate::punch::open(0, &tunnels.to_string(), stun, Log::discard()).unwrap();
+        let guest_punch = crate::punch::open(0, "", stun, Log::discard()).unwrap();
+        let to = format!("127.0.0.1:{}", host_punch.local_addr().port());
+        let tunnel: SocketAddr = guest_punch.dial(&to).unwrap().parse().unwrap();
+
+        for _ in 0..2 {
+            for a in [public, tunnel] {
+                let c = dial(a);
+                let (_, ok) = log_in(&c, "@:intruder", &s.host_pw);
+                assert!(!ok, "a remote host was accepted over {a}");
+                assert_eq!(s.st.lock().unwrap().host_cid, 0);
+                c.close();
+            }
+            let host = dial(game);
+            let (mut hbr, ok) = log_in(&host, "@:S1:Host", &s.host_pw);
+            assert!(ok, "our own game was refused");
+            wait_host(&s);
+            let mut guests = Vec::new(); // stay connected
+            for (a, name) in [(public, "direct"), (tunnel, "punched")] {
+                let c = dial(a);
+                let (mut br, ok) = log_in(&c, name, &s.slave_pw);
+                assert!(ok, "the {name} guest was refused");
+                let f = read_frame(&mut hbr).unwrap();
+                let (typ, cid, payload) = parse_to_host(&f).unwrap();
+                assert_eq!(typ, TYPE_CONNECT);
+                assert_eq!(parse_connect(payload).unwrap(), name);
+                write_frame(&host, &pack_from_host(cid, b"welcome"));
+                assert_eq!(read_frame(&mut br).unwrap(), b"welcome");
+                write_frame(&c, b"hello");
+                assert_eq!(
+                    read_frame(&mut hbr).unwrap(),
+                    pack_to_host(TYPE_DATA, cid, b"hello")
+                );
+                guests.push(c);
+            }
+            host.close(); // and back again in the next round
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while s.st.lock().unwrap().host_cid != 0 {
+                assert!(Instant::now() < deadline, "the host is never dropped");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        guest_punch.close();
+        host_punch.close();
+    }
+
+    /// One address cannot take every place, all of them together are bounded,
+    /// our own game always gets in, and a place is free again after a close.
+    #[test]
+    fn remote_connections_are_bounded() {
+        let s = quiet();
+        let from = |n: u8| Some(SocketAddr::from(([45, 154, 88, n], 5000)));
+        let closed = |c: &ConnRef| {
+            c.set_read_timeout(Some(Duration::from_millis(300)))
+                .unwrap();
+            match c.read(&mut [0u8; 1]) {
+                Ok(n) => n == 0,
+                Err(e) => !crate::conn::is_timeout(&e),
+            }
+        };
+        let flood = listen(&s, from(1), false);
+        let mut held: Vec<_> = (0..MAX_PER_IP).map(|_| dial(flood)).collect();
+        assert!(!closed(held.last().unwrap()), "refused within the bound");
+        assert!(
+            closed(&dial(flood)),
+            "one address holds more than its share"
+        );
+
+        let guest = listen(&s, from(2), false);
+        held.push(dial(guest));
+        assert!(!closed(held.last().unwrap()), "another address was refused");
+        for n in 3..=5 {
+            let a = listen(&s, from(n), false);
+            held.extend((0..MAX_PER_IP).map(|_| dial(a)));
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while s.refused.load(Ordering::Relaxed) < 2 {
+            assert!(Instant::now() < deadline, "no bound on all of them");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(s.open().values().sum::<usize>(), MAX_REMOTE);
+
+        let game = listen(&s, None, false);
+        let host = dial(game);
+        assert!(log_in(&host, "@host", &s.host_pw).1, "our game was refused");
+
+        for c in &held {
+            c.close();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !s.open().is_empty() {
+            assert!(Instant::now() < deadline, "places are not given back");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!closed(&dial(flood)), "refused after the others closed");
+    }
+
+    /// A guest's frame the host's game could not take ends that guest only.
+    #[test]
+    fn guest_frames_fit_the_hosts_game() {
+        let s = quiet();
+        let (host, mut hbr, ok, hdone) = handshake(&s, "@host", &s.host_pw);
+        assert!(ok, "host refused");
+        wait_host(&s);
+        let (guest, _, ok, gdone) = handshake(&s, "guest", &s.slave_pw);
+        assert!(ok, "guest refused");
+        assert_eq!(read_frame(&mut hbr).unwrap()[0], TYPE_CONNECT);
+        let big = |n: usize| {
+            let mut f = vec![0x82, 127];
+            f.extend_from_slice(&(n as u64).to_be_bytes());
+            f.resize(f.len() + n, 5);
+            f
+        };
+        guest.write_all(&big(MAX_GUEST_FRAME)).unwrap();
+        assert_eq!(read_frame(&mut hbr).unwrap().len(), 10 << 20);
+        guest.write_all(&big(MAX_GUEST_FRAME + 1)).unwrap();
+        assert_eq!(read_frame(&mut hbr).unwrap()[0], TYPE_DISCONNECT);
+        gdone.join().unwrap();
+        assert_ne!(s.st.lock().unwrap().host_cid, 0, "the host stays");
+        host.close();
+        hdone.join().unwrap();
+    }
+
+    /// Failed accepts, whether a peer that hung up early or a short lack of
+    /// resources, do not end the listener; one that stays broken does, without
+    /// spinning on it.
+    #[test]
+    fn accept_errors_do_not_end_the_listener() {
+        const WSAECONNRESET: i32 = 10054;
+        const WSAENOBUFS: i32 = 10055;
+        const WSAENOTSOCK: i32 = 10038;
+        let ln = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cli = TcpStream::connect(ln.local_addr().unwrap()).unwrap();
+        io::Write::write_all(&mut &cli, b"LINK hello\n").unwrap();
+        let mut errs = vec![WSAECONNRESET; 3 * ACCEPT_TRIES as usize];
+        errs.extend([WSAENOBUFS, WSAENOBUFS]);
+        let mut errs = errs.into_iter();
+        let (mut served, mut broken) = (false, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let on_link: OnLink = Arc::new(move |_| tx.send(()).unwrap());
+        let start = Instant::now();
+        let e = quiet()
+            .accept_loop(
+                || {
+                    if let Some(e) = errs.next() {
+                        return Err(io::Error::from_raw_os_error(e));
+                    }
+                    if !served {
+                        served = true;
+                        return ln.accept();
+                    }
+                    broken += 1;
+                    Err(io::Error::from_raw_os_error(WSAENOTSOCK))
+                },
+                false,
+                &on_link,
+            )
+            .unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(WSAENOTSOCK));
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("the connection after the errors was not served");
+        assert_eq!(broken, ACCEPT_TRIES);
+        assert!(
+            start.elapsed() >= ACCEPT_RETRY * (ACCEPT_TRIES - 1),
+            "spinning"
+        );
+    }
+
     /// A websocket is reported as inbound at once; a proxy-link is not, the link
     /// handler knows first whether it is our own.
     #[test]
@@ -747,7 +1081,7 @@ mod tests {
             let cli = std::net::TcpStream::connect(ln.local_addr().unwrap()).unwrap();
             io::Write::write_all(&mut &cli, first.as_bytes()).unwrap();
             cli.shutdown(std::net::Shutdown::Write).unwrap();
-            s.dispatch(Arc::new(ln.accept().unwrap().0), &|c| c.close());
+            s.dispatch(Arc::new(ln.accept().unwrap().0), true, &|c| c.close());
             assert_eq!(seen.load(Ordering::Relaxed), want, "{first:?}");
         }
     }
@@ -758,7 +1092,7 @@ mod tests {
         let (srv, cli) = pipe();
         cli.write_all(b"LINK hello\n").unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
-        s.dispatch(srv, &|c: ConnRef| {
+        s.dispatch(srv, true, &|c: ConnRef| {
             let mut line = String::new();
             BufReader::new(Io(c)).read_line(&mut line).unwrap();
             tx.send(line).unwrap();

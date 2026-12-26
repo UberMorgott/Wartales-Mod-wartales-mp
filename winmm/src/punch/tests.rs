@@ -280,6 +280,36 @@ fn test_punch_reset_ends_stale_stream() {
     round_trip(&fwd, b"after the reset");
 }
 
+/// One tunnel cannot open streams without end, the others still get theirs,
+/// and nor can it by restarting over and over.
+#[test]
+fn test_streams_are_bounded() {
+    let host = open_s(0, &echo(), &[]);
+    let (greedy, guest) = (open_s(0, "", &[]), open_s(0, "", &[]));
+    let fwd = greedy.dial(&local(&host)).unwrap();
+    let held: Vec<_> = (0..tunnel::MAX_STREAMS + 8)
+        .map(|_| TcpStream::connect(&fwd).unwrap())
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while host.st().streams.len() < tunnel::MAX_STREAMS {
+        assert!(Instant::now() < deadline, "streams within the bound failed");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(500)); // the refused OPENs come again
+    assert_eq!(host.st().streams.len(), tunnel::MAX_STREAMS);
+    round_trip(&guest.dial(&local(&host)).unwrap(), b"the other guest");
+    drop(held);
+
+    let ga: SocketAddr = local(&guest).parse().unwrap();
+    for n in 0..u32::try_from(tunnel::MAX_GONE).unwrap() {
+        host.st().gone.insert((ga, n), Instant::now());
+    }
+    let before = host.st().streams.len();
+    let _c = TcpStream::connect(guest.dial(&local(&host)).unwrap()).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(host.st().streams.len() <= before, "opened past MAX_GONE");
+}
+
 /// Roles swap: the former host dials the former guest, whose tunnel it serves.
 #[test]
 fn test_punch_role_swap() {

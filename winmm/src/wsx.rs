@@ -24,8 +24,14 @@ const OP_CLOSE: u8 = 8;
 const OP_PING: u8 = 9;
 const OP_PONG: u8 = 10;
 
-/// Mirrors WSConnection.MAX_BUFFER_SIZE order of magnitude; guards against a malicious peer.
+/// The most a frame may carry unless the reader sets less (Conn::max_frame).
 pub const MAX_FRAME: usize = 64 << 20;
+
+/// RFC 6455 5.5: the most a control frame may carry.
+const MAX_CONTROL: u64 = 125;
+
+/// Room made for a frame before any of it arrived; more only as it does.
+const FIRST_CHUNK: u64 = 64 << 10;
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -72,6 +78,8 @@ impl Read for Deadline {
 pub struct Conn {
     pub ident: String,
     pub headers: BTreeMap<String, String>,
+    /// The largest frame read takes; MAX_FRAME at first.
+    pub max_frame: usize,
     br: Mutex<BufReader<Deadline>>,
     q: sendq::Queue,    // every write goes through it, so none waits on the peer
     idle_ms: AtomicU64, // see keep_alive; 0 = read waits forever
@@ -140,6 +148,7 @@ pub fn accept(c: ConnRef, timeout: Duration, auth: Option<&Auth<'_>>) -> io::Res
     Ok(Conn {
         ident,
         headers,
+        max_frame: MAX_FRAME,
         br: Mutex::new(br),
         q: sendq::Queue::new(c, SEND_BUDGET),
         idle_ms: AtomicU64::new(0),
@@ -313,16 +322,22 @@ impl Conn {
                 read_full(br, &mut b)?;
                 n = u64::from_be_bytes(b);
             }
-            if n > MAX_FRAME as u64 {
+            if n > self.max_frame as u64 || (op >= OP_CLOSE && n > MAX_CONTROL) {
                 return Err(other("websocket: frame too large"));
             }
             let mut mask = [0u8; 4];
             if masked {
                 read_full(br, &mut mask)?;
             }
-            let mut buf =
-                vec![0u8; usize::try_from(n).map_err(|_| other("websocket: frame too large"))?];
-            read_full(br, &mut buf)?;
+            // The length is only the peer's claim: the buffer grows with what arrives.
+            #[allow(clippy::cast_possible_truncation, reason = "at most FIRST_CHUNK")]
+            let mut buf = Vec::with_capacity(n.min(FIRST_CHUNK) as usize);
+            if br.take(n).read_to_end(&mut buf)? as u64 != n {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF",
+                ));
+            }
             if masked {
                 for (i, b) in buf.iter_mut().enumerate() {
                     *b ^= mask[i & 3];
@@ -508,6 +523,70 @@ mod tests {
             }
         }
         (Arc::new(c), cli, br)
+    }
+
+    /// A pipe end that reports how much room each read was given.
+    struct Greedy(ConnRef, Arc<AtomicU64>);
+
+    impl crate::conn::Conn for Greedy {
+        fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+            self.1.fetch_max(buf.len() as u64, Ordering::Relaxed);
+            self.0.read(buf)
+        }
+        fn write_all(&self, buf: &[u8]) -> io::Result<()> {
+            self.0.write_all(buf)
+        }
+        fn set_read_timeout(&self, d: Option<Duration>) -> io::Result<()> {
+            self.0.set_read_timeout(d)
+        }
+        fn set_write_timeout(&self, d: Option<Duration>) -> io::Result<()> {
+            self.0.set_write_timeout(d)
+        }
+        fn close(&self) {
+            self.0.close();
+        }
+    }
+
+    /// A frame header alone makes no room for the frame it announces; a big
+    /// frame still arrives whole, and the limits hold.
+    #[test]
+    fn frames_grow_with_their_data() {
+        let accepted = |max: usize, sent: &[&[u8]]| {
+            let (srv, cli) = pipe();
+            let room = Arc::new(AtomicU64::new(0));
+            cli.write_all(b"GET / HTTP/1.1\r\nSec-WebSocket-Key: a2V5\r\n\r\n")
+                .unwrap();
+            let srv: ConnRef = Arc::new(Greedy(srv, room.clone()));
+            let mut c = accept(srv, HANDSHAKE_TIMEOUT, None).unwrap();
+            c.max_frame = max;
+            for b in sent {
+                cli.write_all(b).unwrap();
+            }
+            cli.close();
+            (c.read(), room.load(Ordering::Relaxed))
+        };
+        let head = |op: u8, n: usize| {
+            let mut h = vec![0x80 | op, 127];
+            h.extend_from_slice(&(n as u64).to_be_bytes());
+            h
+        };
+        let (r, room) = accepted(MAX_FRAME, &[&head(OP_BINARY, MAX_FRAME), b"few"]);
+        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        assert!(room <= 2 * FIRST_CHUNK, "room for {room} bytes at once");
+
+        let save = vec![7u8; 20 << 20];
+        let (r, _) = accepted(MAX_FRAME, &[&head(OP_BINARY, save.len()), &save]);
+        let (op, got) = r.unwrap();
+        assert_eq!((op, got.len()), (OP_BINARY, save.len()));
+        assert!(got.iter().all(|b| *b == 7));
+
+        let (r, _) = accepted(1000, &[&head(OP_BINARY, 1000), &[1; 1000]]);
+        assert_eq!(r.unwrap().1.len(), 1000);
+        for (op, n) in [(OP_BINARY, 1001), (OP_PING, 126)] {
+            let (r, _) = accepted(1000, &[&head(op, n), &[1; 1001]]);
+            let e = r.unwrap_err().to_string();
+            assert!(e.contains("too large"), "opcode {op}, {n} B: {e}");
+        }
     }
 
     /// The keepalive pings a live peer, which answering keeps alive, and gives

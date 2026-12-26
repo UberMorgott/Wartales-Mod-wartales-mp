@@ -28,6 +28,9 @@ use addr::describe_ip;
 /// How long the UPnP port mapping is requested for; it is refreshed while we run.
 const MAPPING_LEASE: Duration = Duration::from_hours(2);
 
+/// How often a mapping is renewed: a few tries fit into one lease.
+const RENEW_EVERY: Duration = Duration::from_mins(30);
+
 /// How old a resolved endpoint may be before it is resolved again: the WAN
 /// address can change between lobbies (observed alternating on a carrier that
 /// hands out two), and the UPnP gateway may answer one time and not the next.
@@ -67,7 +70,8 @@ struct State {
     done: bool,
     mapped: bool,
     verified_from: Option<IpAddr>,
-    refreshing: bool, // a background resolve runs (cached)
+    refreshing: bool,           // a background resolve runs (cached)
+    failed_at: Option<Instant>, // when the last resolve failed
 }
 
 type Resolver = dyn Fn(&Mapper) -> anyhow::Result<Endpoint> + Send + Sync;
@@ -77,6 +81,7 @@ pub struct Mapper {
     port: u16,
     log: Log,
     max_age: Duration,
+    renew_every: Duration,
     resolver: Box<Resolver>, // Mapper::resolve; tests replace it
     resolving: Mutex<()>,    // one resolve at a time; taken before st
     st: Mutex<State>,
@@ -89,6 +94,7 @@ impl Mapper {
             port,
             log,
             max_age: DEFAULT_MAX_AGE,
+            renew_every: RENEW_EVERY,
             resolver: Box::new(Mapper::resolve),
             resolving: Mutex::default(),
             st: Mutex::default(),
@@ -139,7 +145,9 @@ impl Mapper {
             drop(st);
             return self.endpoint();
         }
-        if self.fresh(&st).is_none() && !st.refreshing {
+        // A failed refresh leaves the endpoint old; it is not tried again at once.
+        let failed = st.failed_at.is_some_and(|t| t.elapsed() < self.max_age);
+        if self.fresh(&st).is_none() && !st.refreshing && !failed {
             let me = self.clone();
             let spawned = std::thread::Builder::new()
                 .name("nat-refresh".into())
@@ -169,6 +177,7 @@ impl Mapper {
         let mut ep = match resolved {
             Ok(ep) => ep,
             Err(e) if st.done => {
+                st.failed_at = Some(Instant::now());
                 logf!(
                     self.log,
                     "nat: re-resolving the public endpoint failed ({e:#}), keeping {}",
@@ -194,6 +203,7 @@ impl Mapper {
         ep.verified = st.verified_from.is_some() && st.done;
         st.ep = ep;
         st.done = true;
+        st.failed_at = None;
         let note = if st.ep.verified {
             ", verified by inbound traffic"
         } else if !st.ep.reachable {
@@ -215,11 +225,8 @@ impl Mapper {
         let mut upnp_ip = None;
         match upnp::discover_igd(Duration::from_secs(3)) {
             Ok(igd) => {
-                if let Err(e) = igd.add_port_mapping(self.port, "wartales-mp", MAPPING_LEASE) {
-                    logf!(self.log, "nat: AddPortMapping failed: {e:#}");
-                } else {
+                if self.map_port(&igd) {
                     self.state().mapped = true;
-                    logf!(self.log, "nat: UPnP mapped TCP {}", self.port);
                 }
                 let ext = igd.external_ip();
                 self.state().igd = Some(igd);
@@ -299,6 +306,51 @@ impl Mapper {
         })
     }
 
+    /// Asks igd for the port mapping; also renews an existing one.
+    fn map_port(&self, igd: &upnp::Igd) -> bool {
+        match igd.add_port_mapping(self.port, "wartales-mp", MAPPING_LEASE) {
+            Ok(lease) => {
+                let term = if lease.is_zero() {
+                    "permanently: the router takes no lease time".into()
+                } else {
+                    format!("for {} s", lease.as_secs())
+                };
+                logf!(self.log, "nat: UPnP mapped TCP {} {term}", self.port);
+                true
+            }
+            Err(e) => {
+                logf!(self.log, "nat: AddPortMapping failed: {e:#}");
+                false
+            }
+        }
+    }
+
+    /// Keeps the port mapping alive for as long as the game runs; never
+    /// returns. Without a mapping (none was made, or close removed it) it idles.
+    pub fn keep_mapped(&self) {
+        loop {
+            std::thread::sleep(self.renew_every);
+            self.renew();
+        }
+    }
+
+    fn renew(&self) {
+        let _one = self
+            .resolving
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(mut igd) = self.mapped_igd() else {
+            return;
+        };
+        igd.refresh_local_ip();
+        if !self.map_port(&igd) {
+            // A restarted router may answer on another URL: discover it again.
+            if let Err(e) = (self.resolver)(self) {
+                logf!(self.log, "nat: renewing the port mapping failed: {e:#}");
+            }
+        }
+    }
+
     /// Removes the UPnP mapping we added, if any.
     pub fn close(&self) {
         // A resolve still running would map the port again.
@@ -306,15 +358,21 @@ impl Mapper {
             .resolving
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let mut st = self.state();
-        if st.mapped {
-            if let Some(igd) = &st.igd {
-                if let Err(e) = igd.delete_port_mapping(self.port) {
-                    logf!(self.log, "nat: DeletePortMapping failed: {e:#}");
-                }
-                st.mapped = false;
-            }
+        // Not under the state lock: the router may take seconds to answer, and
+        // mark_inbound needs it for every new connection.
+        let Some(igd) = self.mapped_igd() else {
+            return;
+        };
+        self.state().mapped = false;
+        if let Err(e) = igd.delete_port_mapping(self.port) {
+            logf!(self.log, "nat: DeletePortMapping failed: {e:#}");
         }
+    }
+
+    /// The gateway that holds our mapping, if any.
+    fn mapped_igd(&self) -> Option<upnp::Igd> {
+        let st = self.state();
+        st.igd.clone().filter(|_| st.mapped)
     }
 }
 
@@ -328,6 +386,132 @@ fn local_ip() -> Option<IpAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A mapper with a mapping on igd; the resolver only counts its calls, so
+    /// nothing ever looks for a real gateway.
+    fn mapped_on(igd: upnp::Igd) -> (Arc<Mapper>, Arc<Mutex<u32>>) {
+        let calls = Arc::new(Mutex::new(0));
+        let n = calls.clone();
+        let m = Mapper {
+            resolver: Box::new(move |_| {
+                *n.lock().unwrap() += 1;
+                bail!("no gateway")
+            }),
+            ..Mapper::new(14250, Log::discard())
+        };
+        {
+            let mut st = m.state();
+            st.igd = Some(igd);
+            st.mapped = true;
+        }
+        (Arc::new(m), calls)
+    }
+
+    /// The mapping is renewed again and again, from our current address, while
+    /// nobody asks for the endpoint; close ends that.
+    #[test]
+    fn mapping_is_renewed_until_close() {
+        let (mut igd, seen) = upnp::tests::router(|_| "HTTP/1.1 200 OK\r\n\r\n".into());
+        igd.move_to([10, 9, 8, 7].into()); // the address of the discovery
+        let (m, resolves) = mapped_on(igd);
+        let mut m = Arc::into_inner(m).unwrap();
+        m.renew_every = Duration::from_millis(50);
+        let m = Arc::new(m);
+        std::thread::spawn({
+            let m = m.clone();
+            move || m.keep_mapped()
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while seen.lock().unwrap().len() < 3 {
+            assert!(Instant::now() < deadline, "the mapping was not renewed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for r in seen.lock().unwrap().iter() {
+            assert!(
+                r.contains("<NewLeaseDuration>7200<")
+                    && r.contains("<NewInternalClient>127.0.0.1<"),
+                "{r}"
+            );
+        }
+        m.close();
+        let n = seen.lock().unwrap().len();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(seen.lock().unwrap().len(), n, "renewed after close");
+        assert_eq!(*resolves.lock().unwrap(), 0, "the known gateway was enough");
+    }
+
+    /// A gateway that no longer answers is discovered again.
+    #[test]
+    fn failed_renewal_discovers_the_gateway() {
+        let (igd, _) = upnp::tests::router(|_| "HTTP/1.1 404 Not Found\r\n\r\n".into());
+        let (m, resolves) = mapped_on(igd);
+        m.renew();
+        assert_eq!(*resolves.lock().unwrap(), 1);
+        assert!(m.state().mapped, "tried again next time");
+    }
+
+    /// A router slow to delete the mapping does not hold up a new connection
+    /// (relay::dispatch reports each one to mark_inbound).
+    #[test]
+    fn close_does_not_block_mark_inbound() {
+        let slow = Duration::from_millis(800);
+        let (igd, seen) = upnp::tests::router(move |_| {
+            std::thread::sleep(slow);
+            "HTTP/1.1 200 OK\r\n\r\n".into()
+        });
+        let (m, _) = mapped_on(igd);
+        let closing = std::thread::spawn({
+            let m = m.clone();
+            move || m.close()
+        });
+        while seen.lock().unwrap().is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let start = Instant::now();
+        m.mark_inbound([8, 8, 8, 8].into());
+        assert!(start.elapsed() < slow / 2, "waited for the router");
+        closing.join().unwrap();
+        assert!(seen.lock().unwrap()[0].contains("DeletePortMapping"));
+        m.close();
+        assert_eq!(seen.lock().unwrap().len(), 1, "removed once");
+    }
+
+    /// While the network is down, asking for the endpoint does not start one
+    /// refresh after another; a caller that waits for a fresh one still tries.
+    #[test]
+    fn failed_refresh_is_not_repeated_at_once() {
+        let calls = Arc::new(Mutex::new(0));
+        let n = calls.clone();
+        let max_age = Duration::from_millis(400);
+        let m = Arc::new(Mapper {
+            max_age,
+            resolver: Box::new(move |_| {
+                *n.lock().unwrap() += 1;
+                bail!("the network is down")
+            }),
+            ..Mapper::new(14250, Log::discard())
+        });
+        {
+            let mut st = m.state();
+            st.done = true;
+            st.ep.addr = "45.154.88.66:14250".into(); // resolved long ago
+        }
+        let ask = || {
+            assert_eq!(m.cached().unwrap().addr, "45.154.88.66:14250");
+            while m.state().refreshing {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        for _ in 0..10 {
+            ask();
+        }
+        assert_eq!(*calls.lock().unwrap(), 1, "one try for all of them");
+        m.endpoint().unwrap();
+        assert_eq!(*calls.lock().unwrap(), 2, "endpoint does not try");
+        std::thread::sleep(max_age);
+        ask();
+        assert_eq!(*calls.lock().unwrap(), 3, "never tried again");
+    }
 
     /// Only a public source verifies the endpoint.
     #[test]
