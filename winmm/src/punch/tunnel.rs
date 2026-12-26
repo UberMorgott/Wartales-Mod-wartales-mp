@@ -30,7 +30,8 @@ const SEND_LIMIT: usize = 1024;
 /// Streams one tunnel may hold, ended ones that linger included: a guest needs
 /// two, and some more while it reconnects.
 pub(super) const MAX_STREAMS: usize = 8;
-const MAX_PEERS_PER_IP: usize = 4;
+// Three guests behind one NAT can all restart with new ports before TIMEOUT.
+const MAX_PEERS_PER_IP: usize = 6;
 const MAX_GONE_PER_IP: usize = 256;
 
 // Reserve room for each live stream's tombstone, including across port changes.
@@ -55,10 +56,11 @@ fn source_limits_leave_space_for_other_addresses() {
     let mut st = State::default();
     let addr = |i: u16| SocketAddr::from(([192, 0, 2, 1], i));
     let other = SocketAddr::from(([192, 0, 2, 2], 1000));
-    for i in 0..4 {
+    for i in 0..6 {
+        assert!(room(&st, addr(i)));
         st.peers.insert(addr(i), Peer::new(None));
     }
-    assert!(!room(&st, addr(5)));
+    assert!(!room(&st, addr(6)));
     assert!(room(&st, addr(1)));
     assert!(room(&st, other));
     for i in 0..256 {
@@ -73,6 +75,19 @@ pub(super) const MAX_GONE: usize = 4096;
 /// The first message of a stream: magic + the opener's socket nonce.
 const OPEN: &[u8; 8] = b"WMPOPEN!";
 const OPEN_LEN: usize = 12;
+// A challenge fits below KCP's 24-byte header: magic + conv + random token.
+pub(super) const CHALLENGE_LEN: usize = 20;
+const ASK: &[u8; 8] = b"WMPASK!!";
+const ANSWER: &[u8; 8] = b"WMPYES!!";
+const CHALLENGE_TTL: Duration = Duration::from_secs(5);
+const MAX_PENDING: usize = 256;
+
+pub(super) struct Challenge {
+    sent: Instant,
+    token: [u8; 8],
+    open: Vec<u8>,
+}
+
 /// "No such stream": magic + conv, the answer to a segment of an unknown or
 /// ended stream.
 const RESET: &[u8; 8] = b"WMPRESET";
@@ -216,13 +231,13 @@ impl Socket {
     pub(super) fn on_kcp(&self, pkt: &[u8], from: SocketAddr) {
         let key = (from, kcp::get_conv(pkt));
         let mut st = self.st();
-        if let Some(p) = st.peers.get_mut(&from) {
-            p.last = Instant::now();
-        }
         if let Some(s) = st.streams.get_mut(&key) {
             let _ = s.kcp.input(pkt);
             let _ = s.kcp.flush(); // ACK at once
             s.last_in = Instant::now();
+            if let Some(p) = st.peers.get_mut(&from) {
+                p.last = Instant::now();
+            }
             drop(st);
             self.cv.notify_all();
             return;
@@ -232,8 +247,55 @@ impl Socket {
         }
         if st.gone.contains_key(&key) || had_state(pkt) {
             self.reset_locked(&mut st, key);
-        } else {
-            self.accept_locked(&mut st, key, pkt);
+        } else if pkt[kcp::KCP_OVERHEAD..].starts_with(OPEN) {
+            self.challenge(&mut st, key, pkt);
+        }
+    }
+
+    // Cache only the first datagram until the return path is proven. A
+    // retransmitted OPEN repeats the challenge if either message was lost.
+    fn challenge(&self, st: &mut State, key: Key, pkt: &[u8]) {
+        if st.pending.len() >= MAX_PENDING && !st.pending.contains_key(&key) {
+            return;
+        }
+        let pending = st.pending.entry(key).or_insert_with(|| {
+            let mut token = [0; 8];
+            crate::rand_bytes(&mut token);
+            Challenge {
+                sent: Instant::now(),
+                token,
+                open: pkt.to_vec(),
+            }
+        });
+        let mut msg = [0; CHALLENGE_LEN];
+        msg[..8].copy_from_slice(ASK);
+        msg[8..12].copy_from_slice(&key.1.to_le_bytes());
+        msg[12..].copy_from_slice(&pending.token);
+        self.send(&msg, key.0);
+    }
+
+    pub(super) fn on_challenge(&self, pkt: &[u8], from: SocketAddr) {
+        let conv = u32::from_le_bytes(pkt[8..12].try_into().expect("4 bytes"));
+        let key = (from, conv);
+        let mut st = self.st();
+        if st.closed {
+            return;
+        }
+        if &pkt[..8] == ASK && st.streams.contains_key(&key) {
+            let mut reply = [0; CHALLENGE_LEN];
+            reply[..8].copy_from_slice(ANSWER);
+            reply[8..].copy_from_slice(&pkt[8..]);
+            self.send(&reply, from);
+        } else if &pkt[..8] == ANSWER
+            && st
+                .pending
+                .get(&key)
+                .is_some_and(|p| p.sent.elapsed() < CHALLENGE_TTL && p.token == pkt[12..])
+        {
+            let pending = st.pending.remove(&key).expect("checked under lock");
+            if !st.streams.contains_key(&key) && !st.gone.contains_key(&key) {
+                self.accept_locked(&mut st, key, &pending.open);
+            }
         }
     }
 
@@ -277,9 +339,6 @@ impl Socket {
     /// most MAX_STREAMS streams.
     fn accept_locked(&self, st: &mut State, key: Key, pkt: &[u8]) {
         let (from, conv) = key;
-        if !room(st, from) {
-            return;
-        }
         let mut k = self.new_kcp(conv, from);
         let mut m = [0u8; OPEN_LEN];
         if k.input(pkt).is_err()
@@ -292,19 +351,20 @@ impl Socket {
         let nonce = u32::from_le_bytes(m[8..].try_into().expect("4 bytes"));
         match st.peers.get(&from).map(|p| p.nonce) {
             None if st.peers.len() >= MAX_GUESTS => return,
-            None => logf!(self.log, "punch: tunnel from {from}"),
             Some(Some(old)) if old != nonce => {
                 // The other end restarted on the same address: its new
                 // streams replace the old tunnel.
                 self.drop_peer_locked(st, from);
-                logf!(self.log, "punch: tunnel from {from}");
             }
-            Some(_) => {}
+            _ => {}
         }
-        st.peers
-            .entry(from)
-            .or_insert_with(|| Peer::new(None))
-            .nonce = Some(nonce);
+        // Account for the previous socket's streams only as tombstones.
+        if !room(st, from) {
+            return;
+        }
+        if st.peers.insert(from, Peer::new(Some(nonce))).is_none() {
+            logf!(self.log, "punch: tunnel from {from}");
+        }
         st.targets.remove(&from); // the tunnel's own keepalives keep the way open now
         if st.streams.keys().filter(|k| k.0 == from).count() >= MAX_STREAMS {
             return;
@@ -467,6 +527,8 @@ impl Socket {
     /// next connection.
     pub(super) fn drop_peer_locked(&self, st: &mut State, a: SocketAddr) {
         st.peers.remove(&a);
+        // An old delayed reply must not replace a restarted socket.
+        st.pending.retain(|(from, _), _| *from != a);
         for k in st
             .streams
             .keys()
@@ -499,8 +561,51 @@ impl Socket {
         for k in done {
             Self::remove_locked(st, k);
         }
+        st.pending
+            .retain(|_, p| now.duration_since(p.sent) < CHALLENGE_TTL);
         st.gone.retain(|_, t| now.duration_since(*t) < GONE_FOR);
         st.resets
             .retain(|_, t| now.duration_since(*t) < RESET_EVERY);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relay_waits_for_the_return_path() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let from = receiver.local_addr().unwrap();
+        let relay = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = crate::punch::open(
+            0,
+            &relay.local_addr().unwrap().to_string(),
+            &[],
+            crate::Log::discard(),
+        )
+        .unwrap();
+        let mut k = host.new_kcp(17, from);
+        let mut msg = [0; OPEN_LEN];
+        msg[..8].copy_from_slice(OPEN);
+        k.send(&msg).unwrap();
+        k.flush().unwrap();
+        let mut buf = [0; 2048];
+        let (n, _) = receiver.recv_from(&mut buf).unwrap();
+        host.on_kcp(&buf[..n], from);
+        assert!(host.st().peers.is_empty());
+        let mut reply = [0; CHALLENGE_LEN];
+        assert_eq!(receiver.recv_from(&mut reply).unwrap().0, CHALLENGE_LEN);
+        reply[..8].copy_from_slice(ANSWER);
+        reply[12] ^= 1;
+        host.on_challenge(&reply, from);
+        assert!(host.st().streams.is_empty());
+        reply[12] ^= 1;
+        host.on_challenge(&reply, from);
+        assert!(host.st().streams.contains_key(&(from, 17)));
+        host.close();
     }
 }

@@ -11,7 +11,7 @@
 //! steam     [flags:1 bit7=1][account:4 BE][key:4 BE]                       9 bytes -> 15 + 1 = 16 symbols
 //! combined  [flags:1 bit7=1 bit6=1][ipv4:4][port:2][account:4 BE][key:4 BE] 15 bytes -> 24 + 1 = 25 symbols
 //! punch     [flags:1 = 0][ipv4:4][tcp port:2][udp port:2]                    9 bytes -> 15 + 1 = 16 symbols
-//! private   [0x20][ipv4:4][tcp port:2][udp port or zero:2][lobby tag:6]     15 bytes -> 24 + 1 = 25 symbols
+//! manual    [0x20][ipv4:4][tcp port:2][udp port or zero:2][host tag:6]     15 bytes -> 24 + 1 = 25 symbols
 //! reply     [flags:1 bit7=0 bit6=1][ipv4:4][udp port:2]                     7 bytes -> 12 + 1 = 13 symbols
 //! ```
 //!
@@ -157,11 +157,9 @@ pub struct Code {
     pub reply: Option<Endpoint>,
 }
 
-/// Private lobbies require a per-lobby tag as well as route discovery.
-/// The master matches the entire normalized code, including the tag.
-pub(crate) fn protect_direct(short: String, tag: Option<[u8; 6]>) -> Result<String> {
-    let Some(tag) = tag else { return Ok(short) };
-    let c = decode_any(&short)?;
+/// The host matches the complete normalized code, including its random tag.
+pub(crate) fn protect_direct(short: &str, tag: [u8; 6]) -> Result<String> {
+    let c = decode_any(short)?;
     let Some(e) = c.endpoint else {
         bail!("Missing direct address")
     };

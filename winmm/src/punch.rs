@@ -17,7 +17,8 @@
 //! 10 s and closed after 60 s without a datagram from it. A stream is a KCP
 //! conversation (message mode, random conv): its first message is OPEN (magic +
 //! the opener's socket nonce, so a peer that restarted on the same address
-//! replaces its old streams), an empty message is FIN. A segment of a stream
+//! replaces its old streams). The host challenges the opener and waits for
+//! the echo before dialing the relay. An empty message is FIN. A segment of a stream
 //! the receiver no longer has (ended, timed out, restarted) is answered by a
 //! reset (WMPRESET + conv) that ends the sender's side at once, so its TCP side
 //! closes and the game reconnects without waiting out TIMEOUT. One owner thread reads
@@ -99,6 +100,7 @@ struct State {
     heard: HashMap<SocketAddr, Instant>, // last punch or pong from an address
     peers: HashMap<SocketAddr, tunnel::Peer>, // tunnels, both roles
     streams: HashMap<tunnel::Key, tunnel::Stream>,
+    pending: HashMap<tunnel::Key, tunnel::Challenge>,
     gone: HashMap<tunnel::Key, Instant>, // ended streams: their late packets open nothing
     resets: HashMap<tunnel::Key, Instant>, // last reset sent per stream (rate limit)
     fwds: HashMap<SocketAddr, SocketAddr>, // guest role: loopback forwarders by host address
@@ -228,6 +230,7 @@ impl Socket {
             for a in st.peers.keys().copied().collect::<Vec<_>>() {
                 self.drop_peer_locked(&mut st, a);
             }
+            st.pending.clear();
             st.stun.clear(); // wakes the STUN askers
             (
                 std::mem::take(&mut st.fwds),
@@ -275,6 +278,8 @@ impl Socket {
                     self.hear(from);
                 } else if lan::is_query(pkt) {
                     self.on_lan_query(pkt, from);
+                } else if pkt.len() == tunnel::CHALLENGE_LEN {
+                    self.on_challenge(pkt, from);
                 } else if tunnel::is_kcp(pkt) {
                     self.on_kcp(pkt, from);
                 } else if let Some(conv) = tunnel::reset_conv(pkt) {

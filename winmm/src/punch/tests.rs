@@ -167,6 +167,19 @@ fn test_punch_tunnel_end_to_end() {
     );
 }
 
+// The first three NAT mappings still occupy slots when all three guests reopen.
+#[test]
+fn three_guests_can_restart_behind_one_nat() {
+    let host = open_s(0, &echo(), &[]);
+    let guests: Vec<_> = (0..6).map(|_| open_s(0, "", &[])).collect();
+    for guest in &guests {
+        let fwd = guest.dial(&local(&host)).unwrap();
+        round_trip(&fwd, b"link");
+        round_trip(&fwd, b"game");
+    }
+    assert_eq!(host.st().peers.len(), 6);
+}
+
 /// Guest-first: a host that lets the punch through answers it, no reply code.
 #[test]
 fn test_punch_guest_first() {

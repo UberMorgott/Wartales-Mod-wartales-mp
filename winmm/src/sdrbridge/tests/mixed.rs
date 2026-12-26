@@ -91,7 +91,8 @@ fn mixed_relay_full_sync() {
     assert!(ok);
     wait_host(&relay);
 
-    let hp = punch::open(0, &tunnels.to_string(), &[], Log::discard()).unwrap();
+    let dest = crate::relay::tests::listen_tunnel(&relay, crate::relay::Source::Punch);
+    let hp = punch::open(0, &dest.to_string(), &[], Log::discard()).unwrap();
     let gp = punch::open(0, "", &[], Log::discard()).unwrap();
     let punched = gp
         .dial(&format!("127.0.0.1:{}", hp.local_addr().port()))

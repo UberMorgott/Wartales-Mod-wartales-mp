@@ -389,7 +389,7 @@ impl Server {
                 if is_lobby_info(&v) {
                     Ok(v)
                 } else {
-                    Err(anyhow!("the host does not know this join code"))
+                    Err(anyhow!(link::UPDATE))
                 }
             });
         match r {
@@ -399,7 +399,8 @@ impl Server {
                 // host, or one that answered "no such lobby".
                 logf!(
                     log,
-                    "master: route {what} answered the probe with an error, dropping it: {e:#}"
+                    "master: route {what} answered the probe with an error, dropping it: {}",
+                    code::mask(&format!("{e:#}"))
                 );
                 self.drop_link(&cl);
                 Err(format!("{what}: {e:#}"))
