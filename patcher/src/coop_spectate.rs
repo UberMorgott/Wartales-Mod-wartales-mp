@@ -1335,14 +1335,16 @@ fn add_tut(code: &mut Bytecode, p: &Plan, spect: RefFun) -> Result<RefFun> {
 
 /// `spectQuiet(act) -> Bool`, at _cancel__impl entry: true on a spectator (the
 /// end then skips lockCamera / padCursor.locked = false: it never set them);
-/// a spectator now busy with its own minigame or lock (mode.lockCamera,
+/// a spectator now busy with its own minigame or lock (padCursor.locked,
 /// me.lockedWith) also loses `cameraSave`, so the end leaves its camera alone.
+/// Not mode.lockCamera: the watched view itself sets it (doSetCamera).
 fn add_quiet(code: &mut Bytecode, p: &Plan, spect: RefFun) -> Result<RefFun> {
     let mut r = Regs(vec![p.act_t]);
-    let (b, gm, md, pm, lw, cs) = (
+    let (b, gm, gui, pad, pm, lw, cs) = (
         r.r(p.bool_),
         r.r(p.game_t),
-        r.r(p.mode_t),
+        r.r(p.gui_t),
+        r.r(p.pad_t),
         r.r(p.player_t),
         r.r(p.p_locked.1),
         r.r(p.cam_t),
@@ -1361,15 +1363,33 @@ fn add_quiet(code: &mut Bytecode, p: &Plan, spect: RefFun) -> Result<RefFun> {
     });
     a.jmp(Opcode::JNull { reg: gm, offset: 0 }, "yes");
     a.op(Opcode::Field {
-        dst: md,
+        dst: gui,
         obj: gm,
-        field: p.g_mode,
+        field: p.g_gui,
     });
-    a.jmp(Opcode::JNull { reg: md, offset: 0 }, "lw");
+    a.jmp(
+        Opcode::JNull {
+            reg: gui,
+            offset: 0,
+        },
+        "lw",
+    );
+    a.op(Opcode::Field {
+        dst: pad,
+        obj: gui,
+        field: p.gui_pad,
+    });
+    a.jmp(
+        Opcode::JNull {
+            reg: pad,
+            offset: 0,
+        },
+        "lw",
+    );
     a.op(Opcode::Field {
         dst: b,
-        obj: md,
-        field: p.m_lock,
+        obj: pad,
+        field: p.pad_locked,
     });
     a.jmp(Opcode::JTrue { cond: b, offset: 0 }, "busy");
     a.label("lw");
@@ -3357,6 +3377,105 @@ mod tests {
         s.run(end, vec![w.act.clone()]);
         assert_eq!(flags(&s), (V::I(1), V::I(3)));
         assert!(s.c.log.is_empty());
+    }
+
+    /// The patched `_cancel__impl` (every machine's end of a watched LockPick /
+    /// puzzle) run whole: an idle watcher gets its own camera back; one busy with
+    /// its own minigame or lock keeps the camera (and lock) it has.
+    #[test]
+    fn watched_camera_is_restored_at_the_end() {
+        for path in [HLBOOT, r"D:\Steam\steamapps\common\Wartales\sdlboot.dat"] {
+            if let Ok(image) = std::fs::read(path) {
+                check_cancel(&image);
+            }
+        }
+    }
+
+    fn check_cancel(image: &[u8]) {
+        let orig = read(image);
+        let p = plan(&orig).unwrap();
+        let mut code = read(image);
+        patch_coop_spectate(&mut code);
+        let cancel = code.functions[p.cancel_fi].findex;
+        check_flow(&code.functions[p.cancel_fi]);
+        let quiet = &code.functions[orig.functions.len() + 9];
+        check_flow(quiet);
+        check_types(&code, quiet, 0..quiet.ops.len());
+        let of = |t: &str, n: &str| field(&code, obj_type(&code, t).unwrap(), n).unwrap();
+        let (s3d, camera) = (of("GameMode", "s3d").0, of("h3d.scene.Scene", "camera").0);
+        let (pos, target) = (of("h3d.Camera", "pos").0, of("h3d.Camera", "target").0);
+        let fov = of("h3d.Camera", "fovY").0;
+        let vf = |n| field_of_virtual(&code, p.cam_t, n).unwrap().0;
+
+        for (pad_locked, locked_with, restored) in [
+            (false, false, true),
+            (true, false, false),
+            (false, true, false),
+        ] {
+            let mut s = Sim::new(
+                &code,
+                0,
+                |c: &mut Core, f: RefFun, a: &[V]| {
+                    if f == p.str_cmp {
+                        return Some(V::I(i32::from(a[0] != a[1])));
+                    }
+                    match fname(&code, f) {
+                        "clearUnitView" | "setLock" | "forceRemove" | "remove" | "sfx" => {
+                            c.log.push(("vanilla", vec![]));
+                            Some(V::Null)
+                        }
+                        "downcast" => Some(a[1].clone()),
+                        "__add__" => Some(V::S(String::new())),
+                        _ => None,
+                    }
+                },
+                // PlaceView.doSetCamera(null): the view's lock goes
+                |c: &mut Core, pi: usize, a: &[V]| {
+                    assert_eq!(pi, p.cam_pi.0);
+                    c.set(&a[0], p.m_lock, V::B(false));
+                    V::Null
+                },
+            );
+            let w = world(&mut s, &p);
+            let c = &mut s.c;
+            let vec3 = |c: &mut Core, x: f64| {
+                c.obj(&[
+                    (of("h3d.VectorImpl", "x").0, V::F(x)),
+                    (of("h3d.VectorImpl", "y").0, V::F(x)),
+                    (of("h3d.VectorImpl", "z").0, V::F(x)),
+                ])
+            };
+            // the watched view: at the lock (9), fov 20; before it: 1, fov 50
+            let (cp, ct) = (vec3(c, 9.0), vec3(c, 9.0));
+            let cam = c.obj(&[(pos, cp.clone()), (target, ct), (fov, V::F(20.0))]);
+            let scene = c.obj(&[(camera, cam.clone())]);
+            c.set(&w.mode, s3d, scene);
+            c.set(&w.mode, p.m_lock, V::B(true)); // doSetCamera(activity camera)
+            let (sp, st) = (vec3(c, 1.0), vec3(c, 1.0));
+            let save = c.obj(&[
+                (vf("pos"), sp),
+                (vf("target"), st),
+                (vf("fov"), V::F(50.0)),
+                (vf("zNear"), V::F(1.0)),
+                (vf("zFar"), V::F(100.0)),
+            ]);
+            c.set(&w.act, p.a_cam, save);
+            c.set(&w.pad, p.pad_locked, V::B(pad_locked));
+            if locked_with {
+                let npc = c.obj(&[]);
+                c.set(&w.me, p.p_locked.0, npc);
+            }
+            s.run(cancel, vec![w.act.clone()]);
+            assert_eq!(s.c.get(&w.pad, p.pad_locked), V::B(pad_locked));
+            assert_eq!(s.c.get(&w.mode, p.m_lock), V::B(false));
+            let x = s.c.get(&cp, of("h3d.VectorImpl", "x").0);
+            let want = if restored { (1.0, 50.0) } else { (9.0, 20.0) };
+            assert_eq!(
+                (x, s.c.get(&cam, fov)),
+                (V::F(want.0), V::F(want.1)),
+                "pad locked {pad_locked}, lockedWith {locked_with}"
+            );
+        }
     }
 
     /// Window, tutorial, help icon and end fade on a spectator and on the player.
