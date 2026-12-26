@@ -25,8 +25,9 @@ editing existing functions. The wrapper restores appended pools on failure and
 logs the reason without rejecting the core image.
 
 **Save listing** (`save_list`). The listing decoder omits decompression and
-signature verification. Selecting a save still runs the full vanilla reader
-before the corruption check. A second, independently validated pass opens
+signature verification. Loading a save, choosing Continue and converting
+a solo save to co-op all run the full corruption check. Conversion checks
+before changing the header. A second, independently validated pass opens
 the same storage location through `Storage.readInput`. It reads the WTA5
 header (1–65536 bytes), checks chunk lengths against EOF, and skips the
 signature and payload. It closes the stream on success, short reads and
@@ -670,14 +671,17 @@ captured and the guests waiting forever. The dropped fade is now queued: the
 running fade's onEnd is wrapped to run first, then start the new fade with the
 same arguments. Skipped (logged) on mismatch.
 
-**Start transport** (`src/start_transport.rs`): lobby members are named by
-their games' own ids on both transports (`winmm/src/master/lobby.rs` `id_of`), so
-`Lobby.isSteamOnly` says nothing about how the guests joined. Its test at the
-top of `setupPlatform` becomes a `JAlways`: the host always asks
-`instance/get`, and our master answers from the guests' links (relay, the
-host's Steam id, or a reason). The answer callback gets a Steam case
-(`p(serverID, null)`, the vanilla Steam path) and an Unknown case (the reason
-shown, then the vanilla failure). Skipped (logged) on mismatch.
+**Start transport** (`src/start_transport.rs`). A Steam ID can belong to a
+guest who joined by code. The pass changes the `Lobby.isSteamOnly` branch
+in `setupPlatform` to a `JAlways` so the host always requests `instance/get`.
+The local master checks the guest links at start (`winmm/src/master.rs`).
+With a Steam host and only SDR guests it returns the host's Steam ID.
+With no guests, direct guests or a mixed group it returns the host's relay.
+In a mixed game, SDR guests tunnel to that relay on channel 101. A game
+already running on Steam cannot accept a non-Steam guest. For an inherited
+lobby, `inherited_start` uses Steam when possible or asks for a new lobby.
+The patched callback handles Steam with `p(serverID, null)` and displays
+a refusal reason before taking the vanilla failure path.
 
 **Style guard** (`src/style_guard.rs`): domkit's `Properties.applyStyle` saves
 the static `APPLY_LOOPS`, counts style passes in it and restores it at the end;
@@ -708,10 +712,12 @@ host right away (same guards as Pause, plus `!get_isLocalP2P()`), and
 `getServerID` admits an unknown user while `state.players.length` is below the
 lobby's `maxPlayers` (4, read from `createLobby`); a full party is still
 refused. Log: `mp: drop-in: new player admitted <uid>`. That gate answers in the
-lobby, so two users can be admitted for one seat: the host's Join handler counts
-the players again (without the listed `playersRemoved`) right before it creates
-one. A refused guest gets the `Join` message back, is stopped, and leaves to the
-title with the lobby-full text; a user who already has a player always gets in.
+lobby, so the host checks the active player count again just before creating
+or binding a player. A removed player cannot reclaim a seat someone else
+has taken. An active player can reconnect even at 4/4. A refused guest
+gets the `Join` message back and returns to the title with the lobby-full text.
+A completed join clears the returning ID from `playersRemoved` so the next
+host reload preserves that player's units and items.
 Log: `mp: drop-in: party full, refused <uid>` (host), `mp: drop-in: the host's
 party is full, leaving` (guest). The newcomer owns no
 units until someone gives them some: in camp, unit sheet, Stats tab,
