@@ -310,7 +310,7 @@ fn run() {
     let ms = master::Server::new(opts);
     if let Some(ps) = &ps {
         let ms = Arc::downgrade(&ms);
-        ps.set_lan(move |q| ms.upgrade()?.lan_answer(q));
+        ps.set_lan(move |q, ip| ms.upgrade()?.lan_answer(q, ip));
     }
     {
         let ms = ms.clone();

@@ -674,10 +674,10 @@ $script:Cases = [ordered]@{
             [void](Invoke-Cmd 'A' 'codeclick')
             $copy = (Get-Dump 'A').codeCopy
             Assert-True ($copy -ceq $code) 'host click copied just the lobby code'
-            Assert-True ($code.Length -eq 25) 'lobby'
-            $padded = "  `r`n" + ($copy -replace '(.{5})', '$1- ') + "`n  "
+            Assert-True ($code.Length -eq 15 -and $code.StartsWith('C')) '15-symbol code for the custom harness port'
+            $padded = "  `r`n" + ($copy -replace '(.{2})', '$1- ') + "`n  "
             [void](Invoke-Cmd 'B' "codepaste $padded")
-            Assert-True ((Get-Dump 'B').codeInput -ceq $code) 'paste kept all 25 symbols without separators'
+            Assert-True ((Get-Dump 'B').codeInput -ceq $code) 'paste kept the full code without separators'
             [void](Invoke-Cmd 'B' 'codesubmit')
             Wait-Inst 'B' '$s.lobby -and $s.lobby.code' 60
             Assert-True ((Get-Dump 'B').lobby.code -ceq $code) 'guest joined the lobby with the pasted code'
@@ -767,6 +767,7 @@ $script:Cases = [ordered]@{
             Seed-Save $Save
             With-Env @{ WARTALES_MP_TEST_PUNCH = '1' } {
                 $code = Start-CoopSession $Save
+                Assert-True ($code.Length -eq 20 -and $code.StartsWith('P')) '20-symbol punch code'
                 $bLog = (Get-LogLines 'B' 'wartales-mp.log') -join "`n"
                 Assert-True ($bLog -match 'direct route disabled \(WARTALES_MP_TEST_PUNCH\)|direct TCP route disabled') 'direct TCP route disabled'
                 Assert-True ($bLog -match 'master: route punch .+ WORKS') 'B joined via punch route'

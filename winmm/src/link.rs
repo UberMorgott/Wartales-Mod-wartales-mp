@@ -136,6 +136,7 @@ fn err_text(args: Option<&RawValue>) -> String {
 
 /// A guest as seen by the host's master.
 pub struct Peer {
+    pub(crate) ip: Option<std::net::IpAddr>,
     user: User,
     out: Queue,
     sdr: bool,
@@ -287,6 +288,7 @@ fn serve_link(
         u.steam.clear();
     }
     let peer = Arc::new(Peer {
+        ip: c.peer_addr().map(|a| a.ip()),
         user: u,
         out: out.clone(),
         sdr,
