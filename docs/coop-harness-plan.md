@@ -10,7 +10,7 @@ The test seam is compiled **only** when the `harness` Cargo feature is enabled (
   - `winmm/src/net.rs`: mutex `Local\wartales-mp-running-N`, loopback master `127.0.0.N:60442`, relay port `1425N` (direct transport on loopback, no UPnP/STUN, no Steam lobby publication).
   - `patcher/src/master_config.rs`: points instance `N` at `127.0.0.N`.
   - `patcher/src/lib.rs` (`disable_steam_lobbies`): strips `steam.create_lobby`, `lobby_invite_friends`, and `lobby_invite_user` in both `harness` and `profiler` builds.
-  - `patcher/src/harness.rs`: assigns distinct `X<N>...` player IDs when both instances share one Steam account (`SteamAppId=1527950`, `SteamGameId=1527950`), forces windowed mode on frame 1 (unless `WARTALES_MP_BENCH=1`), and polls `%LOCALAPPDATA%\wartales-mp\harness\cmd.txt` every 6th frame from `hxd.App.mainLoop`.
+  - `patcher/src/harness.rs`: assigns distinct `X<N>...` player IDs when both instances share one Steam account (`SteamAppId=1527950`, `SteamGameId=1527950`), forces windowed mode and zero volume on frame 1 (unless `WARTALES_MP_BENCH=1`), and polls `%LOCALAPPDATA%\wartales-mp\harness\cmd.txt` every 6th frame from `hxd.App.mainLoop`.
 - **Hardlinked game copies (`tools/harness/setup.ps1`):**
   - Creates `D:\WartalesTest\{A,B}` via NTFS hardlinks to the read-only game files (same volume, zero extra GB) plus private copies of writable state (`save\`, `prefs.sav`, `console.json`, `cache\`, and test `winmm.dll`). The real Steam folder is never modified.
   - Each run isolates `LOCALAPPDATA` under `D:\WartalesTest\runs\<stamp>\{A,B}` for separate `shim.log`, `wartales-mp.log`, patched `hlboot.dat`/`sdlboot.dat` copies, and harness files.
@@ -46,11 +46,11 @@ Commands write `<seq> <verb> [arg]` and receive `<seq> <result>` (`ok`, `dispatc
 
 | Category | Verbs |
 | --- | --- |
-| **State & capture** | `dump` (full JSON state: `lobby`, `mode`, `place`, `pos`, `battle`, `army`, `inv`, `chestItems`, `loot`, `gwins`, `mwins`, `meLock`, `locked`, `hudbar`, `invc`, `chestc`), `snap <name>`, `camtrace <n>`, `ud <key> [val]` |
+| **State & capture** | `dump` (full JSON state: `lobby`, `mode`, `place`, `pos`, `battle`, `army`, `inv`, `chestItems`, `loot`, `gwins`, `mwins`, `meLock`, `locked`, `hudbar`, `invc`, `chestc`, `upg`, `gev`, `bkids`), `snap <name>`, `camtrace <n>`, `ud <key> [val]` |
 | **Lobby & session** | `host [saveName]`, `solo <saveFile>`, `newgame`, `intro`, `slot`, `join <code>\|auto`, `start`, `welcome`, `backup <n>`, `give <n>`, `savelist`, `listdigest` |
 | **Navigation & world** | `enter <placeId>` (use this instead of `console enter` so sub-places keep parent/region), `leave`, `camp`, `walk <x> <y>`, `act <sub>\|?`, `inspect <sub>` |
-| **Battle & units** | `endturn`, `learn <i> <skillId>`, `equip <i> <slot> <kind>`, `job <traitId>`, `sheet [i]`, `tree [y]`, `skills <y>` |
-| **Activities & UI** | `play <Activity> <sub>`, `choose`, `tutorial`, `pick <k>`, `talk`, `craft`, `confirm`, `forgehit <k>`, `song`, `lpstop`, `inv`, `paths`, `put <idx> <n>`, `take <idx> <n>` |
+| **Battle & units** | `endturn`, `learn <i> <skillId>`, `equip <i> <slot> <kind>`, `job <traitId>`, `sheet [i]`, `tree [y]`, `skills <y>`, `ping <x> <y>`, `pingu <k>` |
+| **Activities & UI** | `play <Activity> <sub>`, `choose`, `tutorial`, `pick <k>`, `talk`, `craft`, `confirm`, `forgehit <k>`, `song`, `lpstop`, `inv`, `paths`, `put <idx> <n>`, `take <idx> <n>`, `upsel <k>`, `upgo`, `upclose` |
 | **Debug console** | `console <line>` — temporarily sets `PREFS.admin = true`, runs `Console.runCommand`, and restores prefs (use only to set up fixtures; exercise the feature under test through real UI/RPC paths). |
 
 Useful console commands for fixture setup: `console battle`, `console battle b RatInvasion`, `console killFoes`, `console win`, `console quit`, `console goto <placeId>`, `console item <Item> <n>`, `console save`, `console confession <id>`.
