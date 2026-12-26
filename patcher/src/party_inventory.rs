@@ -1544,6 +1544,15 @@ fn add_party_prepare(code: &mut Bytecode, t: &T, m: &Consume, l: &Cells) -> Resu
     a.op(Opcode::Incr { dst: r.j });
     a.jmp(Opcode::JAlways { offset: 0 }, "cl");
     a.label("cdone");
+    // omit count: 0: vanilla useList (no chest/boat) fails _useList -> hasItem after foreign spend
+    a.jmp(
+        Opcode::JSGte {
+            a: r.zero,
+            b: r.have,
+            offset: 0,
+        },
+        "n2",
+    );
     a.op(Opcode::New { dst: r.e });
     a.op(Opcode::SetField {
         obj: r.e,
@@ -3043,7 +3052,7 @@ mod tests {
         }
 
         /// A cost of `need` cures paid by the host: the part asked from vanilla (None:
-        /// the list is untouched) and what was used from whom.
+        /// the list is untouched; Some(0): entry omitted) and what was used from whom.
         fn pay(&mut self, need: i32, quality: V) -> (Option<i32>, Vec<(usize, i32)>) {
             let (m, c) = (self.m, &mut self.sim.c);
             let entry = c.obj(&[
@@ -3057,8 +3066,16 @@ mod tests {
             let out = self.sim.run(prep, vec![self.invs[0].clone(), cost.clone()]);
             let c = &mut self.sim.c;
             let left = (out != cost).then(|| {
-                let e = c.key_get(&c.get(&out, m.arr_raw.0), "i0");
-                int(c.get(&e, m.entry_count))
+                let n = int(c.get(&out, m.arr_len));
+                if n == 0 {
+                    0
+                } else {
+                    assert_eq!(n, 1);
+                    let e = c.key_get(&c.get(&out, m.arr_raw.0), "i0");
+                    let cnt = int(c.get(&e, m.entry_count));
+                    assert!(cnt > 0, "partyPrepare emitted count {cnt}");
+                    cnt
+                }
             });
             let used = c.take("use").into_iter().map(|a| {
                 let who = self.invs.iter().position(|i| *i == a[0]);
@@ -3177,6 +3194,96 @@ mod tests {
                 (Some(0), vec![(2, 1)])
             );
             assert_eq!(pay(&[(true, 0), (false, 5), (true, 1)], 2), (None, vec![]));
+        });
+    }
+
+    /// Entries paid entirely by other players (`have == 0`) are omitted from the list
+    /// passed to vanilla (avoiding `count: 0` failing `_useList -> hasItem` when
+    /// `chest == null && boat == null`), while own/partial costs keep their entries.
+    #[test]
+    fn party_prepare_omits_zero_count_entries() {
+        patched_parties(|code, n, m, l| {
+            let prep = call_target(&code.functions[m.use_list_fi].ops[1])
+                .expect("partyPrepare call")
+                .0;
+            let run = |p: &mut Party<'_>, entries: &[(&str, i32, V)]| {
+                let items: Vec<V> = entries
+                    .iter()
+                    .map(|(item, cnt, q)| {
+                        p.sim.c.obj(&[
+                            (m.entry_item, V::S((*item).into())),
+                            (m.entry_count, V::I(*cnt)),
+                            (m.entry_quality, q.clone()),
+                        ])
+                    })
+                    .collect();
+                let cost = p.sim.c.arr(m.arr_len, m.arr_raw.0, items);
+                let out = p.sim.run(prep, vec![p.invs[0].clone(), cost.clone()]);
+                let untouched = out == cost;
+                let len = int(p.sim.c.get(&out, m.arr_len));
+                let raw = p.sim.c.get(&out, m.arr_raw.0);
+                let left: Vec<(V, i32)> = (0..len)
+                    .map(|i| {
+                        let e = p.sim.c.key_get(&raw, &format!("i{i}"));
+                        (
+                            p.sim.c.get(&e, m.entry_item),
+                            int(p.sim.c.get(&e, m.entry_count)),
+                        )
+                    })
+                    .collect();
+                let used: Vec<(usize, i32)> = p
+                    .sim
+                    .c
+                    .take("use")
+                    .into_iter()
+                    .map(|a| {
+                        let who = p.invs.iter().position(|i| *i == a[0]).unwrap();
+                        (who, int(a[3].clone()))
+                    })
+                    .collect();
+                (untouched, left, used)
+            };
+
+            // fully paid by another player (have == 0, chest == null, boat == null):
+            // omitted from `out` (old code emitted `{Cure, 0}`, len 1)
+            let mut p = Party::new(code, n, m, l, &[(true, &[]), (true, &[(0, 2)])]);
+            let (untouched, left, used) = run(&mut p, &[("Cure", 2, V::Null)]);
+            assert!(!untouched);
+            assert!(left.is_empty());
+            assert_eq!(used, [(1, 2)]);
+            assert_eq!(p.cells(1), []);
+
+            // mixed list: foreign-paid entry omitted, untouched entry kept
+            let mut p = Party::new(code, n, m, l, &[(true, &[]), (true, &[(0, 1)])]);
+            let (untouched, left, used) =
+                run(&mut p, &[("Cure", 1, V::Null), ("Light", 1, V::Null)]);
+            assert!(!untouched);
+            assert_eq!(left, [(V::S("Light".into()), 1)]);
+            assert_eq!(used, [(1, 1)]);
+
+            // partial own + foreign: positive remainder kept for vanilla
+            let mut p = Party::new(code, n, m, l, &[(true, &[(0, 1)]), (true, &[(0, 2)])]);
+            let (untouched, left, used) = run(&mut p, &[("Cure", 3, V::Null)]);
+            assert!(!untouched);
+            assert_eq!(left, [(V::S("Cure".into()), 1)]);
+            assert_eq!(used, [(1, 2)]);
+            assert_eq!(p.cells(1), []);
+
+            // solo / own items sufficient: original list returned untouched
+            let mut p = Party::new(code, n, m, l, &[(true, &[(0, 3)])]);
+            let (untouched, left, used) = run(&mut p, &[("Cure", 2, V::Null)]);
+            assert!(untouched);
+            assert_eq!(left, [(V::S("Cure".into()), 2)]);
+            assert!(used.is_empty());
+            assert_eq!(p.cells(0), [(0, 3)]);
+
+            // co-op with own items sufficient: untouched, other player not charged
+            let mut p = Party::new(code, n, m, l, &[(true, &[(0, 2)]), (true, &[(0, 2)])]);
+            let (untouched, left, used) = run(&mut p, &[("Cure", 2, V::Null)]);
+            assert!(untouched);
+            assert_eq!(left, [(V::S("Cure".into()), 2)]);
+            assert!(used.is_empty());
+            assert_eq!(p.cells(1), [(0, 2)]);
         });
     }
     /// Patches a copy of the installed game (skipped when absent): useList only gains
