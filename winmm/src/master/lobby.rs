@@ -249,6 +249,7 @@ impl Server {
                         .map(|r| from_raw(r.as_deref()));
                     if let (Ok(v), "lobby/join") = (&r, cmd) {
                         self.log_host_transport(v);
+                        self.state().joined = text(v, "id");
                     }
                     return r.map(Some);
                 }

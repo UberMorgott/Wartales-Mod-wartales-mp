@@ -186,6 +186,7 @@ type Out = anyhow::Result<Option<Value>>;
 struct State {
     local: Option<Arc<Session>>,       // the local game's connection
     client: Option<Arc<link::Client>>, // set once we joined a remote lobby as a guest
+    joined: String,                    // the lobby our game joined last over client
     conns: HashMap<u64, ConnRef>,      // the game's sockets, closed by close
     next_conn: u64,
     ln: Option<SocketAddr>, // the listener, woken by close
@@ -813,19 +814,10 @@ impl Server {
         if p.remote() {
             return Err(anyhow!("Only the host can start the game"));
         }
-        if self.uplink().is_some() {
-            // The host left its lobby to this guest. Not a platform id, so the
-            // game shows the text (start_answer).
-            logf!(
-                self.opt.log,
-                "master: game start REFUSED: the lobby is on another player's PC"
-            );
-            return Ok(Some(json!({"serverID":
-                "Игра не может начаться: хост вышел из лобби. Создай своё лобби и пригласи игроков заново. / \
-                 The game cannot start: the host left the lobby. Create your own lobby and invite the players again."
-            })));
-        }
-        let v = self.start_answer();
+        let v = match self.uplink() {
+            Some(cl) => self.inherited_start(&cl, p),
+            None => self.start_answer(),
+        };
         let id = text(&v, "serverID");
         self.lobbies().running = if uid::is_steam(&id) {
             Some(Transport::Sdr)
@@ -835,6 +827,47 @@ impl Server {
             None // refused: no game starts
         };
         Ok(Some(v))
+    }
+
+    /// The start of a lobby whose host left it to this guest. The relay stays on
+    /// the old host's PC and takes only that PC's game as the host, and the
+    /// others have no route to ours; Steam needs neither. So the game runs over
+    /// Steam when every player is on it, else the player is told what to do (not
+    /// a platform id, so the game shows it, as in start_answer).
+    fn inherited_start(&self, cl: &link::Client, p: &PeerRef) -> Value {
+        let me = p.game_id();
+        let id = self.state().joined.clone();
+        let info = cl
+            .call("lobby/info", Some(to_raw(&json!({"id": id}))))
+            .map_or(Value::Null, |r| from_raw(r.as_deref()));
+        let steam = |u: &Value| u["id"].as_str().is_some_and(uid::is_steam);
+        let all_steam = info["users"]
+            .as_array()
+            .is_some_and(|u| u.iter().all(steam));
+        if self.opt.transport != MODE_DIRECT
+            && info["owner"] == me.as_str()
+            && uid::is_steam(&me)
+            && all_steam
+            && self.sdr_ready()
+        {
+            logf!(
+                self.opt.log,
+                "master: game start: the host left lobby {id} to us: the game's Steam path ({me})"
+            );
+            return json!({"serverID": me});
+        }
+        logf!(
+            self.opt.log,
+            "master: game start REFUSED: lobby {id} is on another player's PC and not everyone can play over Steam"
+        );
+        json!({"serverID":
+            "Игра не может начаться: хост вышел из лобби. Создай своё лобби и пригласи игроков заново. / \
+             The game cannot start: the host left the lobby. Create your own lobby and invite the players again."
+        })
+    }
+
+    fn sdr_ready(&self) -> bool {
+        self.opt.sdr_status.as_ref().is_some_and(|f| f().ok)
     }
 
     /// Why p cannot enter the game that already runs: its link cannot carry

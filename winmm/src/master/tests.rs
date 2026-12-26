@@ -1715,6 +1715,46 @@ fn host_commands_are_local() {
     assert!(start["serverID"].is_string(), "{start}");
 }
 
+/// The host leaves and a guest owns the lobby: with everyone on Steam its game
+/// starts over Steam, without the old host's relay; else it gets a text.
+#[test]
+fn inherited_lobby_starts_over_steam() {
+    let sw = Switch::new();
+    let me = 0x0110_0001_0000_0007;
+    for (third, ok) in [("S0011223344556688", true), ("G1234", false)] {
+        let (hm, _hb, link) = cascade_host(&sw, CASCADE_HOST_ID, true);
+        let (mut host, id) = create_lobby(&hm, CASCADE_HOST_ID);
+        let a: std::net::SocketAddr = link.parse().unwrap();
+        let direct = code::encode_direct(code::Endpoint::new(a.ip(), a.port())).unwrap();
+        map_code(&hm, &direct, &id);
+        let (mut heir, gm, _b1) = guest_for(&sw, me, true, |_| {});
+        let (mut other, _om, _b2) = guest_for(&sw, 0x0110_0001_0000_0008, true, |_| {});
+        other.login("Third", third);
+        for g in [&mut heir, &mut other] {
+            resolve_ok(g, &direct, &id);
+            g.call("lobby/join", json!({"id": id, "data": "og"}));
+        }
+        let start = heir.call("instance/get", json!({}));
+        assert!(start.to_string().contains("cannot start"), "not the owner");
+        host.call("lobby/leave", json!({"id": id}));
+        let owner = heir.read_push("lobby/transfer");
+        assert_eq!(owner["uid"], uid::from_steam_id64(me));
+
+        let start = heir.call("instance/get", json!({}));
+        assert!(!start.to_string().contains("pw"), "{start}");
+        let got = start["serverID"].as_str().unwrap();
+        if ok {
+            assert_eq!(got, uid::from_steam_id64(me));
+            assert_eq!(gm.srv.lobbies().running, Some(Transport::Sdr));
+        } else {
+            assert!(got.contains("cannot start"), "{got}");
+            assert_eq!(gm.srv.lobbies().running, None);
+        }
+        let start = other.call("instance/get", json!({}));
+        assert!(start.to_string().contains("cannot start"), "{start}");
+    }
+}
+
 /// Steam authenticates an SDR stream's peer; a hello claiming another Steam id
 /// is refused, the peer's own one is served.
 #[test]
