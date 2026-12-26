@@ -222,7 +222,7 @@ fn serve_link(
 
     // SDR streams ignore deadlines, so the wait is bounded by closing c.
     let (stop, stopped) = mpsc::channel::<()>();
-    let timer = std::thread::spawn({
+    let Ok(timer) = std::thread::Builder::new().spawn({
         let c = c.clone();
         move || {
             let fired = stopped.recv_timeout(HELLO_TIMEOUT) == Err(mpsc::RecvTimeoutError::Timeout);
@@ -231,7 +231,9 @@ fn serve_link(
             }
             fired
         }
-    });
+    }) else {
+        return;
+    };
     let first = read_envelope(&mut br, MAX_HELLO);
     drop(stop);
     let expired = timer.join().unwrap_or(true);

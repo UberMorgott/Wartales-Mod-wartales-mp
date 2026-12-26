@@ -17,7 +17,8 @@ $crate = Join-Path $repo 'winmm'
 if ($Test -and $WeaponSwap) { throw '-Test and -WeaponSwap do not combine' }
 $out = Join-Path $repo $(if ($Test) { 'dist-test' } elseif ($WeaponSwap) { 'dist-weaponswap' } else { 'dist' })
 $target = if ($Test) { 'target-test' } elseif ($WeaponSwap) { 'target-weaponswap' } else { 'target' }
-$target = if ($env:CARGO_TARGET_DIR) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($env:CARGO_TARGET_DIR) } else { Join-Path $crate $target }
+$base = if ($env:CARGO_TARGET_DIR) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($env:CARGO_TARGET_DIR) } else { $crate }
+$target = Join-Path $base $target
 
 # Shown by the start-up splash and in wartales-mp.log (modver build stamp).
 $env:WMP_VERSION = (Get-Content -LiteralPath (Join-Path $repo 'VERSION') -Raw).Trim()

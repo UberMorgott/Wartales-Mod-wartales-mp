@@ -22,7 +22,9 @@ const HEAD: usize = 13;
 /// A guest's game holds one, and an old one for a moment when it reconnects.
 const MAX_TUNNELS: usize = 8;
 /// How far the local end may fall behind: two of the game's largest frames.
-const BUDGET: usize = 128 << 20;
+const SYNC_BUDGET: usize = 128 << 20;
+const GUEST_BUDGET: usize = 20 << 20; // two guest frames
+const MAX_REFUSALS: usize = 2 * MAX_TUNNELS;
 
 pub(super) enum Tunnel {
     Connecting(Vec<u8>),
@@ -53,36 +55,51 @@ impl Bridge {
         self.mu.lock().unwrap().relay.is_some()
     }
 
-    /// The loopback address that leads to the relay of host, for as long as we run.
+    /// Keep a door across redials to the same host. Retire idle doors on a host switch.
     pub fn relay_addr(&self, host: u64) -> io::Result<String> {
         let mut s = self.mu.lock().unwrap();
-        if let Some(a) = s.doors.get(&host) {
-            return Ok(a.clone());
+        if s.stopped {
+            return Err(super::not_ready());
+        }
+        let super::State { doors, peers, .. } = &mut *s;
+        doors.retain(|id, _| *id == host || peers.contains_key(id));
+        if let Some(ln) = doors.get(&host) {
+            return Ok(ln.local_addr()?.to_string());
         }
         let ln = TcpListener::bind("127.0.0.1:0")?;
+        ln.set_nonblocking(true)?;
         let addr = ln.local_addr()?.to_string();
-        let me = self.me.clone();
-        std::thread::Builder::new().spawn(move || loop {
-            let c = ln.accept();
-            let Some(b) = me.upgrade() else { return };
-            match c {
-                Ok((c, _)) => {
-                    std::thread::spawn(move || guard(&b.log, "tunnel", || b.open(host, c)));
-                }
-                Err(_) => std::thread::sleep(Duration::from_millis(100)),
-            }
-        })?;
-        s.doors.insert(host, addr.clone());
+        doors.insert(host, ln);
         Ok(addr)
     }
 
-    /// The host whose relay_addr is addr.
     pub fn relay_host(&self, addr: &str) -> Option<u64> {
+        let addr: SocketAddr = addr.parse().ok()?;
         let s = self.mu.lock().unwrap();
-        s.doors.iter().find(|(_, a)| *a == addr).map(|(h, _)| *h)
+        s.doors
+            .iter()
+            .find(|(_, ln)| ln.local_addr().ok() == Some(addr))
+            .map(|(h, _)| *h)
     }
 
-    /// Carries our game's connection to host's relay until it ends.
+    /// Poll alongside Steam. No blocked accept thread survives the listener.
+    pub(super) fn accept_doors(&self) {
+        let accepted: Vec<_> = self
+            .mu
+            .lock()
+            .unwrap()
+            .doors
+            .iter()
+            .filter_map(|(&host, ln)| ln.accept().ok().map(|(c, _)| (host, c)))
+            .collect();
+        for (host, c) in accepted {
+            if c.set_nonblocking(false).is_ok() {
+                self.open(host, c);
+            }
+        }
+    }
+
+    /// Reserve a slot before spawning a reader.
     fn open(&self, host: u64, c: TcpStream) {
         let p = self.mu.lock().unwrap().peers.get(&host).cloned();
         let Some(p) = p.filter(|p| !p.incoming) else {
@@ -100,10 +117,18 @@ impl Bridge {
             return;
         }
         st.tunnels
-            .insert(id, Tunnel::Open(Queue::new(c.clone(), BUDGET)));
+            .insert(id, Tunnel::Open(Queue::new(c.clone(), SYNC_BUDGET)));
         drop(st);
         logf!(self.log, "sdr-bridge: tunnel {id} to the relay of {host}");
-        p.carry(id, session, &c, OP_OPEN);
+        let reader = p.clone();
+        if let Err(e) = std::thread::Builder::new().spawn(move || {
+            guard(&reader.b.log, "tunnel", || {
+                reader.carry(id, session, &c, OP_OPEN);
+            });
+        }) {
+            p.st.lock().unwrap().tunnels.remove(&id);
+            logf!(self.log, "sdr-bridge: cannot open tunnel {id}: {e}");
+        }
     }
 }
 
@@ -190,7 +215,7 @@ impl Peer {
                     return;
                 }
                 Some(Tunnel::Connecting(buf)) if buf.is_empty() => return,
-                Some(Tunnel::Connecting(buf)) if buf.len() + bytes.len() <= BUDGET => {
+                Some(Tunnel::Connecting(buf)) if buf.len() + bytes.len() <= MAX_CHUNK => {
                     return buf.extend_from_slice(bytes)
                 }
                 Some(Tunnel::Connecting(buf)) => buf.clear(),
@@ -199,10 +224,33 @@ impl Peer {
             _ => return,
         }
         drop(st);
-        let _ = self
-            .b
-            .wire
-            .send(self.id, super::GAME_CHANNEL, &header(OP_END, id, session));
+        self.refuse(id);
+    }
+
+    fn refuse(&self, id: u32) {
+        let mut st = self.st.lock().unwrap();
+        if st.refused.len() < MAX_REFUSALS {
+            st.refused.push_back(id);
+        } else {
+            drop(st);
+            self.end(super::End::Err(
+                io::ErrorKind::Other,
+                "too many refused tunnels".into(),
+            ));
+        }
+    }
+
+    /// One attempt per tick. Never wait for Steam on the receiver thread.
+    pub(super) fn flush_refusals(&self) {
+        let _w = self.b.wmu.lock().unwrap();
+        let st = self.st.lock().unwrap();
+        let (Some(&id), Some(session), None) = (st.refused.front(), st.session, &st.end) else {
+            return;
+        };
+        drop(st);
+        if self.b.send(self.id, &header(OP_END, id, session)).is_ok() {
+            self.st.lock().unwrap().refused.pop_front();
+        }
     }
 
     /// Reserve the slot before spawning so later frames queue in wire order.
@@ -213,7 +261,7 @@ impl Peer {
         dial: impl FnOnce() -> io::Result<TcpStream> + Send + 'static,
     ) {
         let p = self.clone();
-        std::thread::spawn(move || {
+        let worker = std::thread::Builder::new().spawn(move || {
             guard(&p.b.log, "tunnel", || {
                 let result = dial();
                 let mut st = p.st.lock().unwrap();
@@ -230,7 +278,7 @@ impl Peer {
                 };
                 let _ = c.set_nodelay(true);
                 let c: ConnRef = Arc::new(c);
-                let q = Queue::new(c.clone(), BUDGET);
+                let q = Queue::new(c.clone(), GUEST_BUDGET);
                 let _ = q.send(&[&first]);
                 st.tunnels.insert(id, Tunnel::Open(q));
                 drop(st);
@@ -242,6 +290,22 @@ impl Peer {
                 p.carry(id, session, &c, OP_BYTES);
             });
         });
+        if let Err(e) = worker {
+            self.st.lock().unwrap().tunnels.remove(&id);
+            self.refuse(id);
+            logf!(self.b.log, "sdr-bridge: cannot connect tunnel {id}: {e}");
+        }
+    }
+}
+
+#[cfg(test)]
+impl Bridge {
+    pub(crate) fn assert_unnegotiated_open_ignored(&self, guest: u64) {
+        let p = self.mu.lock().unwrap().peers[&guest].clone();
+        let msg = [&header(OP_OPEN, 1, 1)[..], b"GET / HTTP/1.1\r\n"].concat();
+        self.deliver(guest, super::GAME_CHANNEL, msg);
+        let st = p.st.lock().unwrap();
+        assert!(st.pings && st.session.is_none() && st.tunnels.is_empty());
     }
 }
 
@@ -291,21 +355,92 @@ mod tests {
     }
 
     #[test]
-    fn sync_progress_keeps_link_alive() {
+    fn outbound_alone_times_out() {
         let sw = Switch::new();
         let b = Bridge::new(sw.add(1), Log::discard());
         let remote = sw.add(2);
-        let p = b.new_peer(&mut b.mu.lock().unwrap(), 2, false);
+        let p = b.new_peer(&mut b.mu.lock().unwrap(), 2, true);
         p.enable_tunnel(42);
         b.deliver(2, CHANNEL, vec![OP_PING]);
-        // No returning ping while a one-way transfer is still advancing.
-        let data = [&header(OP_BYTES, 1, 42)[..], b"chunk"].concat();
-        for _ in 0..6 {
-            b.tick(SILENCE / 2);
-            p.send(&data).unwrap();
+        let ping = [&header(OP_BYTES, 1, 42)[..], &[0x89, 0]].concat();
+        let interval = Duration::from_secs(20);
+        for _ in 0..2 {
+            b.tick(interval);
+            p.send(&ping).unwrap();
             assert_eq!(remote.recv(GAME_CHANNEL).len(), 1);
         }
-        b.tick(SILENCE);
-        assert!(p.send(&data).is_err(), "a dead peer stayed connected");
+        b.tick(SILENCE.checked_sub(2 * interval).unwrap());
+        assert!(
+            p.send(&ping).is_err(),
+            "local writes kept a dead guest alive"
+        );
+        assert_eq!(
+            p.read(&mut [0]).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
+    #[test]
+    fn inbound_sync_survives_silence_window() {
+        use std::io::Read;
+        let sw = Switch::new();
+        let b = Bridge::new(sw.add(1), Log::discard());
+        let _host = sw.add(2);
+        let p = b.new_peer(&mut b.mu.lock().unwrap(), 2, false);
+        p.enable_tunnel(42);
+        let (writer, reader) = crate::conn::pipe();
+        reader
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut game = crate::conn::Io(reader);
+        p.st.lock()
+            .unwrap()
+            .tunnels
+            .insert(1, Tunnel::Open(Queue::new(writer, SYNC_BUDGET)));
+        b.deliver(2, CHANNEL, vec![OP_PING]);
+        // A 4 MiB sync over 64 seconds, with no room for returning host pings.
+        let mut got = vec![0; MAX_CHUNK];
+        for i in 0..64 {
+            let chunk = vec![i; MAX_CHUNK];
+            let frame = [&header(OP_BYTES, 1, 42)[..], &chunk].concat();
+            b.deliver(2, GAME_CHANNEL, frame);
+            b.tick(Duration::from_secs(1));
+            game.read_exact(&mut got).unwrap();
+            assert!(got == chunk);
+        }
+        p.close();
+    }
+
+    #[test]
+    fn frame_limits_and_refusal_retry() {
+        let sw = Switch::new();
+        let remote = sw.add(2);
+        let wire = Arc::new(crate::sdrbridge::tests::SmallBuffer(
+            sw.add(1),
+            std::sync::Mutex::new(0),
+        ));
+        let b = Bridge::new(wire, Log::discard());
+        let p = b.new_peer(&mut b.mu.lock().unwrap(), 2, true);
+        p.enable_tunnel(42);
+        b.deliver(2, CHANNEL, vec![super::super::OP_DATA; MAX_CHUNK + 2]);
+        assert_eq!(p.st.lock().unwrap().q.len(), 0);
+        p.st.lock()
+            .unwrap()
+            .tunnels
+            .insert(1, Tunnel::Connecting(vec![1; MAX_CHUNK]));
+        b.deliver(
+            2,
+            GAME_CHANNEL,
+            [&header(OP_BYTES, 1, 42)[..], b"x"].concat(),
+        );
+        for _ in 0..2 {
+            b.tick(Duration::ZERO);
+            assert_eq!(remote.recv(GAME_CHANNEL), []);
+        }
+        b.tick(Duration::ZERO);
+        assert_eq!(
+            remote.recv(GAME_CHANNEL),
+            [(1, header(OP_END, 1, 42).to_vec())]
+        );
+        p.close();
     }
 }

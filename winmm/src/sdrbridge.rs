@@ -55,6 +55,8 @@ const MAX_TICK: Duration = Duration::from_secs(1);
 const MAX_CHUNK: usize = 64 * 1024;
 /// A proxy-link never legitimately queues this many frames.
 const PEER_QUEUE: usize = 256;
+const MAX_HANDLERS: usize = 32;
+const RESET_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// How the wire's refusal ends when the send buffer is full (EResult
 /// LimitExceeded): more than the link takes was sent, a world to load say.
@@ -109,8 +111,10 @@ pub struct Bridge {
 struct State {
     peers: HashMap<u64, Arc<Peer>>,
     on_peer: Option<OnPeer>,
-    relay: Option<SocketAddr>,   // where tunnels from remote guests end
-    doors: HashMap<u64, String>, // per host, where our game finds its relay
+    relay: Option<SocketAddr>, // where tunnels from remote guests end
+    stopped: bool,
+    handlers: usize, // includes callbacks still unwinding after FIN
+    doors: HashMap<u64, std::net::TcpListener>, // per host, where our game finds its relay
 }
 
 impl Bridge {
@@ -124,6 +128,8 @@ impl Bridge {
                 peers: HashMap::new(),
                 on_peer: None,
                 relay: None,
+                stopped: false,
+                handlers: 0,
                 doors: HashMap::new(),
             }),
             wmu: Mutex::new(()),
@@ -177,12 +183,18 @@ impl Bridge {
                         self.deliver(peer, channel, msg);
                     }
                 }
+                self.accept_doors();
                 let game = self.tick((now - last).min(MAX_TICK));
                 last = now;
                 std::thread::sleep(Duration::from_millis(if idle && !game { 20 } else { 1 }));
             }
         });
-        let peers = std::mem::take(&mut self.mu.lock().unwrap().peers);
+        let peers = {
+            let mut s = self.mu.lock().unwrap();
+            s.stopped = true;
+            s.doors.clear();
+            std::mem::take(&mut s.peers)
+        };
         for p in peers.values() {
             p.remote_closed(End::Err(NOT_READY, not_ready().to_string()));
         }
@@ -195,7 +207,7 @@ impl Bridge {
         let mut game = false;
         let peers: Vec<_> = self.mu.lock().unwrap().peers.values().cloned().collect();
         for p in peers {
-            let (ping, gone) = {
+            let (ping, gone, pending) = {
                 let mut st = p.st.lock().unwrap();
                 game |= !st.tunnels.is_empty();
                 st.silent += dt;
@@ -204,7 +216,11 @@ impl Bridge {
                 if ping {
                     st.ping_in = PING_EVERY;
                 }
-                (ping, st.pings && st.silent >= SILENCE)
+                (
+                    ping,
+                    st.pings && st.silent >= SILENCE,
+                    !st.refused.is_empty(),
+                )
             };
             if gone {
                 logf!(
@@ -217,7 +233,12 @@ impl Bridge {
                     ErrorKind::TimedOut,
                     "the other player's game stopped answering".into(),
                 ));
-            } else if ping {
+                continue;
+            }
+            if pending {
+                p.flush_refusals();
+            }
+            if ping {
                 let _w = self.wmu.lock().unwrap();
                 if p.st.lock().unwrap().end.is_none() {
                     // Not self.send: a hiccup must not end a stream nobody writes to.
@@ -243,7 +264,7 @@ impl Bridge {
             }
             return;
         }
-        if !matches!(op, OP_DATA | OP_FIN | OP_PING) {
+        if payload.len() > 1 + MAX_CHUNK || !matches!(op, OP_DATA | OP_FIN | OP_PING) {
             return;
         }
         let mut s = self.mu.lock().unwrap();
@@ -262,11 +283,24 @@ impl Bridge {
                 );
                 return;
             };
+            if s.handlers >= MAX_HANDLERS {
+                return;
+            }
+            s.handlers += 1;
             let p = self.new_peer(&mut s, peer, true);
             drop(s);
             logf!(self.log, "sdr-bridge: incoming stream from {peer}");
-            let (c, log): (ConnRef, Log) = (p.clone(), self.log.clone());
-            std::thread::spawn(move || guard(&log, "OnPeer", || on_peer(c, peer)));
+            let (c, b) = (p.clone(), p.b.clone());
+            let worker = std::thread::Builder::new().spawn(move || {
+                guard(&b.log, "OnPeer", || on_peer(c, peer));
+                b.mu.lock().unwrap().handlers -= 1;
+            });
+            if let Err(e) = worker {
+                self.mu.lock().unwrap().handlers -= 1;
+                logf!(self.log, "sdr-bridge: cannot serve {peer}: {e}");
+                p.close();
+                return;
+            }
             p
         };
         p.st.lock().unwrap().silent = Duration::ZERO;
@@ -288,12 +322,9 @@ impl Bridge {
         if !ok {
             return Err(io::Error::new(NOT_READY, format!("{}: {why}", not_ready())));
         }
-        let _w = self.wmu.lock().unwrap();
-        // The remote helper may still hold our previous stream, even when this
-        // side has restarted and has no local record of it. End that stream
-        // before sending the new hello; otherwise it becomes an ordinary command
-        // on the old link and the host rejects it as "Unknown command link/hello".
-        // FIN and the subsequent data use the same reliable, ordered channel.
+        // FIN and the new hello must stay ordered, even after a process restart.
+        let deadline = Instant::now() + RESET_TIMEOUT;
+        let mut w = self.wmu.lock().unwrap();
         let old = self.mu.lock().unwrap().peers.remove(&peer);
         if let Some(old) = old {
             old.remote_closed(End::Err(
@@ -301,9 +332,26 @@ impl Bridge {
                 "replaced by a new stream".into(),
             ));
         }
-        self.send(peer, &[OP_FIN])?;
-        let mut s = self.mu.lock().unwrap();
-        Ok(self.new_peer(&mut s, peer, false))
+        loop {
+            match self.send(peer, &[OP_FIN]) {
+                Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    drop(w);
+                    std::thread::sleep(FULL_RETRY);
+                    w = self.wmu.lock().unwrap();
+                    if self.mu.lock().unwrap().peers.contains_key(&peer) {
+                        return Err(io::Error::other("SDR dial superseded"));
+                    }
+                }
+                result => {
+                    result?;
+                    let mut s = self.mu.lock().unwrap();
+                    if s.stopped {
+                        return Err(not_ready());
+                    }
+                    return Ok(self.new_peer(&mut s, peer, false));
+                }
+            }
+        }
     }
 
     /// Registers a stream; the caller holds mu (passes its guard).
@@ -321,6 +369,7 @@ impl Bridge {
                 silent: Duration::ZERO,
                 pings: false,
                 session: None,
+                refused: VecDeque::new(),
                 tunnels: HashMap::new(),
             }),
             cv: Condvar::new(),
@@ -343,6 +392,9 @@ impl Bridge {
             .is_some_and(|q| std::ptr::eq(&raw const **q, p))
         {
             s.peers.remove(&peer);
+            if s.doors.len() > 1 {
+                s.doors.remove(&peer);
+            }
         }
     }
 
@@ -410,6 +462,7 @@ struct PeerState {
     silent: Duration,                      // since the peer's last message
     pings: bool,                           // the peer has pinged, so it always will
     session: Option<u64>,                  // established by link/hello, not a ping
+    refused: VecDeque<u32>,                // tunnel ends waiting for Steam buffer space
     tunnels: HashMap<u32, tunnel::Tunnel>, // to the local end of each
 }
 
@@ -468,11 +521,6 @@ impl Peer {
                 }
                 match self.b.send(self.id, msg) {
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {}
-                    Ok(()) if tunnel::is_tunnel(msg[0]) => {
-                        // A long one-way sync can fill Steam's shared buffer and delay pings.
-                        self.st.lock().unwrap().silent = Duration::ZERO;
-                        return Ok(());
-                    }
                     r => return r,
                 }
             }

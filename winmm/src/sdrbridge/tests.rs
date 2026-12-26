@@ -404,16 +404,22 @@ fn peer_without_pings_is_kept() {
 }
 
 /// The switch with a send buffer: it takes a message and refuses the next few.
-struct SmallBuffer(Arc<super::switch::Endpoint>, Mutex<u32>);
+pub(super) struct SmallBuffer(
+    pub(super) Arc<super::switch::Endpoint>,
+    pub(super) Mutex<u32>,
+);
 
 impl Wire for SmallBuffer {
     fn status(&self) -> Status {
         self.0.status()
     }
     fn send(&self, peer: u64, channel: i32, msg: &[u8]) -> Result<(), String> {
+        if msg == [OP_PING] {
+            return self.0.send(peer, channel, msg);
+        }
         let mut n = self.1.lock().unwrap();
         *n += 1;
-        if msg.len() > 1 && !n.is_multiple_of(3) {
+        if !n.is_multiple_of(3) {
             return Err("SendMessageToUser failed: EResult 25".into());
         }
         self.0.send(peer, channel, msg)
@@ -517,12 +523,13 @@ fn tunnel_refusals() {
     relay.set_nonblocking(true).unwrap();
     let (hb, _hr) = start(&sw, HOST);
     hb.set_relay(relay.local_addr().unwrap());
-    hb.set_on_peer(|c, _| c.enable_tunnel(1));
+    let (tx, rx) = mpsc::channel();
+    hb.set_on_peer(move |c, _| tx.send(c).unwrap());
     let (gb, _gr) = start(&sw, GUEST);
     let link = gb.dial(HOST).unwrap();
     link.write_all(b"hello\n").unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
-    while !gb.pings(HOST) {
+    while !gb.pings(HOST) || !hb.pings(GUEST) {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -538,6 +545,14 @@ fn tunnel_refusals() {
     // Ping support alone does not negotiate tunnels, in either direction.
     assert!(say(&gb, HOST, b"GET / HTTP/1.1\r\n"));
     assert!(relay.accept().is_err(), "ping was mistaken for a hello ack");
+    hb.assert_unnegotiated_open_ignored(GUEST);
+    assert!(
+        relay.accept().is_err(),
+        "host accepted a tunnel without hello"
+    );
+    rx.recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .enable_tunnel(1);
     link.enable_tunnel(1);
     assert!(say(&gb, HOST, b"{\"uid\":1,\"cmd\":\"link/hello\"}\n"));
     assert!(relay.accept().is_err(), "a proxy-link reached the relay");
@@ -550,4 +565,60 @@ fn tunnel_refusals() {
     assert_eq!(old.recv(GAME_CHANNEL), []);
     let sent = old.recv(CHANNEL);
     assert!(sent.iter().all(|(_, m)| m[0] <= OP_PING), "{sent:?}");
+}
+
+#[test]
+fn reset_retries_full_buffer() {
+    let sw = Switch::new();
+    let host = sw.add(1);
+    let wire = Arc::new(SmallBuffer(sw.add(2), Mutex::new(0)));
+    let b = Bridge::new(wire.clone(), Log::discard());
+    let c = b.dial(1).unwrap();
+    assert_eq!(*wire.1.lock().unwrap(), 3);
+    c.write_all(b"hello").unwrap();
+    assert_eq!(
+        host.recv(CHANNEL),
+        [(2, vec![OP_FIN]), (2, b"\x01hello".to_vec())]
+    );
+    c.close();
+}
+
+#[test]
+fn doors_retire() {
+    let sw = Switch::new();
+    let b = Bridge::new(sw.add(1), Log::discard());
+    let retired = b.relay_addr(2).unwrap();
+    let last = b.relay_addr(3).unwrap();
+    assert!(b.relay_host(&retired).is_none());
+    b.run(&AtomicBool::new(true));
+    assert!(b.relay_addr(4).is_err());
+    for addr in [retired, last] {
+        std::net::TcpListener::bind(addr).expect("door still listening");
+    }
+}
+
+#[test]
+fn handler_limit_survives_fin() {
+    let sw = Switch::new();
+    let b = Bridge::new(sw.add(1), Log::discard());
+    let (tx, rx) = mpsc::channel();
+    let (release, wait) = mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    b.set_on_peer(move |_, _| {
+        tx.send(()).unwrap();
+        let _ = wait.lock().unwrap().recv();
+    });
+    b.mu.lock().unwrap().handlers = MAX_HANDLERS - 1;
+    b.deliver(2, CHANNEL, vec![OP_DATA]);
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    b.deliver(2, CHANNEL, vec![OP_FIN]);
+    b.deliver(3, CHANNEL, vec![OP_DATA]);
+    assert!(!b.mu.lock().unwrap().peers.contains_key(&3));
+    drop(release);
+    let until = Instant::now() + Duration::from_secs(5);
+    while b.mu.lock().unwrap().handlers == MAX_HANDLERS {
+        assert!(Instant::now() < until);
+        std::thread::yield_now();
+    }
+    assert_eq!(b.mu.lock().unwrap().handlers, MAX_HANDLERS - 1);
 }

@@ -3147,8 +3147,9 @@ fn mixed_rejoin_changes_route() {
 fn old_hello_never_tunnels() {
     let sw = Switch::new();
     let (hm, hb, _) = cascade_host(&sw, CASCADE_HOST_ID, false);
-    let relay = Arc::new(crate::relay::Server::new(Log::discard()));
-    hb.b.set_relay(crate::relay::tests::listen(&relay, None, true));
+    let relay = TcpListener::bind("127.0.0.1:0").unwrap();
+    relay.set_nonblocking(true).unwrap();
+    hb.b.set_relay(relay.local_addr().unwrap());
     let (mut host, id) = create_lobby(&hm, CASCADE_HOST_ID);
     host.call("instance/get", json!({}));
     let gid = CASCADE_HOST_ID + 1;
@@ -3161,11 +3162,17 @@ fn old_hello_never_tunnels() {
     old.send(
         CASCADE_HOST_ID,
         CHANNEL,
-        format!("\x01{hello}\n{join}\n").as_bytes(),
+        format!("\x01{hello}\n").as_bytes(),
     )
     .unwrap();
     old.send(CASCADE_HOST_ID, CHANNEL, &[3]).unwrap();
     let until = Instant::now() + Duration::from_secs(5);
+    while !hb.b.pings(gid) {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    old.send(CASCADE_HOST_ID, CHANNEL, format!("\x01{join}\n").as_bytes())
+        .unwrap();
     loop {
         for (_, msg) in old.recv(CHANNEL) {
             if msg == [3] {
@@ -3177,6 +3184,8 @@ fn old_hello_never_tunnels() {
                 reply["args"].as_str().unwrap().contains("join by code"),
                 "{reply}"
             );
+            hb.b.assert_unnegotiated_open_ignored(gid);
+            assert!(relay.accept().is_err(), "old guest opened a relay socket");
             assert_eq!(old.recv(GAME_CHANNEL), []);
             return;
         }

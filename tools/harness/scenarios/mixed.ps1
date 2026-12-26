@@ -18,6 +18,8 @@ try {
     & $c cmd -Inst A -Line 'console battle b RatInvasion'
     & $c wait -Inst A,B -Until '$s.mode -eq "battle.Battle" -and -not $s.isLoading'
     & $c wait -Inst A -Until '$s.lobby.code'
+    $uid = (& $c cmd -Inst B -Line dump | ConvertFrom-Json).me
+    if ($uid -cne 'S02332211') { throw "Unexpected SDR player id $uid" }
     & $c kill -Inst B
     Start-Sleep -Seconds 2
     & $c start -Keep -Inst B
@@ -26,6 +28,8 @@ try {
     if (@(Select-String -LiteralPath $log -Pattern $opened).Count -le $before) {
         throw 'No new SDR tunnel after rejoin'
     }
+    $rejoined = (& $c cmd -Inst B -Line dump | ConvertFrom-Json).me
+    if ($rejoined -cne $uid) { throw "B changed player id from $uid to $rejoined" }
     Write-Host "B rejoined A in battle through a new tunnel. Logs in $run"
 } finally {
     $env:WARTALES_MP_TEST_SDR = $previous

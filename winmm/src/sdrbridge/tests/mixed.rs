@@ -4,13 +4,15 @@ use crate::relay::tests::{
     write_frame,
 };
 use crate::{punch, relay};
+use std::sync::atomic::AtomicUsize;
 
 const WAIT: Duration = Duration::from_secs(5);
 
-/// Keep the game's send buffer full until both bridges have received their pings.
+/// Both channels compete for the same free space in each direction.
 struct Congested {
     wire: Arc<switch::Endpoint>,
-    block: AtomicBool,
+    free: AtomicUsize,
+    ping_blocked: AtomicBool,
     refused: mpsc::SyncSender<()>,
     ping: mpsc::SyncSender<()>,
 }
@@ -21,8 +23,12 @@ impl Wire for Congested {
     }
 
     fn send(&self, peer: u64, channel: i32, msg: &[u8]) -> Result<(), String> {
-        if channel == 101 && self.block.load(Ordering::SeqCst) && msg.len() > 1024 {
-            let _ = self.refused.try_send(());
+        if msg.len() > self.free.load(Ordering::SeqCst) {
+            if channel == CHANNEL && msg == [OP_PING] {
+                self.ping_blocked.store(true, Ordering::SeqCst);
+            } else if channel == GAME_CHANNEL {
+                let _ = self.refused.try_send(());
+            }
             return Err("SendMessageToUser failed: EResult 25".into());
         }
         self.wire.send(peer, channel, msg)
@@ -52,7 +58,8 @@ fn mixed_relay_full_sync() {
         let (ping, heard) = mpsc::sync_channel(1);
         let wire = Arc::new(Congested {
             wire: sw.add(id),
-            block: AtomicBool::new(false),
+            free: AtomicUsize::new(512 << 10),
+            ping_blocked: AtomicBool::new(false),
             refused: refused.clone(),
             ping,
         });
@@ -107,10 +114,17 @@ fn mixed_relay_full_sync() {
     let (cid, steam, mut sbr) = join(door, "steam");
 
     let world: Vec<_> = (0..(1_u32 << 20)).flat_map(u32::to_le_bytes).collect();
-    host_wire.block.store(true, Ordering::SeqCst);
+    host_wire.free.store(0, Ordering::SeqCst);
     write_frame(&host, &pack_from_host(cid, &world));
     full.recv_timeout(WAIT).expect("no game traffic on 101");
-    // Advance more than SILENCE without wall-clock sleeps. Wait for delivery each turn.
+    hb.tick(PING_EVERY);
+    assert!(host_wire.ping_blocked.load(Ordering::SeqCst));
+    host_wire.free.store(1024, Ordering::SeqCst);
+    hb.tick(FIRST_PING);
+    guest_ping
+        .recv_timeout(WAIT)
+        .expect("retry when space returns");
+    // A little space lets pings and chat through while the large frame waits.
     for _ in 0..6 {
         hb.tick(PING_EVERY);
         gb.tick(PING_EVERY);
@@ -131,7 +145,7 @@ fn mixed_relay_full_sync() {
         assert_eq!(parse_to_host(&frame), Some((3, *other, &b"ready"[..])));
     }
     full.recv_timeout(WAIT).expect("no retry after EResult 25");
-    host_wire.block.store(false, Ordering::SeqCst);
+    host_wire.free.store(512 << 10, Ordering::SeqCst);
     assert!(read_frame(&mut sbr).unwrap() == world, "sync corrupted");
     write_frame(&steam, b"SyncDone");
     let frame = read_frame(&mut hbr).unwrap();
