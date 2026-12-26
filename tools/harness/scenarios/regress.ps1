@@ -175,7 +175,9 @@ $script:RegressCases = [ordered]@{
             Seed-Save $Save
             $null = Start-CoopSession $Save
             $aShimOff = Get-LogCount 'A' 'shim.log'
-            $hostMe = if ($WhatIf) { 'X1' } else { [string](Get-Dump 'A').me }
+            $bSkip = Get-LogCount 'B' 'shim.log'
+            $aMe = if ($WhatIf) { 'X1' } else { [string](Get-Dump 'A').me }
+            $bMe = if ($WhatIf) { 'X2' } else { [string](Get-Dump 'B').me }
 
             [void](Invoke-Cmd 'A' 'console battle b RatInvasion')
             Wait-Inst 'A' '$s.mode -eq "battle.Battle" -and -not $s.isLoading' 90
@@ -183,7 +185,7 @@ $script:RegressCases = [ordered]@{
 
             $round = 0
             if ($WhatIf) {
-                Write-Host "[WhatIf] battle loop: dismiss tutorial, endturn by owner until round >= $requestedRounds"
+                Write-Host "[WhatIf] battle loop: dismiss tutorial, endturn by player owner on isPlayerTurn until round >= $requestedRounds"
                 $round = $requestedRounds
             } else {
                 $first = ''; $seenOther = $false
@@ -191,20 +193,23 @@ $script:RegressCases = [ordered]@{
                     foreach ($i in 'A', 'B') { [void](Invoke-Cmd $i 'tutorial' -AllowFail) }
                     $j = Get-Dump 'A'
                     Assert-True ($j.mode -eq 'battle.Battle') "rats: left battle.Battle early (mode='$($j.mode)')"
-                    $cu = $j.battle.currentUnit
-                    if ($cu) {
-                        $unitKey = "$($cu.owner):$($cu.name)"
-                        if (-not $first) {
-                            $first = $unitKey
-                        } elseif ($unitKey -ne $first) {
-                            $seenOther = $true
-                        } elseif ($seenOther) {
-                            $round++
-                            $seenOther = $false
-                        }
-                        if ($round -lt $requestedRounds) {
-                            $who = if ($cu.owner -eq $hostMe -or $cu.owner -like 'X1*') { 'A' } else { 'B' }
-                            [void](Invoke-Cmd $who 'endturn' -AllowFail)
+                    $cu = if ($j.battle) { $j.battle.currentUnit } else { $null }
+                    if ($j.battle -and $j.battle.isPlayerTurn -eq $true -and $cu) {
+                        $owner = [string]$cu.owner
+                        $who = if ($aMe -and $owner -eq $aMe) { 'A' } elseif ($bMe -and $owner -eq $bMe) { 'B' } else { $null }
+                        if ($who) {
+                            $unitKey = "${owner}:$($cu.name)"
+                            if (-not $first) {
+                                $first = $unitKey
+                            } elseif ($unitKey -ne $first) {
+                                $seenOther = $true
+                            } elseif ($seenOther) {
+                                $round++
+                                $seenOther = $false
+                            }
+                            if ($round -lt $requestedRounds) {
+                                [void](Invoke-Cmd $who 'endturn' -AllowFail)
+                            }
                         }
                     }
                     if ($round -lt $requestedRounds) { Start-Sleep -Seconds 5 }
@@ -224,6 +229,9 @@ $script:RegressCases = [ordered]@{
             [void](Invoke-Cmd 'A' 'console win')
             Wait-Inst 'A' '([string]$s.gwins -match "ui\.win\.Debrief") -and ($null -ne $s.loot) -and -not $s.isLoading' 90
             Wait-Inst 'B' '([string]$s.gwins -match "ui\.win\.Debrief") -and ($null -ne $s.loot) -and -not $s.isLoading' 90
+
+            $bLockBlocks = @((Get-LogLines 'B' 'shim.log' $bSkip) | Where-Object { $_ -match 'mp: lock: end turn blocked' })
+            Assert-True ($bLockBlocks.Count -eq 0) "rats: B shim.log has no 'mp: lock: end turn blocked' (got $($bLockBlocks.Count))"
 
             $sa = Get-Dump 'A'; $sb = Get-Dump 'B'
             $sigA = if ($WhatIf) { 'DRY=1' } else { Get-LootSignature ([string]$sa.loot) }
