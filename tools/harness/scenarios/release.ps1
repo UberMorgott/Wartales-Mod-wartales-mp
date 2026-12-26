@@ -704,15 +704,17 @@ $script:Cases = [ordered]@{
                     $matched = $false
                     while ((Get-Date) -lt $deadline) {
                         $txt = (Get-LogLines 'B' 'wartales-mp.log') -join "`n"
-                        if ($txt -match 'You and the host share the public address' -and
-                            $txt -match 'was not found on your local network' -and
+                        # The player's text is in shim.log; wartales-mp.log hides replies to a code.
+                        $shown = (Get-LogLines 'B' 'shim.log') -join "`n"
+                        if ($shown -match 'You and the host share the public address' -and
+                            $shown -match 'was not found on your local network' -and
                             $txt -match 'LAN search: nobody answered') {
                             $matched = $true
                             break
                         }
                         Start-Sleep -Seconds 1
                     }
-                    Assert-True $matched 'B wartales-mp.log shows hairpin + LAN-miss diagnostic'
+                    Assert-True $matched 'B was shown the hairpin + LAN-miss reason'
                 }
                 $sb = Get-Dump 'B'
                 Assert-True ((-not $sb.game) -and (-not $sb.lobby)) 'B stayed on title without game or lobby'
