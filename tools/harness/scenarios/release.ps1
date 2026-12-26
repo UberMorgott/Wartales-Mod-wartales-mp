@@ -686,7 +686,7 @@ $script:Cases = [ordered]@{
                     Stop-Started
                     if (-not $WhatIf) {
                         $logs = Get-ChildItem -LiteralPath $script:CaseRuns[-1] -Recurse -File -Filter '*.log*'
-                        if ($logs | Select-String -Quiet -SimpleMatch -Pattern $code, '81SR019N0G2GV', '81J401R9RF5GX') {
+                        if ($logs | Select-String -List -SimpleMatch -Pattern $code, '81SR019N0G2GV', '81J401R9RF5GX') {
                             throw 'A join or reply code appeared in a run log'
                         }
                     }
