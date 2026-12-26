@@ -29,11 +29,16 @@
 //      admission is logged: `mp: drop-in: new player admitted <uid>`.
 //   E3 the host's Join handler (Game.startServer): E2 answers in the lobby, the
 //      player is only created once the guest has connected, so two guests
-//      admitted together both got one. The count is checked again right before
-//      the creation (`dropInFull(game, client)`, listed playersRemoved do not
-//      count: gameplayStart deletes them). A refused client gets the `Join`
-//      message back - vanilla guests ignore it - and is stopped. A user who has
-//      a player never gets there. Logged: `mp: drop-in: party full, refused <uid>`.
+//      admitted together both got one; likewise a save player listed in
+//      `playersRemoved` can return before `gameplayStart` after a drop-in
+//      already took their seat. The active count is checked right before
+//      creation (`dropInFull(game, client, false)`) and before binding a
+//      matched player (`dropInFull(game, client, true)`, which lets active
+//      non-removed players reconnect even at 4/4). A refused client gets the
+//      `Join` message back - vanilla guests ignore it - and is stopped before
+//      `set_ownerObject` / `sync` / `SyncDone` / `readyJoined`, so a refused
+//      removed player stays in `playersRemoved`. Logged:
+//      `mp: drop-in: party full, refused <uid>`.
 //   E4 the guest's handler (Game.startClient): `Join` from the host closes the
 //      connection (a stopped relay guest is not told, a direct one would retry
 //      forever) and leaves to the title with the lobby-full text
@@ -79,10 +84,12 @@ struct Plan {
     seat: Seat,
 }
 
-/// The capacity check at the player's creation (E3, E4).
+/// The capacity check at the player's creation and removed-player bind (E3, E4).
 struct Seat {
-    /// The host's Join handler, the op that starts the creation, its ClientWT.
+    /// The host's Join handler, the op right after `p.user == uid` matches
+    /// (before `set_ownerObject`), the op that starts the creation, and its ClientWT.
     join_fi: usize,
+    match_at: usize,
     create_at: usize,
     cwt: Reg,
     game_t: RefType,
@@ -149,7 +156,7 @@ fn inherited(code: &Bytecode, mut t: RefType, name: &str) -> Result<RefFun> {
     }
 }
 
-fn plan_seat(code: &Bytecode, bool_t: RefType, void_t: RefType) -> Result<Seat> {
+fn plan_seat(code: &Bytecode, bool_t: RefType, void_t: RefType, user_id: RefField) -> Result<Seat> {
     let game_t = obj_type(code, "Game")?;
     let str_t = obj_type(code, "String")?;
     let nc_t = obj_type(code, "hxbit.NetworkClient")?;
@@ -189,6 +196,87 @@ fn plan_seat(code: &Bytecode, bool_t: RefType, void_t: RefType) -> Result<Seat> 
     };
     if (0..h.ops.len()).any(|i| jump_targets(h, i).contains(&create_at)) {
         bail!("Join handler: a jump targets the player's creation");
+    }
+
+    let (player_uid, uid_t) = field(code, player_t, "user")?;
+    let get_user = inherited(code, cwt_t, "get_user")?;
+    let set_owner = inherited(code, cwt_t, "set_ownerObject")?;
+    // `if (p.user == cwt.get_user().id) { ... set_ownerObject ... }`:
+    // match_at is the op immediately after JNotEq, before set_ownerObject.
+    let match_sites: Vec<usize> = (3..create_at)
+        .filter_map(|j| {
+            let Opcode::JNotEq { a, b, offset } = h.ops[j] else {
+                return None;
+            };
+            let match_at = j + 1;
+            let body_end = if offset > 0 {
+                let [t] = jump_targets(h, j)[..] else {
+                    return None;
+                };
+                if t > create_at {
+                    return None;
+                }
+                t
+            } else {
+                create_at
+            };
+            if !h.ops[match_at..body_end]
+                .iter()
+                .any(|o| matches!(o, Opcode::Call2 { fun, .. } if *fun == set_owner))
+            {
+                return None;
+            }
+            let Opcode::Field {
+                dst: cid,
+                obj: u,
+                field: f_uid,
+            } = h.ops[j - 1]
+            else {
+                return None;
+            };
+            if f_uid != user_id || h.regs[u.0 as usize] != user_t || (cid != a && cid != b) {
+                return None;
+            }
+            let pu = if cid == a { b } else { a };
+            let k = if matches!(h.ops[j - 2], Opcode::NullCheck { reg } if reg == u) {
+                j.checked_sub(3)?
+            } else {
+                j - 2
+            };
+            if !matches!(
+                h.ops[k],
+                Opcode::Call1 { dst, fun, arg0 }
+                    if dst == u && fun == get_user && arg0 == cwt
+            ) {
+                return None;
+            }
+            let f_at = (k.saturating_sub(4)..k).rev().find(|&i| {
+                !matches!(h.ops[i], Opcode::NullCheck { .. })
+                    && !matches!(
+                        h.ops[i],
+                        Opcode::Mov { dst, .. } | Opcode::UnsafeCast { dst, .. } if dst != pu
+                    )
+            })?;
+            let Opcode::Field {
+                dst,
+                obj: p,
+                field: f_puid,
+            } = h.ops[f_at]
+            else {
+                return None;
+            };
+            (dst == pu && f_puid == player_uid && is_sub(code, h.regs[p.0 as usize], player_t))
+                .then_some(match_at)
+        })
+        .collect();
+    let [match_at] = match_sites[..] else {
+        bail!(
+            "Join handler: {} p.user == uid matches, want 1",
+            match_sites.len()
+        );
+    };
+    if (0..h.ops.len()).any(|i| jump_targets(h, i).contains(&match_at)) {
+        bail!("Join handler: a jump targets the matched-player bind");
     }
 
     let guest_fi = game_closure(code, game_t, "startClient", &[nc_t, msg_t])?;
@@ -250,13 +338,13 @@ fn plan_seat(code: &Bytecode, bool_t: RefType, void_t: RefType) -> Result<Seat> 
     let multi = field_of_virtual(code, options.1, "multi")?;
     let removed = field_of_virtual(code, multi.1, "playersRemoved")?;
     let host = field(code, game_t, "host")?;
-    let (player_uid, uid_t) = field(code, player_t, "user")?;
     let (arr_arr, raw_t) = field(code, arr_t, "array")?;
     if removed.1 != arr_t || uid_t != str_t || !matches!(code.types[raw_t.0], Type::Array) {
         bail!("playersRemoved / BasePlayer.user / ArrayObj.array: unexpected types");
     }
     let seat = Seat {
         join_fi,
+        match_at,
         create_at,
         cwt,
         game_t,
@@ -276,7 +364,7 @@ fn plan_seat(code: &Bytecode, bool_t: RefType, void_t: RefType) -> Result<Seat> 
         arr_arr,
         player_uid,
         contains: proto(code, arr_t, "contains")?,
-        get_user: inherited(code, cwt_t, "get_user")?,
+        get_user,
         send: inherited(code, cwt_t, "sendMessage")?,
         stop: inherited(code, cwt_t, "stop")?,
         join_msg,
@@ -310,15 +398,17 @@ fn plan_seat(code: &Bytecode, bool_t: RefType, void_t: RefType) -> Result<Seat> 
     Ok(seat)
 }
 
-/// dropInFull(game, c) -> bool: the party has no seat left for c's new player;
-/// c was told so and stopped.
+/// dropInFull(game, c, only_if_removed) -> bool: the party has no seat left for
+/// c's player; c was told so and stopped. When `only_if_removed` is true, only
+/// a user listed in `options.multi.playersRemoved` is checked so active players
+/// always reconnect even at 4/4.
 fn add_full(code: &mut Bytecode, p: &Plan) -> Result<RefFun> {
     let q = &p.seat;
     let arr_t = q.removed.1;
     let tag = str_global(code, p.str_t, LOG_FULL);
     let (zero, max) = (int_const(code, 0), int_const(code, p.max_players));
-    let mut r = Regs(vec![q.game_t, q.cwt_t]);
-    let (game, c) = (Reg(0), Reg(1));
+    let mut r = Regs(vec![q.game_t, q.cwt_t, p.bool_t]);
+    let (game, c, only_if_removed) = (Reg(0), Reg(1), Reg(2));
     let (state, proxy, dyn_arr) = (r.r(q.state.1), r.r(q.players.1), r.r(q.proxy_arr.1));
     let (options, multi) = (r.r(q.options.1), r.r(q.multi.1));
     let (players, removed, raw) = (r.r(arr_t), r.r(arr_t), r.r(q.raw_t));
@@ -339,13 +429,43 @@ fn add_full(code: &mut Bytecode, p: &Plan) -> Result<RefFun> {
             reg: multi,
             offset: 0,
         },
-        "count",
+        "have_removed",
     );
     a.op(Opcode::Field {
         dst: removed,
         obj: multi,
         field: q.removed.0,
     });
+    a.label("have_removed");
+    a.jmp(
+        Opcode::JFalse {
+            cond: only_if_removed,
+            offset: 0,
+        },
+        "count",
+    );
+    a.jmp(
+        Opcode::JNull {
+            reg: removed,
+            offset: 0,
+        },
+        "allow",
+    );
+    a.call(user, q.get_user, &[c]);
+    a.jmp(
+        Opcode::JNull {
+            reg: user,
+            offset: 0,
+        },
+        "allow",
+    );
+    a.op(Opcode::Field {
+        dst: uid,
+        obj: user,
+        field: p.user_id,
+    });
+    a.call(b, q.contains, &[removed, uid]);
+    a.jmp(Opcode::JFalse { cond: b, offset: 0 }, "allow");
     a.label("count");
     get(&mut a, state, game, q.state.0);
     get(&mut a, proxy, state, q.players.0);
@@ -420,6 +540,7 @@ fn add_full(code: &mut Bytecode, p: &Plan) -> Result<RefFun> {
         },
         "full",
     );
+    a.label("allow");
     a.op(Opcode::Bool {
         dst: b,
         value: ValBool(false),
@@ -447,7 +568,7 @@ fn add_full(code: &mut Bytecode, p: &Plan) -> Result<RefFun> {
     a.op(Opcode::Ret { ret: b });
     push_fn(
         code,
-        vec![q.game_t, q.cwt_t],
+        vec![q.game_t, q.cwt_t, p.bool_t],
         p.bool_t,
         r.0,
         a.finish(),
@@ -691,7 +812,7 @@ fn plan(code: &Bytecode) -> Result<Plan> {
         str_t,
         str_add,
         println,
-        seat: plan_seat(code, bool_t, void_t)?,
+        seat: plan_seat(code, bool_t, void_t, user_id)?,
     })
 }
 
@@ -701,27 +822,35 @@ fn apply(code: &mut Bytecode, p: &Plan) -> Result<()> {
     let refused = add_refused(code, p)?;
     let q = &p.seat;
 
-    // E3: if (dropInFull(this, client)) return; before the player's creation.
+    // E3: higher index first so match_at stays valid.
+    //   create_at: if (dropInFull(this, client, false)) return;
+    //   match_at:  if (dropInFull(this, client, true)) return;
     let f = &mut code.functions[q.join_fi];
     let b = new_reg(f, p.bool_t);
+    let flag = new_reg(f, p.bool_t);
     let v = new_reg(f, p.void_t);
-    insert_ops(
-        f,
-        q.create_at,
+    let guard = |only_if_removed: bool| {
         vec![
-            Opcode::Call2 {
+            Opcode::Bool {
+                dst: flag,
+                value: ValBool(only_if_removed),
+            },
+            Opcode::Call3 {
                 dst: b,
                 fun: full,
                 arg0: Reg(0),
                 arg1: q.cwt,
+                arg2: flag,
             },
             Opcode::JFalse { cond: b, offset: 1 },
             Opcode::Ret { ret: v },
-        ],
-    );
+        ]
+    };
+    insert_ops(f, q.create_at, guard(false));
+    insert_ops(f, q.match_at, guard(true));
     eprintln!(
-        "patched drop-in fn@{} op {}: no player is created past {} (dropInFull fn@{})",
-        f.findex.0, q.create_at, p.max_players, full.0
+        "patched drop-in fn@{} ops {}/{}: no player is created or restored past {} (dropInFull fn@{})",
+        f.findex.0, q.match_at, q.create_at, p.max_players, full.0
     );
 
     // E4: the client's empty Join case calls dropInRefused(this).
@@ -873,21 +1002,52 @@ mod tests {
     }
 
     /// Runs the host's Join handler for each of `joins` in turn on a game with
-    /// `players`; the answer is the uids that have a player afterwards.
-    /// Logged: "sent" (client, message), "stop" (client), "synced" (client).
+    /// `players` and optional `playersRemoved` list; returns the resulting
+    /// player uids, remaining `playersRemoved` uids, and event log:
+    /// "synced" (client), "sent" (SyncDone), "refused" (Join), "stop" (client).
     fn host_joins(
         code: &Bytecode,
         orig: &Bytecode,
         started: bool,
         players: &[&str],
-        removed: &[&str],
+        removed: Option<&[&str]>,
         joins: &[&str],
-    ) -> (Vec<String>, Vec<(&'static str, String)>) {
+    ) -> (Vec<String>, Vec<String>, Vec<(&'static str, String)>) {
         let q = plan(orig).expect("plan").seat;
         let fld = |t: RefType, f: &str| field(orig, t, f).unwrap().0;
         let game_t = q.game_t;
+        let arr_t = q.removed.1;
         let handler = orig.functions[q.join_fi].findex;
         let in_world = method(orig, game_t, "inWorld").unwrap().findex;
+        let push = proto(orig, arr_t, "push").unwrap();
+        let remove = proto(orig, arr_t, "remove").unwrap();
+        let base_check = method(orig, obj_type(orig, "hl.BaseType").unwrap(), "check")
+            .unwrap()
+            .findex;
+        let start_fi =
+            fun_index(orig, method(orig, game_t, "startServer").unwrap().findex).unwrap();
+        let reset_fn = match code.functions[start_fi].ops[0] {
+            Opcode::Call0 { fun, .. }
+                if fun_index(code, fun).is_ok_and(|fi| fi >= orig.functions.len()) =>
+            {
+                Some(fun)
+            }
+            _ => None,
+        };
+        let (arr_alloc, arr_wrap) = reset_fn
+            .map(|fun| {
+                let rf = &code.functions[fun_index(code, fun).unwrap()];
+                let alloc = rf.ops.iter().find_map(|o| match o {
+                    Opcode::Call2 { fun, .. } => Some(*fun),
+                    _ => None,
+                });
+                let wrap = rf.ops.iter().find_map(|o| match o {
+                    Opcode::Call1 { fun, .. } => Some(*fun),
+                    _ => None,
+                });
+                (alloc, wrap)
+            })
+            .unwrap_or((None, None));
         let user_id = fld(q.user_t, "id");
         let uid_of = |c: &Core, v: &V| match c.map("uid", &format!("{v:?}")) {
             V::S(x) => x,
@@ -924,8 +1084,45 @@ mod tests {
                 let hit = (0..n).any(|i| c.key_get(&raw, &format!("i{i}")) == a[1]);
                 return Some(V::B(hit));
             }
+            if f == push {
+                let (V::I(n), raw) = (c.get(&a[0], q.arr_len), c.get(&a[0], q.arr_arr)) else {
+                    panic!()
+                };
+                c.key_set(&raw, format!("i{n}"), a[1].clone());
+                c.set(&a[0], q.arr_len, V::I(n + 1));
+                return Some(V::I(n + 1));
+            }
+            if f == remove {
+                let (V::I(n), raw) = (c.get(&a[0], q.arr_len), c.get(&a[0], q.arr_arr)) else {
+                    panic!()
+                };
+                if let Some(pos) = (0..n).position(|i| c.key_get(&raw, &format!("i{i}")) == a[1]) {
+                    for i in pos as i32..n - 1 {
+                        let next = c.key_get(&raw, &format!("i{}", i + 1));
+                        c.key_set(&raw, format!("i{i}"), next);
+                    }
+                    c.key_set(&raw, format!("i{}", n - 1), V::Null);
+                    c.set(&a[0], q.arr_len, V::I(n - 1));
+                    return Some(V::B(true));
+                }
+                return Some(V::B(false));
+            }
+            if f == base_check {
+                return Some(V::B(true));
+            }
+            if Some(f) == arr_alloc {
+                return Some(V::Null);
+            }
+            if Some(f) == arr_wrap {
+                return Some(c.arr(q.arr_len, q.arr_arr, vec![]));
+            }
             if f == q.send {
-                c.log.push(("sent", a.to_vec()));
+                let tag = if a[1] == V::S("Join".into()) {
+                    "refused"
+                } else {
+                    "sent"
+                };
+                c.log.push((tag, a.to_vec()));
                 return Some(V::Null);
             }
             if f == q.stop {
@@ -954,9 +1151,11 @@ mod tests {
         let items = who(c, players);
         let arr = c.arr(q.arr_len, q.arr_arr, items);
         c.put("game", "players", arr.clone());
-        let gone = removed.iter().map(|u| V::S(u.to_string())).collect();
-        let gone = c.arr(q.arr_len, q.arr_arr, gone);
-        let multi = c.obj(&[(q.removed.0, gone)]);
+        let gone = removed.map(|r| {
+            let items = r.iter().map(|u| V::S(u.to_string())).collect();
+            c.arr(q.arr_len, q.arr_arr, items)
+        });
+        let multi = c.obj(&[(q.removed.0, gone.clone().unwrap_or(V::Null))]);
         let options = c.obj(&[(q.multi.0, multi)]);
         let proxy = c.obj(&[(q.proxy_arr.0, arr.clone())]);
         let state = c.obj(&[(q.players.0, proxy)]);
@@ -966,6 +1165,7 @@ mod tests {
             (q.state.0, state),
             (q.options.0, options),
             (q.host.0, host),
+            (fld(game_t, "isAuth"), V::B(true)),
             (fld(game_t, "hasGameplayStarted"), V::B(started)),
         ]);
         // haxe.Log.trace, called right after the sync.
@@ -987,6 +1187,10 @@ mod tests {
         let trace = fld(orig.globals[log_g.0], "trace");
         let log = c.obj(&[(trace, V::Fun(println))]);
         c.globals.insert(log_g.0, log);
+        c.globals.insert(q.join_msg.0, V::S("Join".into()));
+        if let Some(fun) = reset_fn {
+            sim.run(fun, vec![]);
+        }
         for uid in joins {
             let client = sim.c.obj(&[]);
             sim.c
@@ -1012,7 +1216,21 @@ mod tests {
                 }
             })
             .collect();
-        (uids, events)
+        let rem_uids = gone
+            .map(|g| {
+                let V::I(rn) = c.get(&g, q.arr_len) else {
+                    panic!()
+                };
+                let rraw = c.get(&g, q.arr_arr);
+                (0..rn)
+                    .map(|i| match c.key_get(&rraw, &format!("i{i}")) {
+                        V::S(u) => u,
+                        o => panic!("{o:?}"),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        (uids, rem_uids, events)
     }
 
     /// Two users admitted by the lobby into a party of three: the first gets
@@ -1028,23 +1246,84 @@ mod tests {
             let ev = |v: &[(&'static str, &str)]| -> Vec<(&'static str, String)> {
                 v.iter().map(|(k, u)| (*k, u.to_string())).collect()
             };
-            let (uids, log) = host_joins(&code, &orig, true, &["h", "a", "b"], &[], &["c", "d"]);
+            let (uids, _, log) =
+                host_joins(&code, &orig, true, &["h", "a", "b"], Some(&[]), &["c", "d"]);
             assert_eq!(uids, ["h", "a", "b", "c"]);
-            // "sent": SyncDone to c, the refusal to d.
             assert_eq!(
                 log,
-                ev(&[("synced", "c"), ("sent", "c"), ("sent", "d"), ("stop", "d")])
+                ev(&[
+                    ("synced", "c"),
+                    ("sent", "c"),
+                    ("refused", "d"),
+                    ("stop", "d"),
+                ])
             );
             let full = ["h", "a", "b", "c"];
-            let (uids, log) = host_joins(&code, &orig, true, &full, &[], &["b"]);
+            let (uids, _, log) = host_joins(&code, &orig, true, &full, None, &["b"]);
             assert_eq!(uids, full);
             assert_eq!(log, ev(&[("synced", "b"), ("sent", "b")]));
 
             // A reload: x is absent, d (not in this save) takes the seat, e not.
             let save = ["h", "a", "b", "x"];
-            let (uids, log) = host_joins(&code, &orig, false, &save, &["x"], &["d", "e"]);
+            let (uids, _, log) = host_joins(&code, &orig, false, &save, Some(&["x"]), &["d", "e"]);
             assert_eq!(uids, ["h", "a", "b", "x", "d"]);
             assert_eq!(log.last().unwrap(), &("stop", "e".to_string()));
+        }
+    }
+
+    /// A save player in `playersRemoved` who returns before `gameplayStart`
+    /// cannot push the party past 4 once another player took their seat, while
+    /// returning with a free seat or reconnecting as an active player at 4/4
+    /// still works.
+    #[test]
+    fn a_removed_player_cannot_exceed_four() {
+        for image in images() {
+            let orig = read(&image);
+            let mut code = read(&image);
+            crate::ready_start::patch_ready_start(&mut code);
+            patch_drop_in(&mut code);
+            let ev = |v: &[(&'static str, &str)]| -> Vec<(&'static str, String)> {
+                v.iter().map(|(k, u)| (*k, u.to_string())).collect()
+            };
+            let save = ["h", "a", "b", "x"];
+
+            // d takes the 4th active seat; returning x is refused before sync /
+            // readyJoined, so x stays in playersRemoved for removingPlayers.
+            let (uids, rem, log) =
+                host_joins(&code, &orig, false, &save, Some(&["x"]), &["d", "x"]);
+            assert_eq!(uids, ["h", "a", "b", "x", "d"]);
+            assert_eq!(rem, ["x"]);
+            assert_eq!(
+                log,
+                ev(&[
+                    ("synced", "d"),
+                    ("sent", "d"),
+                    ("refused", "x"),
+                    ("stop", "x"),
+                ])
+            );
+
+            // Legitimate return of x while n = 3 < 4 still works (and clears x
+            // from playersRemoved).
+            let (uids, rem, log) = host_joins(&code, &orig, false, &save, Some(&["x"]), &["x"]);
+            assert_eq!(uids, save);
+            assert!(rem.is_empty());
+            assert_eq!(log, ev(&[("synced", "x"), ("sent", "x")]));
+
+            // Active player b reconnecting at 4/4 still works.
+            let (uids, rem, log) =
+                host_joins(&code, &orig, false, &save, Some(&["x"]), &["d", "b"]);
+            assert_eq!(uids, ["h", "a", "b", "x", "d"]);
+            assert_eq!(rem, ["x"]);
+            assert_eq!(
+                log,
+                ev(&[
+                    ("synced", "d"),
+                    ("sent", "d"),
+                    ("synced", "b"),
+                    ("sent", "b"),
+                ])
+            );
         }
     }
 
@@ -1129,12 +1408,36 @@ mod tests {
             check_flow(f);
             check_types(&back, f, 0..f.ops.len());
             assert!(unreachable_ops(f).is_empty());
+            assert!(overlapping_loops(f).is_empty());
+            assert!(uninit_catch_regs(&back, f).is_empty());
         }
 
         let (a, b) = (&orig.functions[q.join_fi], &back.functions[q.join_fi]);
-        shifted(a, b, q.create_at, 3);
+        assert!(q.match_at < q.create_at);
+        assert_eq!(b.ops.len(), a.ops.len() + 8);
+        let map = |t: usize| {
+            if t < q.match_at {
+                t
+            } else if t < q.create_at {
+                t + 4
+            } else {
+                t + 8
+            }
+        };
+        for i in 0..a.ops.len() {
+            let tb: Vec<usize> = jump_targets(a, i).into_iter().map(map).collect();
+            assert_eq!(jump_targets(b, map(i)), tb, "fn@{} op {i}", a.findex.0);
+            if tb.is_empty() {
+                assert_eq!(format!("{:?}", b.ops[map(i)]), format!("{:?}", a.ops[i]));
+            }
+        }
+        assert_eq!(b.regs[..a.regs.len()], a.regs[..]);
         check_flow(b);
-        check_types(&back, b, q.create_at..q.create_at + 3);
+        check_types(&back, b, q.match_at..q.match_at + 4);
+        check_types(&back, b, q.create_at + 4..q.create_at + 8);
+        assert!(overlapping_loops(b).is_empty());
+        assert!(uninit_catch_regs(&back, b).is_empty());
+        assert!(crate::jit_names::offending(&back).is_empty());
         let (a, b) = (&orig.functions[q.guest_fi], &back.functions[q.guest_fi]);
         assert_eq!(b.ops.len(), a.ops.len() + 1);
         check_flow(b);
