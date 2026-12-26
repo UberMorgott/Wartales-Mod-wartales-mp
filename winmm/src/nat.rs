@@ -70,7 +70,8 @@ struct State {
     done: bool,
     mapped: bool,
     verified_from: Option<IpAddr>,
-    refreshing: bool, // a background resolve runs (cached)
+    refreshing: bool,           // a background resolve runs (cached)
+    failed_at: Option<Instant>, // when the last resolve failed
 }
 
 type Resolver = dyn Fn(&Mapper) -> anyhow::Result<Endpoint> + Send + Sync;
@@ -144,7 +145,9 @@ impl Mapper {
             drop(st);
             return self.endpoint();
         }
-        if self.fresh(&st).is_none() && !st.refreshing {
+        // A failed refresh leaves the endpoint old; it is not tried again at once.
+        let failed = st.failed_at.is_some_and(|t| t.elapsed() < self.max_age);
+        if self.fresh(&st).is_none() && !st.refreshing && !failed {
             let me = self.clone();
             let spawned = std::thread::Builder::new()
                 .name("nat-refresh".into())
@@ -174,6 +177,7 @@ impl Mapper {
         let mut ep = match resolved {
             Ok(ep) => ep,
             Err(e) if st.done => {
+                st.failed_at = Some(Instant::now());
                 logf!(
                     self.log,
                     "nat: re-resolving the public endpoint failed ({e:#}), keeping {}",
@@ -199,6 +203,7 @@ impl Mapper {
         ep.verified = st.verified_from.is_some() && st.done;
         st.ep = ep;
         st.done = true;
+        st.failed_at = None;
         let note = if st.ep.verified {
             ", verified by inbound traffic"
         } else if !st.ep.reachable {
@@ -469,6 +474,43 @@ mod tests {
         assert!(seen.lock().unwrap()[0].contains("DeletePortMapping"));
         m.close();
         assert_eq!(seen.lock().unwrap().len(), 1, "removed once");
+    }
+
+    /// While the network is down, asking for the endpoint does not start one
+    /// refresh after another; a caller that waits for a fresh one still tries.
+    #[test]
+    fn failed_refresh_is_not_repeated_at_once() {
+        let calls = Arc::new(Mutex::new(0));
+        let n = calls.clone();
+        let max_age = Duration::from_millis(400);
+        let m = Arc::new(Mapper {
+            max_age,
+            resolver: Box::new(move |_| {
+                *n.lock().unwrap() += 1;
+                bail!("the network is down")
+            }),
+            ..Mapper::new(14250, Log::discard())
+        });
+        {
+            let mut st = m.state();
+            st.done = true;
+            st.ep.addr = "45.154.88.66:14250".into(); // resolved long ago
+        }
+        let ask = || {
+            assert_eq!(m.cached().unwrap().addr, "45.154.88.66:14250");
+            while m.state().refreshing {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        for _ in 0..10 {
+            ask();
+        }
+        assert_eq!(*calls.lock().unwrap(), 1, "one try for all of them");
+        m.endpoint().unwrap();
+        assert_eq!(*calls.lock().unwrap(), 2, "endpoint does not try");
+        std::thread::sleep(max_age);
+        ask();
+        assert_eq!(*calls.lock().unwrap(), 3, "never tried again");
     }
 
     /// Only a public source verifies the endpoint.
