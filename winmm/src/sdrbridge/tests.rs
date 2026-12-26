@@ -325,3 +325,215 @@ fn dial_retires_old_stream_before_reset() {
         "stale data followed reset"
     );
 }
+
+/// A guest whose process died sends no FIN: its stream ends once it has been
+/// silent for SILENCE, and not while it still pings.
+#[test]
+fn dead_peer_ends_the_stream() {
+    const HOST: u64 = 76_561_197_960_265_728 + 711;
+    const GUEST: u64 = 76_561_197_960_265_728 + 722;
+    let sw = Switch::new();
+    let host = sw.add(HOST);
+    let guest = sw.add(GUEST);
+    let (hb, gb) = (
+        Bridge::new(host.clone(), Log::discard()),
+        Bridge::new(guest.clone(), Log::discard()),
+    );
+    let (tx, incoming) = mpsc::channel();
+    hb.set_on_peer(move |c, _| {
+        let _ = tx.send(c);
+    });
+    let pump = |b: &Bridge, w: &Arc<super::switch::Endpoint>| {
+        b.tick(MAX_TICK);
+        for (p, m) in w.recv() {
+            b.deliver(p, m);
+        }
+    };
+    let gc = gb.dial(HOST).unwrap();
+    gc.write_all(b"hello\n").unwrap();
+    // The lobby or the loading screen: nobody says anything for ten minutes.
+    for _ in 0..600 {
+        pump(&gb, &guest);
+        pump(&hb, &host);
+    }
+    let hc = incoming.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(read_line(&hc).unwrap(), "hello\n");
+    hc.write_all(b"reply\n").expect("a quiet stream was closed");
+    pump(&gb, &guest);
+    assert_eq!(read_line(&gc).unwrap(), "reply\n");
+
+    // The guest's process is gone.
+    let rounds = (0..600)
+        .find(|_| {
+            pump(&hb, &host);
+            hc.write_all(b"x").is_err()
+        })
+        .expect("the dead guest was never dropped");
+    assert!((30..=60).contains(&rounds), "dropped after {rounds} s");
+    let err = hc.read(&mut [0u8; 1]).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::TimedOut, "{err}");
+}
+
+/// v0.3.10 sends no pings: its silence means nothing. What it does with ours
+/// is queue them like data (every op but FIN), where they add no byte.
+#[test]
+fn peer_without_pings_is_kept() {
+    const HOST: u64 = 76_561_197_960_265_728 + 811;
+    let sw = Switch::new();
+    let old = sw.add(HOST);
+    let b = Bridge::new(sw.add(76_561_197_960_265_728 + 822), Log::discard());
+    let c = b.dial(HOST).unwrap();
+    for _ in 0..3600 {
+        b.tick(MAX_TICK);
+    }
+    c.write_all(b"still here\n")
+        .expect("the old peer was dropped");
+
+    let ob = Bridge::new(old.clone(), Log::discard());
+    let p = ob.new_peer(&mut ob.mu.lock().unwrap(), 822);
+    let got = old.recv();
+    let pings = got.iter().filter(|(_, m)| m[..] == [OP_PING]).count();
+    assert!((300..=400).contains(&pings), "{pings} pings in an hour");
+    for (_, m) in got.into_iter().rev().take(5).rev() {
+        if m[0] != OP_FIN {
+            p.push(m);
+        }
+    }
+    assert_eq!(read_line(&(p as ConnRef)).unwrap(), "still here\n");
+}
+
+/// The switch with a send buffer: it takes a message and refuses the next few.
+struct SmallBuffer(Arc<super::switch::Endpoint>, Mutex<u32>);
+
+impl Wire for SmallBuffer {
+    fn status(&self) -> Status {
+        self.0.status()
+    }
+    fn send(&self, peer: u64, msg: &[u8]) -> Result<(), String> {
+        let mut n = self.1.lock().unwrap();
+        *n += 1;
+        if msg.len() > 1 && *n % 3 != 0 {
+            return Err("SendMessageToUser failed: EResult 25".into());
+        }
+        self.0.send(peer, msg)
+    }
+    fn recv(&self) -> Vec<(u64, Vec<u8>)> {
+        self.0.recv()
+    }
+    fn set_lobby_invite(&self, invite: &str) -> bool {
+        self.0.set_lobby_invite(invite)
+    }
+}
+
+/// A guest's game connection to the host's relay: a world both ways through a
+/// full send buffer, beside the proxy-link; either end closing ends the other,
+/// and so does the death of the guest's process.
+#[test]
+fn tunnel_to_the_relay() {
+    const HOST: u64 = 76_561_197_960_265_728 + 911;
+    const GUEST: u64 = 76_561_197_960_265_728 + 922;
+    let sw = Switch::new();
+    let relay = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let small = |id| Arc::new(SmallBuffer(sw.add(id), Mutex::new(0)));
+    let hb = Bridge::new(small(HOST), Log::discard());
+    let gb = Bridge::new(small(GUEST), Log::discard());
+    hb.set_relay(relay.local_addr().unwrap());
+    let (tx, incoming) = mpsc::channel();
+    hb.set_on_peer(move |c, _| {
+        let _ = tx.send(c);
+    });
+    let (_hr, gr) = (run(&hb), run(&gb));
+    let link = gb.dial(HOST).unwrap();
+    link.write_all(b"hello\n").unwrap();
+    let hlink = incoming.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(read_line(&hlink).unwrap(), "hello\n");
+    let until = |what: &str, f: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !f() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    until("no ping", &|| gb.pings(HOST) && hb.pings(GUEST));
+    let door = gb.relay_addr(HOST).unwrap();
+    assert_eq!(gb.relay_addr(HOST).unwrap(), door);
+    assert_eq!(gb.relay_host(&door), Some(HOST));
+    let open = || {
+        let mut game = std::net::TcpStream::connect(&door).unwrap();
+        io::Write::write_all(&mut game, b"GET / HTTP/1.1\r\n").unwrap();
+        let mut end = relay.accept().unwrap().0;
+        for c in [&game, &end] {
+            c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        }
+        let mut b = [0; 16];
+        end.read_exact(&mut b).unwrap();
+        assert_eq!(&b, b"GET / HTTP/1.1\r\n");
+        (game, end)
+    };
+
+    let (game, end) = open();
+    let world: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+    for (mut from, mut to) in [(&end, &game), (&game, &end)] {
+        let mut got = vec![0; world.len()];
+        std::thread::scope(|s| {
+            s.spawn(|| io::Write::write_all(&mut from, &world).unwrap());
+            to.read_exact(&mut got).unwrap();
+        });
+        assert!(got == world, "the world arrived damaged");
+        hlink.write_all(b"chat\n").unwrap();
+        assert_eq!(read_line(&link).unwrap(), "chat\n");
+    }
+    drop(game);
+    assert_eq!((&end).read(&mut [0; 1]).unwrap(), 0, "the game left");
+    let (game, end) = open();
+    drop(end);
+    assert_eq!((&game).read(&mut [0; 1]).unwrap(), 0, "the relay closed");
+
+    // The guest's process dies: no FIN, no end of the tunnel.
+    let (_game, end) = open();
+    gr.stop.store(true, Ordering::SeqCst);
+    drop(gr);
+    for _ in 0..50 {
+        hb.tick(MAX_TICK);
+    }
+    assert_eq!(
+        (&end).read(&mut [0; 1]).unwrap(),
+        0,
+        "the relay keeps a dead guest"
+    );
+}
+
+/// The bridge leads to the relay's websockets, not to the proxy-link behind the
+/// same port, and only peers that know tunnels ever get their messages.
+#[test]
+fn tunnel_refusals() {
+    const HOST: u64 = 76_561_197_960_265_728 + 931;
+    const GUEST: u64 = 76_561_197_960_265_728 + 942;
+    let sw = Switch::new();
+    let relay = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    relay.set_nonblocking(true).unwrap();
+    let (hb, _hr) = start(&sw, HOST);
+    hb.set_relay(relay.local_addr().unwrap());
+    hb.set_on_peer(|_, _| {});
+    let (gb, _gr) = start(&sw, GUEST);
+    let link = gb.dial(HOST).unwrap();
+    link.write_all(b"hello\n").unwrap();
+    while !gb.pings(HOST) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let say = |b: &Arc<Bridge>, host, what: &[u8]| {
+        let mut c = std::net::TcpStream::connect(b.relay_addr(host).unwrap()).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let _ = io::Write::write_all(&mut c, what);
+        matches!(c.read(&mut [0; 1]), Ok(0) | Err(_))
+    };
+    assert!(say(&gb, HOST, b"{\"uid\":1,\"cmd\":\"link/hello\"}\n"));
+    assert!(relay.accept().is_err(), "a proxy-link reached the relay");
+
+    // v0.3.10 never pings.
+    let old = sw.add(HOST + 1);
+    let _link = gb.dial(HOST + 1).unwrap();
+    assert!(say(&gb, HOST + 1, b"GET / HTTP/1.1\r\n"));
+    let sent = old.recv();
+    assert!(sent.iter().all(|(_, m)| m[0] <= OP_PING), "{sent:?}");
+}

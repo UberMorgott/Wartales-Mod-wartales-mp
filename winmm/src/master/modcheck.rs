@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use serde_json::{Map, Value};
 
-use super::Server;
+use super::{PeerRef, Server};
 use crate::modver::{self, describe, Info};
 use crate::{link, logf};
 
@@ -29,6 +29,29 @@ pub(super) const MOD_FIELD: &str = "mpMod";
 pub(super) const MOD_ERROR_FIELD: &str = "mpModError";
 /// Replaces data.version on a mismatch.
 pub(super) const MOD_MISMATCH_VERSION: &str = "wartales-mp: mod files differ from the host";
+/// The LobbyInfo field telling a guest that its link does not fit the running
+/// game (Server::wrong_transport); its master shows the text of the value.
+pub(super) const REFUSE_FIELD: &str = "mpRefuse";
+/// The game runs on our relay and the guest came over Steam.
+pub(super) const REFUSE_RELAY: &str = "relay";
+/// The game runs over Steam and the guest has no Steam id.
+pub(super) const REFUSE_STEAM: &str = "steam";
+
+/// The player's text for a REFUSE_FIELD value; None for one we do not know.
+pub(super) fn refusal(why: &str) -> Option<&'static str> {
+    match why {
+        REFUSE_RELAY => Some(
+            "Эта игра уже идёт по прямому соединению, вход через Steam невозможен: попроси у хоста код и войди по коду. \
+             This game already runs over a direct connection and cannot be entered via Steam: ask the host for the code and join by code.",
+        ),
+        REFUSE_STEAM => Some(
+            "Эта игра уже идёт через Steam, вход без Steam невозможен: попроси хоста начать игру заново, когда ты в лобби. \
+             This game already runs over Steam and cannot be entered without Steam: ask the host to start the game again with you in the lobby.",
+        ),
+        _ => None,
+    }
+}
+
 /// Bounds the wait for this helper's own fingerprint (hashed in the
 /// background at startup; normally long done by the first join).
 const MOD_WAIT: Duration = Duration::from_secs(2);
@@ -67,6 +90,16 @@ impl Server {
         Some(info)
     }
 
+    /// The LobbyInfo a remote guest gets: our fingerprint, and why it cannot
+    /// enter when it cannot.
+    pub(super) fn for_guest(&self, info: Option<Value>, p: &PeerRef) -> Option<Value> {
+        let mut info = self.with_host_mod(info)?;
+        if let (Value::Object(m), Some(why)) = (&mut info, self.wrong_transport(p)) {
+            m.insert(REFUSE_FIELD.into(), why.into());
+        }
+        Some(info)
+    }
+
     /// The host's note on a guest's hello: the guest blocks itself on a
     /// mismatch, the host only learns about it here.
     pub(super) fn note_guest_mod(&self, name: &str, guest: Option<&Info>) {
@@ -100,7 +133,7 @@ impl Server {
     }
 
     /// The guest's check of a LobbyInfo that came from the host's master. It
-    /// always strips the fingerprint field; on a mismatch it rewrites the
+    /// always strips our fields; on a mismatch or a refusal it rewrites the
     /// lobby data so the game refuses the join, and reports it so the caller
     /// drops the link. A null or non-object answer is passed through untouched.
     pub(super) fn check_host_mod(&self, raw: Value) -> (Value, bool) {
@@ -110,6 +143,7 @@ impl Server {
         let host: Option<Info> = info
             .remove(MOD_FIELD)
             .and_then(|v| serde_json::from_value(v).ok());
+        let refused = info.remove(REFUSE_FIELD).and_then(|v| refusal(v.as_str()?));
         // MPLobby.init@54937 reads the lobby data from info.props.data.
         let props: Option<Map<String, Value>> =
             info.get("props").and_then(Value::as_object).cloned();
@@ -149,23 +183,28 @@ impl Server {
                 r.compared.join(", ")
             );
         }
-        if r.mismatch() {
+        if let Some(text) = refused {
+            logf!(log, "master: the host refused the join: {text}");
+        }
+        let error = if r.mismatch() {
+            Some(modver::message(&r.differ))
+        } else {
+            refused.map(Into::into)
+        };
+        if let Some(text) = &error {
             let d = data.get_or_insert_default();
             d.insert(
                 "version".into(),
                 Value::String(haxe_serialize(MOD_MISMATCH_VERSION)),
             );
-            d.insert(
-                MOD_ERROR_FIELD.into(),
-                Value::String(haxe_serialize(&modver::message(&r.differ))),
-            );
+            d.insert(MOD_ERROR_FIELD.into(), Value::String(haxe_serialize(text)));
         }
         if let Some(d) = data {
             let mut p = props.unwrap_or_default();
             p.insert("data".into(), Value::Object(d));
             info.insert("props".into(), Value::Object(p));
         }
-        (Value::Object(info), r.mismatch())
+        (Value::Object(info), error.is_some())
     }
 
     /// Runs check_host_mod on a LobbyInfo the host's master answered over cl
