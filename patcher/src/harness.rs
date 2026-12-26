@@ -33,6 +33,8 @@
 //                       lobby + LoadMultiGame, its join code is dump's
 //                       lobby.code); in game reload with Pause.doLoad's
 //                       solo / multiplayer mode.
+//       continue        the title menu's Continue button (its click handler,
+//                       TitlescreenWindow.continueGame); nowindow without one.
 //       join <code>     the title screen's join-by-code submit closure (the
 //                       only caller of Lobby.joinCode).
 //       slot            LobbyState.addSlot() (the lobby's "+": a loaded save
@@ -258,6 +260,8 @@ struct Ctx {
     header_multi: (RefField, RefType),
     load_game: RefFun,
     convert_game: RefFun,
+    /// TitlescreenWindow and its continueGame, the Continue button's handler.
+    title_continue: (RefType, RefFun),
     lmg_t: RefType,
     start_game: RefFun,
     add_slot: RefFun,
@@ -943,6 +947,8 @@ fn plan(code: &Bytecode) -> Result<Ctx> {
     }
     let load_game = mfn(load_t, "loadGame", &[load_t], void_t)?;
     let convert_game = mfn(load_t, "convertGame", &[load_t], void_t)?;
+    let menu_t = obj_type(code, "ui.win.TitlescreenWindow")?;
+    let title_continue = (menu_t, mfn(menu_t, "continueGame", &[menu_t], void_t)?);
     let lmg_t = obj_type(code, "ui.win.LoadMultiGame")?;
     let start_game = mfn(lmg_t, "startGame", &[lmg_t], void_t)?;
     let pause_backups = typed(code, pause_t, "backups", arr_t)?;
@@ -951,7 +957,7 @@ fn plan(code: &Bytecode) -> Result<Ctx> {
     if !matches!(&code.types[on_click.1 .0], Type::Fun(f) if f.args.is_empty() && f.ret == void_t) {
         bail!("Element.onClick is not () -> Void");
     }
-    for t in [load_t, lmg_t, pause_t] {
+    for t in [load_t, menu_t, lmg_t, pause_t] {
         if !is_sub(code, t, win_t) {
             bail!("a harness window is not a ui.Window");
         }
@@ -1107,6 +1113,7 @@ fn plan(code: &Bytecode) -> Result<Ctx> {
         header_multi,
         load_game,
         convert_game,
+        title_continue,
         lmg_t,
         start_game,
         add_slot,
@@ -3257,6 +3264,7 @@ fn build(
     let s_console = gs("console ");
     let s_dump = gs("dump");
     let s_host = gs("host");
+    let s_continue = gs("continue");
     let s_join = gs("join ");
     let s_newgame = gs("newgame");
     let s_start = gs("start");
@@ -3371,6 +3379,7 @@ fn build(
     let win = r.r(c.win_t);
     let lmode = r.r(c.load_mode_t);
     let lw = r.r(c.load_t);
+    let menu = r.r(c.title_continue.0);
     let cur = r.r(c.load_current.1);
     let hdr = r.r(c.save_header.1);
     let multi = r.r(c.header_multi.1);
@@ -3997,6 +4006,25 @@ fn build(
     a.call(void, c.load_game, &[lw]);
     a.go("ack");
     a.label("not_host");
+
+    // verb: continue  (title screen: the Continue button)
+    verb(&mut a, s_continue, "not_continue", None);
+    reject_bench(&mut a);
+    a.gg(res, s_nowindow);
+    a.op(Opcode::Type {
+        dst: ty,
+        ty: c.title_continue.0,
+    });
+    a.call(win, find, &[ty]);
+    a.if_null(win, "ack");
+    a.op(Opcode::SafeCast {
+        dst: menu,
+        src: win,
+    });
+    a.call(void, c.title_continue.1, &[menu]);
+    a.gg(res, s_ok);
+    a.go("ack");
+    a.label("not_continue");
 
     // verb: join <code>  (title screen)
     verb(&mut a, s_join, "not_join", Some(k5));

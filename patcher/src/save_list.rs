@@ -14,10 +14,11 @@
 //      signature check (corrupted stays false; header.compressed is still set
 //      to false as vanilla does). processFiles' list read calls it; its catch
 //      path (crash report) keeps the full readSave.
-//   2. LoadGame.loadGame (every load / convert / co-op load click) first runs
-//      checkSave(current): the full vanilla readSave of the chosen save, the
+//   2. The three ways to load a save, LoadGame.loadGame, LoadGame.convertGame
+//      (before it writes header.multi) and TitleScreen.continueGame, first run
+//      checkSave(save): the full vanilla readSave of the chosen save, the
 //      file Game.start loads (file, then app-data localFile if that one
-//      fails), into current.corrupted; failing both counts as corrupted. So the vanilla
+//      fails), into save.corrupted; failing both counts as corrupted. So the vanilla
 //      "save file corrupted" refusal still fires, for the one save loaded.
 //
 //   3. Replace the list's Storage.read with a bounded WTA5 reader when
@@ -57,11 +58,90 @@ struct Plan {
     bytes_t: RefType,
     bool_t: RefType,
     exc_t: RefType,
-    /// loadGame: its function index, where the check goes, `current` and a void reg.
-    lg_fi: usize,
-    lg_at: usize,
-    lg_cur: Reg,
-    lg_void: Reg,
+    /// loadGame, convertGame, continueGame.
+    gates: [Gate; 3],
+}
+
+/// Where a load path calls checkSave: the op, the save info and a void register.
+struct Gate {
+    fi: usize,
+    at: usize,
+    info: Reg,
+    void: Reg,
+}
+
+/// `GetThis cur = this.current; NullCheck cur; Field b = cur.corrupted`: the
+/// check goes before the read, and nothing may have written the header yet.
+fn current_gate(
+    code: &Bytecode,
+    name: &str,
+    info_t: RefType,
+    corrupted: RefField,
+    header_t: RefType,
+) -> Result<Gate> {
+    let f = crate::diag::static_fn(code, "ui.win.LoadGame", name)?;
+    let rt = |r: Reg| f.regs[r.0 as usize];
+    let reads: Vec<usize> = (2..f.ops.len())
+        .filter(|&i| {
+            matches!(f.ops[i], Opcode::Field { obj, field, .. } if rt(obj) == info_t && field == corrupted)
+        })
+        .collect();
+    let [at] = reads[..] else {
+        bail!("{name}: expected one corrupted test, found {}", reads.len());
+    };
+    let info = match f.ops[at - 2..=at] {
+        [Opcode::GetThis { dst, .. }, Opcode::NullCheck { reg }, Opcode::Field { obj, .. }]
+            if dst == reg && dst == obj =>
+        {
+            dst
+        }
+        _ => bail!("{name}: unexpected corrupted test (already applied?)"),
+    };
+    if (0..f.ops.len()).any(|i| jump_targets(f, i).contains(&at)) {
+        bail!("{name}: op {at} is a jump target");
+    }
+    if f.ops[..at]
+        .iter()
+        .any(|o| matches!(o, Opcode::SetField { obj, .. } if rt(*obj) == header_t))
+    {
+        bail!("{name}: header written before the corrupted test");
+    }
+    Ok(Gate {
+        fi: fun_index(code, f.findex)?,
+        at,
+        info,
+        void: void_reg(code, f, name)?,
+    })
+}
+
+/// TitleScreen.continueGame(save) is only `$Lobby.loadGame(save, callback)`,
+/// which refuses a save by its `corrupted` flag.
+fn continue_gate(code: &Bytecode, info_t: RefType) -> Result<Gate> {
+    let name = "continueGame";
+    let f = crate::diag::static_fn(code, "ui.win.TitleScreen", name)?;
+    let load = crate::diag::static_fn(code, "$Lobby", "loadGame")?.findex;
+    let [Opcode::StaticClosure { .. }, Opcode::Call2 { fun, arg0, .. }, Opcode::Ret { .. }] =
+        f.ops[..]
+    else {
+        bail!("{name}: unexpected shape (already applied?)");
+    };
+    if fun != load || arg0 != Reg(1) || f.regs[1] != info_t {
+        bail!("{name}: does not pass its save to Lobby.loadGame");
+    }
+    Ok(Gate {
+        fi: fun_index(code, f.findex)?,
+        at: 0,
+        info: arg0,
+        void: void_reg(code, f, name)?,
+    })
+}
+
+fn void_reg(code: &Bytecode, f: &Function, name: &str) -> Result<Reg> {
+    f.regs
+        .iter()
+        .position(|t| matches!(code.types[t.0], Type::Void))
+        .map(|i| Reg(i as u32))
+        .with_context(|| format!("{name}: no void register"))
 }
 
 fn plan(code: &Bytecode) -> Result<Plan> {
@@ -262,35 +342,13 @@ fn plan(code: &Bytecode) -> Result<Plan> {
         .map(RefType)
         .context("no bool type")?;
 
-    // LoadGame.loadGame: `GetThis cur = this.current; NullCheck cur; Field b = cur.corrupted`.
-    let lg = crate::diag::static_fn(code, "ui.win.LoadGame", "loadGame")?;
-    if lg.ops.len() < 3 {
-        bail!("loadGame: too short");
-    }
-    let (
-        &Opcode::GetThis { dst: lg_cur, .. },
-        &Opcode::NullCheck { reg },
-        &Opcode::Field {
-            obj: fobj, field, ..
-        },
-    ) = (&lg.ops[0], &lg.ops[1], &lg.ops[2])
-    else {
-        bail!("loadGame: unexpected head (already applied?)");
-    };
-    if reg != lg_cur || fobj != lg_cur || lg.regs[lg_cur.0 as usize] != info_t {
-        bail!("loadGame: head does not read current.corrupted");
-    }
-    if field != field_of(info_t, "corrupted")? {
-        bail!("loadGame: head reads another field");
-    }
-    let lg_void = Reg(lg
-        .regs
-        .iter()
-        .position(|t| matches!(code.types[t.0], Type::Void))
-        .context("loadGame: no void register")? as u32);
-    if (0..lg.ops.len()).any(|i| jump_targets(lg, i).contains(&2)) {
-        bail!("loadGame: op 2 is a jump target");
-    }
+    let corrupted = field_of(info_t, "corrupted")?;
+    let header_t = field_of_virtual(code, info_t, "header")?.1;
+    let gates = [
+        current_gate(code, "loadGame", info_t, corrupted, header_t)?,
+        current_gate(code, "convertGame", info_t, corrupted, header_t)?,
+        continue_gate(code, info_t)?,
+    ];
 
     Ok(Plan {
         rs_fi: fun_index(code, rs_find)?,
@@ -313,16 +371,13 @@ fn plan(code: &Bytecode) -> Result<Plan> {
         info_t,
         info_file: field_of(info_t, "file")?,
         info_local: field_of(info_t, "localFile")?,
-        info_corrupt: field_of(info_t, "corrupted")?,
+        info_corrupt: corrupted,
         str_t: rt(path),
         loc_t: rt(loc),
         bytes_t: rt(bytes),
         bool_t,
         exc_t: rt(exc),
-        lg_fi: fun_index(code, lg.findex)?,
-        lg_at: 2,
-        lg_cur,
-        lg_void,
+        gates,
     })
 }
 
@@ -433,7 +488,7 @@ fn add_check(code: &mut Bytecode, p: &Plan, void_t: RefType) -> Result<RefFun> {
         src: b,
     });
     a.op(Opcode::Ret { ret: v });
-    let dbg = code.functions[p.lg_fi]
+    let dbg = code.functions[p.gates[0].fi]
         .debug_info
         .as_ref()
         .and_then(|d| d.first().map(|x| x.0))
@@ -449,7 +504,8 @@ fn bounded(code: &mut Bytecode, p: &Plan) -> Result<()> {
     use crate::mirror::int;
     use hlbc::types::RefEnumConstruct;
 
-    let void = code.functions[p.lg_fi].regs[p.lg_void.0 as usize];
+    let [load, ..] = &p.gates;
+    let void = code.functions[load.fi].regs[load.void.0 as usize];
     let i = RefType(
         code.types
             .iter()
@@ -708,22 +764,25 @@ fn apply(code: &mut Bytecode, p: &Plan) -> Result<(RefFun, RefFun)> {
         offset: (p.ret_new - p.sign_jnull - 1) as i32,
     };
     code.functions.push(f);
-    // 2. loadGame: checkSave(current) before the corrupted test.
-    let void_t = code.functions[p.lg_fi].regs[p.lg_void.0 as usize];
+    // 2. Every load path: checkSave(save) before the corrupted test.
+    let [load, ..] = &p.gates;
+    let void_t = code.functions[load.fi].regs[load.void.0 as usize];
     let check = add_check(code, p, void_t)?;
     let Opcode::Call1 { fun, .. } = &mut code.functions[p.pf_fi].ops[p.pf_call] else {
         bail!("missing readSave")
     };
     *fun = header_fn;
-    insert_ops(
-        &mut code.functions[p.lg_fi],
-        p.lg_at,
-        vec![Opcode::Call1 {
-            dst: p.lg_void,
-            fun: check,
-            arg0: p.lg_cur,
-        }],
-    );
+    for g in &p.gates {
+        insert_ops(
+            &mut code.functions[g.fi],
+            g.at,
+            vec![Opcode::Call1 {
+                dst: g.void,
+                fun: check,
+                arg0: g.info,
+            }],
+        );
+    }
     Ok((header_fn, check))
 }
 
@@ -731,8 +790,8 @@ fn apply(code: &mut Bytecode, p: &Plan) -> Result<(RefFun, RefFun)> {
 pub(crate) fn patch_save_list(code: &mut Bytecode) -> Result<()> {
     let p = plan(code)?;
     let (h, c) = apply(code, &p)?;
-    eprintln!("patched save list: processFiles fn@{} reads headers via fn@{}, loadGame fn@{} checks the chosen save via fn@{}",
-        code.functions[p.pf_fi].findex.0,h.0,code.functions[p.lg_fi].findex.0,c.0);
+    eprintln!("patched save list: processFiles fn@{} reads headers via fn@{}, load / convert / continue fn@{:?} check the chosen save via fn@{}",
+        code.functions[p.pf_fi].findex.0,h.0,p.gates.each_ref().map(|g| code.functions[g.fi].findex.0),c.0);
     #[cfg(feature = "harness")]
     if std::env::var_os("WARTALES_MP_BENCH_FULL_READ").is_some() {
         eprintln!("bench: full-file save list control");
@@ -757,7 +816,9 @@ mod tests {
         assert!(plan(&code).is_err());
         let patched = read(&patch_image(&write(&code)).expect("core patches still apply"));
         assert!(patched.functions.len() > code.functions.len());
-        assert!(same(&code.functions[p.lg_fi], &patched.functions[p.lg_fi]));
+        for g in &p.gates {
+            assert!(same(&code.functions[g.fi], &patched.functions[g.fi]));
+        }
         assert!(calls(&patched.functions[p.pf_fi], p.read));
     }
 
@@ -808,7 +869,7 @@ mod tests {
     }
 
     /// readSave copy differs by the inflate Nops and the sign jump; processFiles
-    /// changes two calls; loadGame gains one op; the rest is untouched; a second
+    /// changes two calls; each load path gains one op; the rest is untouched; a second
     /// pass is a no-op.
     #[test]
     fn patches_installed_game() {
@@ -822,10 +883,10 @@ mod tests {
         let n = orig.functions.len();
         assert_eq!(back.functions.len(), n + 3);
         for (i, (a, b)) in orig.functions.iter().zip(&back.functions).enumerate() {
-            if i == p.lg_fi {
-                shifted(a, b, p.lg_at, 1);
+            if let Some(g) = p.gates.iter().find(|g| g.fi == i) {
+                shifted(a, b, g.at, 1);
                 check_flow(b);
-                check_types(&back, b, p.lg_at..p.lg_at + 1);
+                check_types(&back, b, g.at..g.at + 1);
             } else if i == p.pf_fi {
                 for (k, (x, y)) in a.ops.iter().zip(&b.ops).enumerate() {
                     assert_eq!(
@@ -863,5 +924,123 @@ mod tests {
         assert!(plan(&again).is_err());
         optional_perf(&mut again, "save list", patch_save_list);
         assert!(write(&again) == patched);
+    }
+
+    /// Load, Continue and Convert, from their click handlers up to Lobby.loadGame's
+    /// start closure: a save the list shows as intact but whose body fails the
+    /// signature check gets the warning, starts nothing and keeps its header;
+    /// an intact one starts.
+    #[test]
+    fn every_load_path_refuses_a_damaged_save() {
+        use crate::testsim::{Core, Sim, V};
+        for path in [HLBOOT, r"D:\Steam\steamapps\common\Wartales\sdlboot.dat"] {
+            let Ok(image) = std::fs::read(path) else {
+                continue;
+            };
+            let mut code = read(&image);
+            patch_save_list(&mut code).unwrap();
+            let code = &code;
+            let fun = |class: &str, name: &str| crate::diag::static_fn(code, class, name).unwrap();
+            let of_obj = |class: &str, name: &str| {
+                field(code, obj_type(code, class).unwrap(), name).unwrap()
+            };
+            let of_virtual = |t: RefType, name: &str| field_of_virtual(code, t, name).unwrap();
+
+            let (current, info_t) = of_obj("ui.win.LoadGame", "current");
+            let (header, header_t) = of_virtual(info_t, "header");
+            let multi = of_virtual(header_t, "multi").0;
+            let read_save = fun("st.$GameState", "readSave");
+            let res_t = read_save.t.as_fun(code).unwrap().ret;
+            let res_corrupt = of_virtual(res_t, "corrupted").0;
+            let lobby = fun("$Lobby", "loadGame");
+            let start = lobby
+                .ops
+                .iter()
+                .find_map(|o| match o {
+                    Opcode::InstanceClosure { fun, .. } => Some(*fun),
+                    _ => None,
+                })
+                .unwrap();
+            // Texts.DATA["title"].save_file_corrupted, as Lobby.loadGame reads it.
+            let (texts_g, data) = match lobby.ops[3..5] {
+                [Opcode::GetGlobal { global, .. }, Opcode::Field { field, .. }] => (global, field),
+                _ => panic!("Texts.DATA"),
+            };
+            let Opcode::Field { field: warning, .. } = lobby.ops[9] else {
+                panic!("save_file_corrupted")
+            };
+            let run_by_test = [
+                lobby.findex,
+                fun("ui.win.TitleScreen", "continueGame").findex,
+            ];
+            let first_new = code.functions.len() - 3;
+
+            for bad in [false, true] {
+                for (class, name) in [
+                    ("ui.win.LoadGame", "loadGame"),
+                    ("ui.win.LoadGame", "convertGame"),
+                    ("ui.win.TitlescreenWindow", "continueGame"),
+                ] {
+                    let stub = |c: &mut Core, f: RefFun, _: &[V]| -> Option<V> {
+                        if f == start {
+                            c.log.push(("start", vec![]));
+                            return Some(V::Null);
+                        }
+                        if run_by_test.contains(&f)
+                            || fun_index(code, f).is_ok_and(|i| i >= first_new)
+                        {
+                            return None;
+                        }
+                        Some(match fname(code, f) {
+                            "readSave" => c.obj(&[(res_corrupt, V::B(bad))]),
+                            "message" => {
+                                c.log.push(("message", vec![]));
+                                V::Null
+                            }
+                            "hasDLCs" => V::B(true),
+                            // users, bytes, arrays, strings: only passed on
+                            _ => c.obj(&[]),
+                        })
+                    };
+                    let mut sim = Sim::new(code, 0, stub, |_, _, _| V::Null);
+                    let text = sim.c.obj(&[(warning, V::Fun(RefFun(0)))]);
+                    let title = sim.c.obj(&[]);
+                    sim.c.key_set(&title, "dtitle".into(), text);
+                    let texts = sim.c.obj(&[(data, title)]);
+                    sim.c.globals.insert(texts_g.0, texts);
+                    for class in ["Game", "ui.win.TitleScreen"] {
+                        let g = sim.c.obj(&[]);
+                        let global = class_global(code, class).unwrap().0;
+                        sim.c.globals.insert(global.0, g);
+                    }
+                    let h = sim.c.obj(&[]);
+                    let file = of_virtual(info_t, "file").0;
+                    let info = sim.c.obj(&[
+                        (file, V::S("save/save000.dat".into())),
+                        (header, h.clone()),
+                        (of_virtual(info_t, "corrupted").0, V::B(false)),
+                    ]);
+                    let title_win = "ui.win.TitlescreenWindow";
+                    let screen = sim.c.obj(&[]);
+                    let this = if class == title_win {
+                        sim.c.obj(&[
+                            (of_obj(title_win, "lastContinueSave").0, info),
+                            (of_obj(title_win, "title").0, screen),
+                        ])
+                    } else {
+                        sim.c.obj(&[(current, info)])
+                    };
+                    sim.run(fun(class, name).findex, vec![this]);
+                    let what = format!("{path} {class}.{name}, damaged: {bad}");
+                    assert_eq!(sim.c.take("message").len(), usize::from(bad), "{what}");
+                    assert_eq!(sim.c.take("start").len(), usize::from(!bad), "{what}");
+                    assert_eq!(
+                        sim.c.get(&h, multi) != V::Null,
+                        name == "convertGame" && !bad,
+                        "{what}"
+                    );
+                }
+            }
+        }
     }
 }
