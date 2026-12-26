@@ -97,8 +97,10 @@ fn describe(location: &str) -> anyhow::Result<Igd> {
     services(&parse_xml(&body), &mut found);
     for want in IGD_SERVICES {
         if let Some((typ, ctl)) = found.iter().find(|(t, c)| t == want && !c.is_empty()) {
+            let control_url = resolve_ref(location, ctl)?;
+            split_url(&control_url)?;
             return Ok(Igd {
-                control_url: resolve_ref(location, ctl)?,
+                control_url,
                 service_type: typ.clone(),
                 local_ip: None,
             });
@@ -213,9 +215,14 @@ impl Igd {
 
 // ---- HTTP/1.1 client ----
 
-/// Splits "http://host[:port]/path" into ("host[:port]", "/path").
+/// Splits "http://host[:port]/path" into ("host[:port]", "/path"). The URL is the
+/// router's and goes into our request: nothing that could end a line or a field
+/// of it is taken.
 /// shortcut: plain http, no redirects (IGDs serve both on the LAN directly); add if a router needs them.
 fn split_url(url: &str) -> anyhow::Result<(&str, &str)> {
+    if url.contains(|c: char| c.is_control() || c.is_whitespace()) {
+        bail!("upnp: malformed URL {url:?}");
+    }
     let rest = url
         .get(..7)
         .filter(|s| s.eq_ignore_ascii_case("http://"))
@@ -394,6 +401,10 @@ struct Node {
     kids: Vec<Node>,
 }
 
+/// The deepest nesting parsed (a device description needs about ten): the walks
+/// over the tree, and its drop, recurse.
+const MAX_DEPTH: usize = 64;
+
 /// Parses as much of doc as is well-formed: elements closed before an error or
 /// EOF are kept, unclosed ones dropped (Go's token loop + DecodeElement).
 fn parse_xml(doc: &str) -> Node {
@@ -408,8 +419,10 @@ fn parse_xml(doc: &str) -> Node {
     let mut stack = vec![Node::default()];
     loop {
         let ev = r.read_event();
+        let deep = stack.len() > MAX_DEPTH;
         let top = stack.last_mut().expect("root stays on the stack");
         match ev {
+            Ok(Event::Start(_)) if deep => break,
             Ok(Event::Start(e)) => stack.push(Node {
                 name: e.local_name().as_ref().to_string(),
                 ..Default::default()
@@ -600,6 +613,42 @@ pub(super) mod tests {
         let req = h.join().unwrap();
         assert!(req.starts_with("GET /dev/desc.xml HTTP/1.1\r\n"), "{req}");
         assert!(req.contains("Connection: close\r\n"), "{req}");
+    }
+
+    /// A control URL that would add lines to our request is not used, nor is
+    /// such a location.
+    #[test]
+    fn urls_cannot_split_a_request() {
+        for ctl in ["/ctl HTTP/1.1&#13;&#10;X-Evil: 1", "/ctl&#10;", "/a b"] {
+            let desc = format!(
+                "<root><service><serviceType>{}</serviceType><controlURL>{ctl}</controlURL></service></root>",
+                IGD_SERVICES[0]
+            );
+            let (base, h) = serve(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{desc}",
+                    desc.len()
+                ),
+                false,
+            );
+            assert!(describe(&format!("{base}/d.xml")).is_err(), "{ctl}");
+            h.join().unwrap();
+        }
+        assert!(split_url("http://h/d.xml\nX-Evil: 1").is_err());
+        assert!(split_url("http://h\r\nX-Evil: 1/").is_err());
+    }
+
+    /// Nesting that would overflow the stack of the walk (and take the game
+    /// down with it) is cut off; what came before it counts.
+    #[test]
+    fn xml_nesting_is_bounded() {
+        let n = 140_000; // fits BODY_LIMIT
+        let deep = format!("<r><a>x</a>{}{}</r>", "<b>".repeat(n), "</b>".repeat(n));
+        assert_eq!(inner_text(&deep, "a"), "x");
+        assert_eq!(inner_text(&deep, "missing"), "");
+        let mut out = Vec::new();
+        services(&parse_xml(&deep), &mut out);
+        assert_eq!(out, []);
     }
 
     #[test]

@@ -27,6 +27,11 @@ const GONE_FOR: Duration = Duration::from_secs(120);
 const CHUNK: usize = 16 * 1024;
 /// Segments queued per stream before its TCP reader waits (two windows).
 const SEND_LIMIT: usize = 1024;
+/// Streams one tunnel may hold, ended ones that linger included: a guest needs
+/// two, and some more while it reconnects.
+pub(super) const MAX_STREAMS: usize = 32;
+/// Ended streams remembered at most; until some expire no new one is accepted.
+pub(super) const MAX_GONE: usize = 4096;
 /// The first message of a stream: magic + the opener's socket nonce.
 const OPEN: &[u8; 8] = b"WMPOPEN!";
 const OPEN_LEN: usize = 12;
@@ -230,9 +235,13 @@ impl Socket {
 
     /// Opens our side of a stream the other end opened. Only an OPEN message
     /// opens one; anything else of an unknown conversation is dropped (its
-    /// sender resends). At most MAX_GUESTS tunnels run at once.
+    /// sender resends). At most MAX_GUESTS tunnels run at once, each with at
+    /// most MAX_STREAMS streams.
     fn accept_locked(&self, st: &mut State, key: Key, pkt: &[u8]) {
         let (from, conv) = key;
+        if st.gone.len() >= MAX_GONE {
+            return;
+        }
         let mut k = self.new_kcp(conv, from);
         let mut m = [0u8; OPEN_LEN];
         if k.input(pkt).is_err()
@@ -259,6 +268,9 @@ impl Socket {
             .or_insert_with(|| Peer::new(None))
             .nonce = Some(nonce);
         st.targets.remove(&from); // the tunnel's own keepalives keep the way open now
+        if st.streams.keys().filter(|k| k.0 == from).count() >= MAX_STREAMS {
+            return;
+        }
         let _ = k.flush(); // ACKs the OPEN
         st.streams.insert(key, Stream::new(k));
         let me = self.me();

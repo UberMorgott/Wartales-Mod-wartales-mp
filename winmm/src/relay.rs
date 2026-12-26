@@ -16,10 +16,10 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::conn::{Conn, ConnRef};
@@ -44,6 +44,17 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// buffers or handles left, say), and how many in a row end it: one minute.
 const ACCEPT_RETRY: Duration = Duration::from_millis(if cfg!(test) { 5 } else { 500 });
 const ACCEPT_TRIES: u32 = 120;
+
+/// The largest frame a guest may send: with the relay's header, the most the
+/// host's game takes (WSConnection.MAX_BUFFER_SIZE, 10 MiB); one byte more and
+/// it closes its relay connection. Saves only go from the host to the guests.
+const MAX_GUEST_FRAME: usize = (10 << 20) - H_SIZE;
+
+/// Remote connections served at once, from one address and in all, over TCP
+/// (the punch tunnels have their own bounds). A guest holds two, a link and
+/// the game's websocket, and a few dead ones for a while after a drop.
+const MAX_PER_IP: usize = 32;
+const MAX_REMOTE: usize = 128;
 
 /// How many frames pass between two relay traffic summaries.
 const FRAME_LOG_EVERY: u64 = 512;
@@ -77,6 +88,23 @@ pub struct Server {
     /// connections, once it knows they are not our own (master on_inbound).
     pub on_inbound: Option<Arc<dyn Fn(SocketAddr) + Send + Sync>>,
     st: Mutex<State>,
+    remote: Mutex<HashMap<IpAddr, usize>>, // connections open per address
+    refused: AtomicU64,
+}
+
+/// A remote connection's place in Server::remote.
+struct Place(Arc<Server>, IpAddr);
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut open = self.0.open();
+        if let Some(n) = open.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                open.remove(&self.1);
+            }
+        }
+    }
 }
 
 fn random_password() -> String {
@@ -150,7 +178,31 @@ impl Server {
             log,
             on_inbound: None,
             st: Mutex::default(),
+            remote: Mutex::default(),
+            refused: AtomicU64::new(0),
         }
+    }
+
+    fn open(&self) -> MutexGuard<'_, HashMap<IpAddr, usize>> {
+        self.remote.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A place for one more connection from ip; None when it has too many.
+    fn place(self: &Arc<Self>, ip: IpAddr) -> Option<Place> {
+        let mut open = self.open();
+        let all: usize = open.values().sum();
+        let n = open.get(&ip).copied().unwrap_or(0);
+        if n >= MAX_PER_IP || all >= MAX_REMOTE {
+            drop(open);
+            let refused = self.refused.fetch_add(1, Ordering::Relaxed) + 1;
+            if refused.is_power_of_two() {
+                logf!(self.log, "relay: too many connections ({n} from {ip}, {all} in all), {refused} refused so far");
+            }
+            return None;
+        }
+        open.insert(ip, n + 1);
+        drop(open);
+        Some(Place(self.clone(), ip))
     }
 
     /// Owns the public port. Connections that do not look like an HTTP
@@ -214,8 +266,19 @@ impl Server {
             failed = 0;
             let _ = c.set_nodelay(true); // Go's default: game frames are small and latency-bound
             let local = !tunnels && from.ip().is_loopback();
+            let place = if local || tunnels {
+                None
+            } else {
+                let Some(p) = self.place(from.ip()) else {
+                    continue; // c closes
+                };
+                Some(p)
+            };
             let (s, on_link) = (self.clone(), on_link.clone());
-            spawn(&self.log, move || s.dispatch(Arc::new(c), local, &*on_link));
+            spawn(&self.log, move || {
+                let _place = place;
+                s.dispatch(Arc::new(c), local, &*on_link);
+            });
         }
     }
 
@@ -273,7 +336,7 @@ impl Server {
             // "No host connected, slave connection refused"
             (st.host_cid != 0).then(|| self.slave_pw.clone())
         };
-        let ws = match wsx::accept(c.clone(), wsx::HANDSHAKE_TIMEOUT, Some(&auth)) {
+        let mut ws = match wsx::accept(c.clone(), wsx::HANDSHAKE_TIMEOUT, Some(&auth)) {
             Ok(ws) => ws,
             Err(e) => return logf!(self.log, "relay: handshake from {} refused: {e}", addr(c)),
         };
@@ -281,6 +344,9 @@ impl Server {
         // is checked again as it is: two host handshakes may both have passed
         // the check above, and the host may have left while a guest's was running.
         let is_host = ws.ident.starts_with('@');
+        if !is_host {
+            ws.max_frame = MAX_GUEST_FRAME;
+        }
         let me = {
             let mut st = self.st.lock().unwrap();
             if is_host == (st.host_cid != 0) {
@@ -876,6 +942,83 @@ mod tests {
         }
         guest_punch.close();
         host_punch.close();
+    }
+
+    /// One address cannot take every place, all of them together are bounded,
+    /// our own game always gets in, and a place is free again after a close.
+    #[test]
+    fn remote_connections_are_bounded() {
+        let s = quiet();
+        let from = |n: u8| Some(SocketAddr::from(([45, 154, 88, n], 5000)));
+        let closed = |c: &ConnRef| {
+            c.set_read_timeout(Some(Duration::from_millis(300)))
+                .unwrap();
+            match c.read(&mut [0u8; 1]) {
+                Ok(n) => n == 0,
+                Err(e) => !crate::conn::is_timeout(&e),
+            }
+        };
+        let flood = listen(&s, from(1), false);
+        let mut held: Vec<_> = (0..MAX_PER_IP).map(|_| dial(flood)).collect();
+        assert!(!closed(held.last().unwrap()), "refused within the bound");
+        assert!(
+            closed(&dial(flood)),
+            "one address holds more than its share"
+        );
+
+        let guest = listen(&s, from(2), false);
+        held.push(dial(guest));
+        assert!(!closed(held.last().unwrap()), "another address was refused");
+        for n in 3..=5 {
+            let a = listen(&s, from(n), false);
+            held.extend((0..MAX_PER_IP).map(|_| dial(a)));
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while s.refused.load(Ordering::Relaxed) < 2 {
+            assert!(Instant::now() < deadline, "no bound on all of them");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(s.open().values().sum::<usize>(), MAX_REMOTE);
+
+        let game = listen(&s, None, false);
+        let host = dial(game);
+        assert!(log_in(&host, "@host", &s.host_pw).1, "our game was refused");
+
+        for c in &held {
+            c.close();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !s.open().is_empty() {
+            assert!(Instant::now() < deadline, "places are not given back");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!closed(&dial(flood)), "refused after the others closed");
+    }
+
+    /// A guest's frame the host's game could not take ends that guest only.
+    #[test]
+    fn guest_frames_fit_the_hosts_game() {
+        let s = quiet();
+        let (host, mut hbr, ok, hdone) = handshake(&s, "@host", &s.host_pw);
+        assert!(ok, "host refused");
+        wait_host(&s);
+        let (guest, _, ok, gdone) = handshake(&s, "guest", &s.slave_pw);
+        assert!(ok, "guest refused");
+        assert_eq!(read_frame(&mut hbr).unwrap()[0], TYPE_CONNECT);
+        let big = |n: usize| {
+            let mut f = vec![0x82, 127];
+            f.extend_from_slice(&(n as u64).to_be_bytes());
+            f.resize(f.len() + n, 5);
+            f
+        };
+        guest.write_all(&big(MAX_GUEST_FRAME)).unwrap();
+        assert_eq!(read_frame(&mut hbr).unwrap().len(), 10 << 20);
+        guest.write_all(&big(MAX_GUEST_FRAME + 1)).unwrap();
+        assert_eq!(read_frame(&mut hbr).unwrap()[0], TYPE_DISCONNECT);
+        gdone.join().unwrap();
+        assert_ne!(s.st.lock().unwrap().host_cid, 0, "the host stays");
+        host.close();
+        hdone.join().unwrap();
     }
 
     /// Failed accepts, whether a peer that hung up early or a short lack of
