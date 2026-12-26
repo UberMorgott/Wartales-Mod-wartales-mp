@@ -545,18 +545,18 @@ function Get-LogCount([string]$Inst, [string]$File) {
     return (Get-LogLines $Inst $File).Count
 }
 
-function Start-SoloSession {
-    Start-Inst @('A')
-    [void](Invoke-Cmd 'A' 'newgame')
-    Wait-Inst 'A' '$s.game -and -not $s.isMulti -and $s.mode -eq "world.World"' 120
-    [void](Invoke-Cmd 'A' 'intro')
-    Assert-True ((Get-Dump 'A').army.Count -gt 0) 'solo newgame has army'
+function Start-SoloSession([string]$Inst = 'A') {
+    Start-Inst @($Inst)
+    [void](Invoke-Cmd $Inst 'newgame')
+    Wait-Inst $Inst '$s.game -and -not $s.isMulti -and $s.mode -eq "world.World"' 120
+    [void](Invoke-Cmd $Inst 'intro')
+    Assert-True ((Get-Dump $Inst).army.Count -gt 0) 'solo newgame has army'
 }
 
-function Save-CurrentDat {
-    $saveDir = Join-Path $Root 'A\save'
+function Save-CurrentDat([string]$Inst = 'A') {
+    $saveDir = Join-Path $Root "$Inst\save"
     if ($WhatIf) {
-        Write-Host "[WhatIf] snapshot $saveDir\*.dat -> A 'console save' -> wait new/updated .dat (15s)"
+        Write-Host "[WhatIf] snapshot $saveDir\*.dat -> $Inst 'console save' -> wait new/updated .dat (15s)"
         return 'save001.dat'
     }
     $snap = @{}
@@ -565,7 +565,7 @@ function Save-CurrentDat {
             $snap[$f.Name] = $f.LastWriteTimeUtc
         }
     }
-    [void](Invoke-Cmd 'A' 'console save')
+    [void](Invoke-Cmd $Inst 'console save')
     $deadline = (Get-Date).AddSeconds(15)
     while ((Get-Date) -lt $deadline) {
         foreach ($f in @(Get-ChildItem -LiteralPath $saveDir -Filter '*.dat' -File -ErrorAction SilentlyContinue)) {
@@ -994,6 +994,11 @@ $script:Cases = [ordered]@{
 
     'host-after-guest' = {
         With-SaveBackup -Insts @('A', 'B', 'C') -Body {
+            # A co-op save without C's player is not listed for C: it hosts its own solo save.
+            Clear-SaveDats "$Root\C\save"
+            Start-SoloSession 'C'
+            $saveC = [IO.Path]::GetFileNameWithoutExtension((Save-CurrentDat 'C'))
+            Stop-Started
             Seed-Save $Save 'A'
             Seed-Save $Save 'B'
             Start-Inst @('A', 'B')
@@ -1014,12 +1019,11 @@ $script:Cases = [ordered]@{
             } elseif (-not (Test-Path -LiteralPath (Join-Path $Root 'C\.wartales-harness'))) {
                 throw 'Instance C not set up; run tools\harness\setup.ps1 -Instances A,B,C'
             }
-            Seed-Save $Save 'C'
             Start-Inst @('C') -Keep
             [void](Invoke-Cmd 'B' "join $codeA")
             Wait-Inst 'B' ('$s.lobby -and $s.lobby.code -eq "' + $codeA + '"') 60
             Freeze-Inst 'A'
-            $codeC = Open-HostSlot 'C' $Save
+            $codeC = Open-HostSlot 'C' $saveC
             [void](Invoke-Cmd 'B' 'leavelobby')
             Wait-Inst 'B' '-not $s.lobby' 30
             [void](Invoke-Cmd 'B' "join $codeC")
