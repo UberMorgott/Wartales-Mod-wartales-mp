@@ -40,6 +40,10 @@
 //       slot            LobbyState.addSlot() (the lobby's "+": a loaded save
 //                       admits a new player only into an opened slot).
 //       start           LoadMultiGame.startGame() of the open lobby window.
+//       leavelobby      LoadMultiGame.onCancel() of the open lobby window.
+//       loadui          TitleScreen.loadGame() (opens the LoadGame window).
+//       loadscroll <y>  open LoadGame: gamelist[0].parent.scrollPosY = y; acks
+//                       "ok <scrollPosY> <contentHeight> <calculatedHeight>".
 //       solo <file>     load an exact local solo save after checking its header.
 //       backup <n>      onClick of Pause.backups[n] (the pause menu's backup
 //                       button n, a st.SaveKey) of the open Pause window.
@@ -266,10 +270,13 @@ struct Ctx {
     header_multi: (RefField, RefType),
     load_game: RefFun,
     convert_game: RefFun,
+    load_gamelist: RefField,
     /// TitlescreenWindow and its continueGame, the Continue button's handler.
     title_continue: (RefType, RefFun),
+    title_load: RefFun,
     lmg_t: RefType,
     start_game: RefFun,
+    lmg_cancel: RefFun,
     add_slot: RefFun,
     pause_t: RefType,
     pause_backups: RefField,
@@ -352,6 +359,8 @@ struct Ctx {
     debrief: (RefField, RefType),
     loot: (RefField, RefType),
     all_items: RefFun,
+    /// dump `gold`: GameState.get_inventory() -> GlobalInventory, get_gold().
+    global_inv: (RefFun, RefType, RefFun),
     /// InventoryContent.getInventory -> ui.comp.Inventory, its `inventory`
     /// (the chest panel's st.Inventory); BasePlayer.netPickItem (the hand),
     /// its `k` (st.Item) and `count`.
@@ -953,10 +962,13 @@ fn plan(code: &Bytecode) -> Result<Ctx> {
     }
     let load_game = mfn(load_t, "loadGame", &[load_t], void_t)?;
     let convert_game = mfn(load_t, "convertGame", &[load_t], void_t)?;
+    let load_gamelist = typed(code, load_t, "gamelist", arr_t)?;
     let menu_t = obj_type(code, "ui.win.TitlescreenWindow")?;
     let title_continue = (menu_t, mfn(menu_t, "continueGame", &[menu_t], void_t)?);
+    let title_load = mfn(title_t, "loadGame", &[title_t], void_t)?;
     let lmg_t = obj_type(code, "ui.win.LoadMultiGame")?;
     let start_game = mfn(lmg_t, "startGame", &[lmg_t], void_t)?;
+    let lmg_cancel = mfn(lmg_t, "onCancel", &[lmg_t], void_t)?;
     let pause_backups = typed(code, pause_t, "backups", arr_t)?;
     let elem_t = obj_type(code, "ui.comp.Element")?;
     let on_click = field(code, elem_t, "onClick")?;
@@ -1119,9 +1131,12 @@ fn plan(code: &Bytecode) -> Result<Ctx> {
         header_multi,
         load_game,
         convert_game,
+        load_gamelist,
         title_continue,
+        title_load,
         lmg_t,
         start_game,
+        lmg_cancel,
         add_slot,
         pause_t,
         pause_backups,
@@ -1238,6 +1253,14 @@ fn plan(code: &Bytecode) -> Result<Ctx> {
         debrief,
         loot: (loot, inv_t),
         all_items: mfn(inv_t, "getAllItems", &[inv_t], arr_t)?,
+        global_inv: {
+            let gi_t = obj_type(code, "st.player.GlobalInventory")?;
+            (
+                mfn(state_t, "get_inventory", &[state_t], gi_t)?,
+                gi_t,
+                mfn(gi_t, "get_gold", &[gi_t], i32_t)?,
+            )
+        },
         get_inventory: {
             let ic_t = field(code, game_inv.1, "inventoryContent")?.1;
             mfn(ic_t, "getInventory", &[ic_t], uinv_t)?
@@ -3252,6 +3275,7 @@ fn build(
         k(code, 9),
         k(code, 10),
     );
+    let k11 = k(code, 11);
     let s_k = super::asm::string_ref(code, "k");
     let k_start_choice = super::asm::string_ref(code, "startChoice");
     let k_save_name = super::asm::string_ref(code, "saveName");
@@ -3275,6 +3299,9 @@ fn build(
     let s_join = gs("join ");
     let s_newgame = gs("newgame");
     let s_start = gs("start");
+    let s_leavelobby = gs("leavelobby");
+    let s_loadui = gs("loadui");
+    let s_loadscroll = gs("loadscroll ");
     let s_solo = gs("solo ");
     let s_save_dir = gs("save/");
     let s_slot = gs("slot");
@@ -3441,6 +3468,7 @@ fn build(
     let dwin = r.r(c.debrief_win_t);
     let dbr = r.r(c.debrief.1);
     let inv = r.r(c.loot.1);
+    let glinv = r.r(c.global_inv.1);
     let bst = r.r(c.battle_state.1);
     let cam = r.r(c.state_camera.1);
     let drg = r.r(c.battle_drag.1);
@@ -4094,6 +4122,96 @@ fn build(
     a.gg(res, s_ok);
     a.go("ack");
     a.label("not_start");
+
+    // verb: leavelobby  (open LoadMultiGame: onCancel -> leave lobby + close)
+    verb(&mut a, s_leavelobby, "not_leavelobby", None);
+    a.gg(res, s_nowindow);
+    a.op(Opcode::Type {
+        dst: ty,
+        ty: c.lmg_t,
+    });
+    a.call(win, find, &[ty]);
+    a.if_null(win, "ack");
+    a.op(Opcode::SafeCast { dst: lmg, src: win });
+    a.call(void, c.lmg_cancel, &[lmg]);
+    a.gg(res, s_ok);
+    a.go("ack");
+    a.label("not_leavelobby");
+
+    // verb: loadui  (title screen: TitleScreen.loadGame -> opens LoadGame)
+    verb(&mut a, s_loadui, "not_loadui", None);
+    a.gg(res, s_nowindow);
+    a.gg(tcls, c.title.0);
+    a.fld(ts, tcls, c.title.2);
+    a.if_null(ts, "ack");
+    a.call(void, c.title_load, &[ts]);
+    a.gg(res, s_ok);
+    a.go("ack");
+    a.label("not_loadui");
+
+    // verb: loadscroll <y>  (open LoadGame: gamelist[0].parent.scrollPosY = y;
+    // acks "ok <scrollPosY> <contentHeight> <calculatedHeight>")
+    verb(&mut a, s_loadscroll, "not_loadscroll", Some(k11));
+    a.gg(res, s_nowindow);
+    a.op(Opcode::Type {
+        dst: ty,
+        ty: c.load_t,
+    });
+    a.call(win, find, &[ty]);
+    a.if_null(win, "ack");
+    a.op(Opcode::SafeCast { dst: lw, src: win });
+    a.gg(res, s_noelem);
+    a.fld(list, lw, c.load_gamelist);
+    a.if_null(list, "ack");
+    a.fld(n, list, c.arr_len);
+    a.int(kk, k0);
+    a.jmp(
+        Opcode::JSLte {
+            a: n,
+            b: kk,
+            offset: 0,
+        },
+        "ack",
+    );
+    a.fld(arr, list, c.arr_arr.0);
+    a.op(Opcode::GetArray {
+        dst: d,
+        array: arr,
+        index: kk,
+    });
+    a.op(Opcode::SafeCast { dst: ob, src: d });
+    a.if_null(ob, "ack");
+    a.fld(ob, ob, c.obj_parent);
+    a.if_null(ob, "ack");
+    a.op(Opcode::SafeCast {
+        dst: tflow,
+        src: ob,
+    });
+    a.gg(res, s_unknown);
+    a.call(ni, c.parse_int, &[s]);
+    a.if_null(ni, "ack");
+    a.op(Opcode::SafeCast { dst: i, src: ni });
+    a.op(Opcode::Null { dst: ni });
+    a.op(Opcode::ToSFloat { dst: fl, src: i });
+    a.call(fl, c.tree.3, &[tflow, fl]);
+    a.gg(res, s_ok_sp);
+    a.fld(fl, tflow, c.flow_scroll);
+    a.op(Opcode::ToDyn { dst: d, src: fl });
+    a.call(s, c.std_string, &[d]);
+    a.call(res, c.add, &[res, s]);
+    a.gg(s2, s_sp);
+    a.call(res, c.add, &[res, s2]);
+    a.fld(fl, tflow, c.flow_content_h);
+    a.op(Opcode::ToDyn { dst: d, src: fl });
+    a.call(s, c.std_string, &[d]);
+    a.call(res, c.add, &[res, s]);
+    a.call(res, c.add, &[res, s2]);
+    a.fld(fl, tflow, c.flow_size.1);
+    a.op(Opcode::ToDyn { dst: d, src: fl });
+    a.call(s, c.std_string, &[d]);
+    a.call(res, c.add, &[res, s]);
+    a.go("ack");
+    a.label("not_loadscroll");
 
     // verb: slot  (host: open one player slot in the lobby of a loaded save)
     verb(&mut a, s_slot, "not_slot", None);
@@ -6411,6 +6529,17 @@ fn build(
     w.a.label("no_items");
     w.lit(code, "null");
     w.a.label("items_end");
+    // party krowns: GameState.get_inventory().get_gold()
+    w.lit(code, ",\"gold\":");
+    w.a.if_null(gst, "no_gold");
+    w.a.call(glinv, c.global_inv.0, &[gst]);
+    w.a.if_null(glinv, "no_gold");
+    w.a.call(n, c.global_inv.2, &[glinv]);
+    w.val(n);
+    w.a.go("gold_end");
+    w.a.label("no_gold");
+    w.lit(code, "null");
+    w.a.label("gold_end");
     // battle: whose turn, and that unit's skills as this machine sees them
     w.lit(code, ",\"battle\":");
     w.a.fld(battle, g, c.g.battle);
