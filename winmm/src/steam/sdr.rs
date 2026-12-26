@@ -50,8 +50,6 @@ pub const SEND_AUTO_RESTART: i32 = 32;
 
 /// Channels served to the game: 0..7.
 pub const CHANNELS: i32 = 8;
-/// The master-link's channel; the game never touches it.
-pub const BRIDGE_CHANNEL: i32 = 100;
 const PULL_BATCH: usize = 64;
 
 pub const CB_SESSION_REQUEST: i32 = 1251; // k_iSteamNetworkingMessagesCallbacks + 1
@@ -804,9 +802,9 @@ impl Transport {
 
     // ------------------------------------------------------------- master-link
 
-    /// One reliable message to peer on BRIDGE_CHANNEL; the EResult, or -1
+    /// One reliable message to peer on the requested channel; the EResult, or -1
     /// when the transport is not ready.
-    pub fn bridge_send(&self, peer: u64, data: &[u8]) -> i32 {
+    pub fn bridge_send(&self, peer: u64, channel: i32, data: &[u8]) -> i32 {
         let mut st = self.lock();
         if !self.try_init(&mut st) {
             return -1;
@@ -825,10 +823,10 @@ impl Transport {
                 data.as_ptr().cast(),
                 len,
                 flags,
-                BRIDGE_CHANNEL,
+                channel,
             )
         };
-        if self.watch_peer(&mut st, peer) || res != RESULT_OK {
+        if self.watch_peer(&mut st, peer) || !matches!(res, RESULT_OK | RESULT_LIMIT_EXCEEDED) {
             let relay = if st.utils == 0 {
                 -1000
             } else {
@@ -836,15 +834,15 @@ impl Transport {
                 unsafe { (api.relay_status)(st.utils as *mut c_void, std::ptr::null_mut()) }
             };
             self.logf(&format!(
-                "sdr: bridge send to {peer}: {len} bytes on channel {BRIDGE_CHANNEL} = EResult {res} (1 = OK), relay status {relay}, RunCallbacks {}",
+                "sdr: bridge send to {peer}: {len} bytes on channel {channel} = EResult {res} (1 = OK), relay status {relay}, RunCallbacks {}",
                 self.runs.load(Ordering::SeqCst)
             ));
         }
         res
     }
 
-    /// Up to max messages that arrived on BRIDGE_CHANNEL, with their sender.
-    pub fn bridge_receive(&self, max: usize) -> Vec<(u64, Vec<u8>)> {
+    /// Up to max messages that arrived on the requested channel, with their sender.
+    pub fn bridge_receive(&self, channel: i32, max: usize) -> Vec<(u64, Vec<u8>)> {
         let mut st = self.lock();
         let mut out = Vec::new();
         if st.phase != Phase::Ready {
@@ -854,14 +852,7 @@ impl Transport {
         let mut batch = vec![std::ptr::null_mut::<Msg>(); max];
         let n = i32::try_from(max).unwrap_or(i32::MAX);
         // SAFETY: msgs live; batch has room for n pointers.
-        let n = unsafe {
-            (api.receive)(
-                st.msgs as *mut c_void,
-                BRIDGE_CHANNEL,
-                batch.as_mut_ptr(),
-                n,
-            )
-        };
+        let n = unsafe { (api.receive)(st.msgs as *mut c_void, channel, batch.as_mut_ptr(), n) };
         for &m in &batch[..usize::try_from(n).unwrap_or(0)] {
             // SAFETY: Steam handed out m; it stays valid until released.
             let msg = unsafe { &*m };
@@ -874,7 +865,7 @@ impl Transport {
                 if st.bridge_seen.len() < 16 && !st.bridge_seen.contains(&id) {
                     st.bridge_seen.push(id);
                     self.logf(&format!(
-                        "bridge: first message from {id} on channel {BRIDGE_CHANNEL}, {} bytes",
+                        "bridge: first message from {id} on channel {channel}, {} bytes",
                         data.len()
                     ));
                 }

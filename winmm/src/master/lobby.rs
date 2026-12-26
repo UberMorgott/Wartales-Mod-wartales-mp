@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use anyhow::{anyhow, bail};
 use serde_json::value::RawValue;
@@ -9,7 +10,7 @@ use serde_json::{json, Map, Value};
 
 use super::{args_of, from_raw, same, text, to_raw, Out, PeerRef, Server, Transport, MODE_AUTO};
 use crate::applog::trunc;
-use crate::{code, logf, uid};
+use crate::{code, link, logf, uid};
 
 /// Ends the id of every lobby on our direct relay, so a guest's master can
 /// tell the host's verdict (log_host_transport). The host's game asks
@@ -110,6 +111,9 @@ pub(super) struct Lobbies {
     /// The transport of the latest game (not reconnect) lobby created
     /// locally; the in-game reconnect lobby reuses it (lobby_create).
     pub game_transport: Option<Transport>,
+    /// What the game that started last really runs on (instance/get); None
+    /// until a start, and again once the next game lobby is created.
+    pub running: Option<Transport>,
     packets: i64, // lobby transport packets seen (lobby/chat fan-out)
     packet_bytes: i64,
 }
@@ -229,31 +233,32 @@ impl Server {
     }
 
     /// A guest forwards every lobby command to the host's master, which holds
-    /// the authoritative state.
+    /// the authoritative state. Creating a lobby makes this player a host: the
+    /// link to the last one goes, and with it the forwarding.
     pub(super) fn lobby_command(&self, cmd: &str, args: Option<&RawValue>, p: &PeerRef) -> Out {
-        if !p.remote() && cmd != "lobby/resolveShortCode" {
+        if !p.remote() && cmd == "lobby/create" {
+            if let Some(cl) = self.uplink() {
+                self.drop_link(&cl);
+            }
+        }
+        if !p.remote() && !matches!(cmd, "lobby/resolveShortCode" | "lobby/infoInvite") {
             if let Some(cl) = self.uplink() {
                 let r = cl
                     .call(cmd, args.map(ToOwned::to_owned))
                     .map(|r| from_raw(r.as_deref()));
-                match r {
-                    // Not this host's invitation: it leads somewhere else, so
-                    // the link goes and the invitation is resolved afresh below.
-                    Ok(v) if cmd == "lobby/infoInvite" && !is_lobby_info(&v) => self.drop_link(&cl),
-                    Ok(v) if cmd == "lobby/infoInvite" => {
-                        return Ok(Some(self.host_answer(Some(&cl), v)))
-                    }
-                    r => {
-                        if let (Ok(v), "lobby/join") = (&r, cmd) {
-                            self.log_host_transport(v);
-                        }
-                        return r.map(Some);
-                    }
+                if let (Ok(v), "lobby/join") = (&r, cmd) {
+                    self.log_host_transport(v);
+                    self.state().joined = text(v, "id");
                 }
+                return r.map(Some);
             }
         }
         let a = args_of(args);
         match cmd {
+            // Guests host on their own master.
+            "lobby/create" if p.remote() => {
+                bail!("Cannot create a lobby on another player's PC; restart the game")
+            }
             "lobby/create" => {
                 #[cfg(feature = "harness")]
                 let ghost = self.harness_ghost(&a, p);
@@ -288,8 +293,56 @@ impl Server {
                 );
                 Ok(Some(json!(short)))
             }
-            "lobby/resolveShortCode" => self.lobby_resolve_short_code(&a, args, p),
+            "lobby/resolveShortCode" => self.lobby_resolve_short_code(&a, args, p, cmd),
             _ => Err(anyhow!("Unknown command {cmd}")),
+        }
+    }
+
+    /// The lobby a code or invitation names, as the host we are still linked to
+    /// knows it. None: it is another host's, or this one does not answer; the
+    /// code's own routes are next. same: the code leads to this very host over
+    /// SDR. There is one stream per host, so another try would end the link and
+    /// the game on it: its answer, however late, is final.
+    fn ask_uplink(
+        &self,
+        cl: &Arc<link::Client>,
+        cmd: &str,
+        args: Option<Box<RawValue>>,
+        same: bool,
+    ) -> anyhow::Result<Option<Value>> {
+        let wait = if same {
+            super::route::SDR_CALL_TIMEOUT
+        } else {
+            super::route::UPLINK_PROBE_TIMEOUT
+        };
+        let e = match cl.call_within(cmd, args, wait) {
+            Ok(r) => {
+                let v = from_raw(r.as_deref());
+                if is_lobby_info(&v) {
+                    return Ok(Some(self.host_answer(Some(cl), v)));
+                }
+                anyhow!("the host does not know this join code")
+            }
+            Err(e) => e,
+        };
+        logf!(self.opt.log, "master: the current host failed {cmd}: {e:#}");
+        if same && !cl.closed() {
+            bail!("Cannot join over Steam: {e:#}. Try again");
+        }
+        Ok(None)
+    }
+
+    /// After a try of another host: the link that worked replaces the old one;
+    /// when none did, the player stays with the old host.
+    fn settle_uplink(&self, old: Arc<link::Client>) {
+        let mut st = self.state();
+        match &st.client {
+            None if !old.closed() => st.client = Some(old),
+            Some(cl) if !Arc::ptr_eq(cl, &old) => {
+                drop(st);
+                old.close();
+            }
+            _ => {}
         }
     }
 
@@ -423,6 +476,7 @@ impl Server {
                 self.sync_invite(&mut l);
                 if !reconnect {
                     l.game_transport = Some(transport);
+                    l.running = None;
                 }
             }
         }
@@ -460,6 +514,15 @@ impl Server {
         let log = &self.opt.log;
         let lid = text(a, "id");
         let data = a.get("data").cloned();
+        if let Some(why) = self.wrong_transport(p) {
+            logf!(
+                log,
+                "master: {} ({}) cannot join lobby {lid}: the running game's transport is not theirs ({why})",
+                p.name(),
+                p.user_id()
+            );
+            bail!(super::modcheck::refusal(why).unwrap_or(why));
+        }
         let mut l = self.lobbies();
         let Some(lb) = l.by_id.get_mut(&lid) else {
             bail!("Unknown lobby {lid}")
@@ -477,7 +540,7 @@ impl Server {
             );
             bail!("Cannot join: your wartales-mp version does not send a player id; update it");
         }
-        let mut found = false;
+        let mut replaced = None;
         if let Some(u) = lb.users.iter_mut().find(|u| u.id == id) {
             // A guest reconnecting over a new link takes its slot over; the
             // local game's slot is never taken by a remote peer, whatever id
@@ -492,10 +555,10 @@ impl Server {
                 bail!("Already in lobby");
             }
             u.data.clone_from(&data);
-            u.peer = p.clone();
+            replaced = Some(std::mem::replace(&mut u.peer, p.clone()));
             u.name = p.name();
-            found = true;
         }
+        let found = replaced.is_some();
         if !found {
             if lb
                 .max_players
@@ -527,7 +590,10 @@ impl Server {
                 p.name()
             );
         }
-        if found {
+        if let Some(old) = replaced {
+            if !same(&old, p) && old.over_sdr() {
+                old.retire_sdr();
+            }
             logf!(log, "master: {} ({id}) rejoined lobby {lid}", p.name());
         } else {
             // MPLobby.onCommand@54985 runs haxe.Unserializer over args.data and
@@ -683,6 +749,11 @@ impl Server {
         if !self.lobbies().by_id.contains_key(&lid) {
             bail!("Unknown lobby {lid}");
         }
+        #[cfg(feature = "harness")]
+        if let Some(short) = crate::sdrbridge::harness::host_code(self.opt.link_key) {
+            self.lobbies().codes.insert(short.clone(), lid);
+            return Ok(Some(json!({"shortCode": short})));
+        }
         let mut ep = self.endpoint_route_with_reachability(self.opt.endpoint.as_ref());
         let mut punch = self.punch_code(ep.as_ref().ok().copied());
         // An error comes from a resolve that failed just now: not again.
@@ -806,57 +877,68 @@ impl Server {
         let invite = text(a, "invite");
         if let Some(info) = self.lobby_info(&invite) {
             return Ok(if p.remote() {
-                self.with_host_mod(Some(info))
+                self.for_guest(Some(info), p)
             } else {
                 Some(info)
             });
         }
         if p.remote() {
             let id = self.lobbies().codes.get(&code::normalize(&invite)).cloned();
-            return Ok(id.and_then(|id| self.with_host_mod(self.lobby_info(&id))));
+            return Ok(id.and_then(|id| self.for_guest(self.lobby_info(&id), p)));
         }
         let resolve = json!({"shortCode": invite, "filters": {}});
         let raw = to_raw(&resolve);
-        self.lobby_resolve_short_code(&resolve, Some(&raw), p)
+        self.lobby_resolve_short_code(&resolve, Some(&raw), p, "lobby/infoInvite")
     }
 
     /// Where a guest becomes a guest: it decodes the code, opens the
-    /// proxy-link to that host and asks the host's master for the lobby.
+    /// proxy-link to that host and asks the host's master for the lobby. cmd is
+    /// what the game sent.
     pub(super) fn lobby_resolve_short_code(
         &self,
         a: &Value,
         args: Option<&RawValue>,
         p: &PeerRef,
+        cmd: &str,
     ) -> Out {
         let short = text(a, "shortCode");
         let mapped = self.lobbies().codes.get(&code::normalize(&short)).cloned();
         if p.remote() {
-            return Ok(mapped.and_then(|id| self.with_host_mod(self.lobby_info(&id))));
+            return Ok(mapped.and_then(|id| self.for_guest(self.lobby_info(&id), p)));
         }
         // Our own code (host pasting its own code) resolves locally.
         if let Some(id) = mapped {
             return Ok(self.lobby_info(&id));
         }
+        let c = code::decode_any(&short);
         // A guest's reply code: the host punches back toward it.
-        if let Ok(code::Code { reply: Some(r), .. }) = code::decode_any(&short) {
+        if let Ok(code::Code { reply: Some(r), .. }) = c {
             return Err(self.punch_reply(r));
         }
-        if let Some(cl) = self.uplink() {
-            let v = from_raw(
-                cl.call(
-                    "lobby/resolveShortCode",
-                    super::route::normalize_resolve_args(args),
-                )?
-                .as_deref(),
-            );
-            if is_lobby_info(&v) {
-                return Ok(Some(self.host_answer(Some(&cl), v)));
+        // Reuse a link only if this code offers its route. A Steam-only
+        // invitation after a direct join must really switch back to SDR.
+        let old = self.uplink();
+        if let Some(cl) = old.as_ref().filter(|cl| match c {
+            Ok(code) if cl.sdr_host().is_some() => code.steam.is_some(),
+            Ok(code) => code.endpoint.is_some(),
+            Err(_) => true, // a bare lobby id
+        }) {
+            let ask = if cmd == "lobby/infoInvite" {
+                Some(to_raw(&json!({"invite": short}))) // may be a bare lobby id
+            } else {
+                super::route::normalize_resolve_args(args)
+            };
+            let host = c.as_ref().ok().and_then(|c| c.steam);
+            let same = host.is_some_and(|s| cl.sdr_host() == Some(s.steam_id64()));
+            if let Some(v) = self.ask_uplink(cl, cmd, ask, same)? {
+                return Ok(Some(v));
             }
-            // The host we are linked to does not know this code: it is another
-            // host's, so the code's own routes are tried instead.
-            self.drop_link(&cl);
         }
-        let c = code::decode_any(&short).map_err(|_| anyhow!("Invalid join code"))?;
-        self.cascade(&c, args, p).map(Some)
+        let c = c.map_err(|_| anyhow!("Invalid join code"))?;
+        let r = self.cascade(&c, args, p);
+        if let Some(old) = old {
+            self.settle_uplink(old);
+        }
+        r.map(Some)
     }
 }

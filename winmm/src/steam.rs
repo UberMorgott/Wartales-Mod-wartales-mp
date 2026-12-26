@@ -370,16 +370,17 @@ impl Wire for Sdr {
         )
     }
 
-    fn send(&self, peer: u64, msg: &[u8]) -> Result<(), String> {
-        match SDR.get().map_or(-1, |t| t.bridge_send(peer, msg)) {
+    fn send(&self, peer: u64, channel: i32, msg: &[u8]) -> Result<(), String> {
+        match SDR.get().map_or(-1, |t| t.bridge_send(peer, channel, msg)) {
             sdr::RESULT_OK => Ok(()),
             -1 => Err("SDR not ready".into()),
             res => Err(format!("SendMessageToUser failed: EResult {res}")),
         }
     }
 
-    fn recv(&self) -> Vec<(u64, Vec<u8>)> {
-        SDR.get().map_or_else(Vec::new, |t| t.bridge_receive(32))
+    fn recv(&self, channel: i32) -> Vec<(u64, Vec<u8>)> {
+        SDR.get()
+            .map_or_else(Vec::new, |t| t.bridge_receive(channel, 32))
     }
 
     fn set_lobby_invite(&self, invite: &str) -> bool {

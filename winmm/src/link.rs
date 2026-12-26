@@ -96,6 +96,10 @@ pub struct User {
     /// The guest's mod-file fingerprint; None from an older wartales-mp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub r#mod: Option<Info>,
+    /// Its game reaches our relay over the SDR bridge too (sdrbridge::tunnel);
+    /// an older wartales-mp's does not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tunnel: bool,
 }
 
 #[allow(
@@ -162,6 +166,13 @@ impl Peer {
     pub fn over_sdr(&self) -> bool {
         self.sdr
     }
+    /// The guest's game can reach our relay over the SDR bridge.
+    pub fn tunnel(&self) -> bool {
+        self.user.tunnel
+    }
+    pub fn retire(&self) {
+        self.out.close();
+    }
     /// This peer sits behind a proxy-link.
     pub fn remote(&self) -> bool {
         true
@@ -190,7 +201,7 @@ impl Peer {
 pub fn serve(
     c: &ConnRef,
     sdr: bool,
-    accept: impl FnOnce(&User) -> anyhow::Result<()>,
+    accept: impl FnOnce(&mut User) -> anyhow::Result<()>,
     h: impl FnMut(&str, Option<&RawValue>, &Arc<Peer>) -> anyhow::Result<Box<RawValue>>,
     on_close: impl FnOnce(&Arc<Peer>),
 ) {
@@ -203,7 +214,7 @@ fn serve_link(
     c: &ConnRef,
     sdr: bool,
     out: &Queue,
-    accept: impl FnOnce(&User) -> anyhow::Result<()>,
+    accept: impl FnOnce(&mut User) -> anyhow::Result<()>,
     mut h: impl FnMut(&str, Option<&RawValue>, &Arc<Peer>) -> anyhow::Result<Box<RawValue>>,
     on_close: impl FnOnce(&Arc<Peer>),
 ) {
@@ -211,7 +222,7 @@ fn serve_link(
 
     // SDR streams ignore deadlines, so the wait is bounded by closing c.
     let (stop, stopped) = mpsc::channel::<()>();
-    let timer = std::thread::spawn({
+    let Ok(timer) = std::thread::Builder::new().spawn({
         let c = c.clone();
         move || {
             let fired = stopped.recv_timeout(HELLO_TIMEOUT) == Err(mpsc::RecvTimeoutError::Timeout);
@@ -220,7 +231,9 @@ fn serve_link(
             }
             fired
         }
-    });
+    }) else {
+        return;
+    };
     let first = read_envelope(&mut br, MAX_HELLO);
     drop(stop);
     let expired = timer.join().unwrap_or(true);
@@ -232,7 +245,7 @@ fn serve_link(
     else {
         return;
     };
-    if let Err(e) = accept(&u) {
+    if let Err(e) = accept(&mut u) {
         let _ = send(
             out,
             &Envelope {
@@ -242,6 +255,21 @@ fn serve_link(
             },
         );
         return;
+    }
+    // Only a capable guest gets a hello reply. Old hosts send none on success.
+    if sdr && u.tunnel {
+        let mut bytes = [0; 8];
+        crate::rand_bytes(&mut bytes);
+        let session = u64::from_le_bytes(bytes);
+        c.enable_tunnel(session);
+        let ack = Envelope {
+            uid: first.uid.wrapping_neg(),
+            cmd: "link/tunnel".into(),
+            args: to_raw_value(&session).ok(),
+        };
+        if send(out, &ack).is_err() {
+            return;
+        }
     }
     // The guest announces itself, so its ids are not trusted as given: the
     // Session id must be one, or a Steam shaped id would travel into every
@@ -297,6 +325,7 @@ pub struct Client {
 #[derive(Default)]
 struct ClientState {
     call_timeout: Duration, // zero = CALL_TIMEOUT
+    sdr_host: Option<u64>,
     uid: i64,
     pending: HashMap<i64, mpsc::SyncSender<Envelope>>,
     closed: bool,
@@ -356,7 +385,7 @@ pub fn dial_conn(
         .name("link-client".into())
         .spawn(move || {
             let cl = reader;
-            let read = catch_unwind(AssertUnwindSafe(|| cl.read_loop(c, &mut on_push)));
+            let read = catch_unwind(AssertUnwindSafe(|| cl.read_loop(&c, &mut on_push)));
             if read.is_err() {
                 crate::applog::append("link: client reader thread panicked");
             }
@@ -371,8 +400,8 @@ pub fn dial_conn(
 }
 
 impl Client {
-    fn read_loop(&self, c: ConnRef, on_push: &mut impl FnMut(&str, Option<Box<RawValue>>)) {
-        let mut br = BufReader::new(Io(c));
+    fn read_loop(&self, c: &ConnRef, on_push: &mut impl FnMut(&str, Option<Box<RawValue>>)) {
+        let mut br = BufReader::new(Io(c.clone()));
         loop {
             let e = match read_envelope(&mut br, MAX_LINE) {
                 Ok(e) => e,
@@ -387,6 +416,12 @@ impl Client {
             };
             if e.uid < 0 {
                 let id = e.uid.wrapping_neg();
+                if id == HELLO_UID && e.cmd == "link/tunnel" {
+                    if let Some(session) = e.args.and_then(|a| serde_json::from_str(a.get()).ok()) {
+                        c.enable_tunnel(session);
+                    }
+                    continue;
+                }
                 if id == HELLO_UID && e.cmd == "err" {
                     // The host refused our hello: remember why, then end.
                     self.st.lock().unwrap().refused = err_text(e.args.as_deref());
@@ -418,14 +453,43 @@ impl Client {
         self.st.lock().unwrap().call_timeout = d;
     }
 
+    /// Marks a link that rides the SDR bridge to that Steam id.
+    pub fn set_sdr_host(&self, host: u64) {
+        self.st.lock().unwrap().sdr_host = Some(host);
+    }
+
+    /// The host's Steam id when the link rides the SDR bridge.
+    pub fn sdr_host(&self) -> Option<u64> {
+        self.st.lock().unwrap().sdr_host
+    }
+
+    /// The link ended; every call fails.
+    pub fn closed(&self) -> bool {
+        self.st.lock().unwrap().closed
+    }
+
     /// Forwards a command to the host's master and waits for its reply.
     pub fn call(
         &self,
         cmd: &str,
         args: Option<Box<RawValue>>,
     ) -> anyhow::Result<Option<Box<RawValue>>> {
+        let timeout = match self.st.lock().unwrap().call_timeout {
+            Duration::ZERO => CALL_TIMEOUT,
+            d => d,
+        };
+        self.call_within(cmd, args, timeout)
+    }
+
+    /// call with its own bound on the wait.
+    pub fn call_within(
+        &self,
+        cmd: &str,
+        args: Option<Box<RawValue>>,
+        timeout: Duration,
+    ) -> anyhow::Result<Option<Box<RawValue>>> {
         let (tx, rx) = mpsc::sync_channel(1);
-        let (n, timeout) = {
+        let n = {
             let mut st = self.st.lock().unwrap();
             if st.closed {
                 return Err(st.closed_err());
@@ -433,14 +497,7 @@ impl Client {
             st.uid += 1;
             let n = st.uid;
             st.pending.insert(n, tx);
-            (
-                n,
-                if st.call_timeout.is_zero() {
-                    CALL_TIMEOUT
-                } else {
-                    st.call_timeout
-                },
-            )
+            n
         };
         if let Err(e) = send(
             &self.out,

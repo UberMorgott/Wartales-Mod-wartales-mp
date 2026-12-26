@@ -58,6 +58,11 @@ pub trait Peer: Send + Sync {
     fn over_sdr(&self) -> bool {
         false
     }
+    /// Such a peer whose game can still reach our relay (sdrbridge::tunnel).
+    fn tunnel(&self) -> bool {
+        false
+    }
+    fn retire_sdr(&self) {}
     /// Sends a server initiated command; never waits on the peer.
     fn push(&self, cmd: &str, args: &RawValue);
 }
@@ -87,6 +92,12 @@ impl Peer for link::Peer {
     }
     fn over_sdr(&self) -> bool {
         link::Peer::over_sdr(self)
+    }
+    fn tunnel(&self) -> bool {
+        link::Peer::tunnel(self)
+    }
+    fn retire_sdr(&self) {
+        self.retire();
     }
     fn push(&self, cmd: &str, args: &RawValue) {
         link::Peer::push(self, cmd, &args);
@@ -186,6 +197,7 @@ type Out = anyhow::Result<Option<Value>>;
 struct State {
     local: Option<Arc<Session>>,       // the local game's connection
     client: Option<Arc<link::Client>>, // set once we joined a remote lobby as a guest
+    joined: String,                    // the lobby our game joined last over client
     conns: HashMap<u64, ConnRef>,      // the game's sockets, closed by close
     next_conn: u64,
     ln: Option<SocketAddr>, // the listener, woken by close
@@ -687,11 +699,12 @@ impl Server {
                 );
                 anyhow::bail!("Invalid join code");
             }
-            if !u.steam.is_empty() && uid::steam_id64(&u.steam) != Some(peer) {
+            if uid::steam_id64(&u.game) != Some(peer)
+                || (!u.steam.is_empty() && uid::steam_id64(&u.steam) != Some(peer)) {
                 logf!(
                     log,
-                    "sdr-link: stream from {peer} refused: its hello claims Steam id {:?}",
-                    u.steam
+                    "sdr-link: stream from {peer} refused: its hello claims Steam id {:?}, game id {:?}",
+                    u.steam, u.game
                 );
                 anyhow::bail!("Steam id does not match the connection");
             }
@@ -714,6 +727,7 @@ impl Server {
             sdr,
             |u| {
                 accept(u)?;
+                u.tunnel &= sdr && self.opt.bridge.as_ref().is_some_and(|b| b.has_relay());
                 self.note_guest_mod(&u.name, u.r#mod.as_ref());
                 Ok(())
             },
@@ -784,20 +798,11 @@ impl Server {
             "user/time" => Ok(Some(now_seconds())),
             "insight/event" => Ok(None),
             "code/redeem" => Ok(Some(json!({"code": 0}))),
-            "instance/get" => self.instance_get(args, p),
+            "instance/get" => self.instance_get(p),
             "instance/ingame" => Ok(Some(json!({"inGame": false}))),
             _ if cmd.starts_with("lobby/") => self.lobby_command(cmd, args, p),
             _ => Err(anyhow!("Unknown command {cmd}")),
         }
-    }
-
-    /// Proxies a command to the host's master; None when we are not linked to a host.
-    fn forward(&self, cmd: &str, args: Option<&RawValue>) -> Option<anyhow::Result<Value>> {
-        let cl = self.uplink()?;
-        Some(
-            cl.call(cmd, args.map(ToOwned::to_owned))
-                .map(|r| from_raw(r.as_deref())),
-        )
     }
 
     /// The link to the host's master, None when we are not a guest.
@@ -814,18 +819,82 @@ impl Server {
     /// SERVER-CONTRACT §2: the serverID decides the transport.
     /// "R<host>:<port>:<pass>" makes the game's host speak RelayP2P and its
     /// guests WServer, both against our relay.
-    fn instance_get(&self, args: Option<&RawValue>, p: &PeerRef) -> Out {
+    ///
+    /// Only the game that starts asks (Lobby.setupPlatform), so only our own
+    /// one is answered. A guest never needs it: the host's game sends the
+    /// serverID in a lobby message (guest_relay_addr).
+    fn instance_get(&self, p: &PeerRef) -> Out {
         if p.remote() {
-            // A guest asking the host's master: hand out our public endpoint.
-            let addr = self
-                .public_addr()
-                .map_err(|e| anyhow!("no public address: {e:#}"))?;
-            return Ok(Some(self.instance_answer(&addr)));
+            return Err(anyhow!("Only the host can start the game"));
         }
-        if let Some(r) = self.forward("instance/get", args) {
-            return r.map(Some); // we are a guest: the host's master decides
+        let v = match self.uplink() {
+            Some(cl) => self.inherited_start(&cl, p),
+            None => self.start_answer(),
+        };
+        let id = text(&v, "serverID");
+        self.lobbies().running = if uid::is_steam(&id) {
+            Some(Transport::Sdr)
+        } else if id.starts_with('R') {
+            Some(Transport::Direct)
+        } else {
+            None // refused: no game starts
+        };
+        Ok(Some(v))
+    }
+
+    /// The start of a lobby whose host left it to this guest. The relay stays on
+    /// the old host's PC and takes only that PC's game as the host, and the
+    /// others have no route to ours; Steam needs neither. So the game runs over
+    /// Steam when every player is on it, else the player is told what to do (not
+    /// a platform id, so the game shows it, as in start_answer).
+    fn inherited_start(&self, cl: &link::Client, p: &PeerRef) -> Value {
+        let me = p.game_id();
+        let id = self.state().joined.clone();
+        let info = cl
+            .call("lobby/info", Some(to_raw(&json!({"id": id}))))
+            .map_or(Value::Null, |r| from_raw(r.as_deref()));
+        let steam = |u: &Value| u["id"].as_str().is_some_and(uid::is_steam);
+        let all_steam = info["users"]
+            .as_array()
+            .is_some_and(|u| u.iter().all(steam));
+        if self.opt.transport != MODE_DIRECT
+            && info["owner"] == me.as_str()
+            && uid::is_steam(&me)
+            && all_steam
+            && self.sdr_ready()
+        {
+            logf!(
+                self.opt.log,
+                "master: game start: the host left lobby {id} to us: the game's Steam path ({me})"
+            );
+            return json!({"serverID": me});
         }
-        Ok(Some(self.start_answer()))
+        logf!(
+            self.opt.log,
+            "master: game start REFUSED: lobby {id} is on another player's PC and not everyone can play over Steam"
+        );
+        json!({"serverID":
+            "Игра не может начаться: хост вышел из лобби. Создай своё лобби и пригласи игроков заново. / \
+             The game cannot start: the host left the lobby. Create your own lobby and invite the players again."
+        })
+    }
+
+    fn sdr_ready(&self) -> bool {
+        self.opt.sdr_status.as_ref().is_some_and(|f| f().ok)
+    }
+
+    /// Why p cannot enter the game that already runs: its link cannot carry
+    /// that game's transport (a REFUSE_FIELD value). Its game would load for
+    /// 300 s and fail.
+    fn wrong_transport(&self, p: &PeerRef) -> Option<&'static str> {
+        match self.lobbies().running? {
+            // An older guest has no way to the relay over Steam.
+            Transport::Direct if p.over_sdr() && !p.tunnel() => Some(modcheck::REFUSE_RELAY),
+            Transport::Sdr if p.remote() && !uid::is_steam(&p.game_id()) => {
+                Some(modcheck::REFUSE_STEAM)
+            }
+            _ => None,
+        }
     }
 
     /// The serverID must carry a password field: the client's RelayP2P parser
@@ -857,36 +926,30 @@ impl Server {
     ///     in the start message to the route it joined over, guest_relay_addr);
     ///   - every guest over the SDR bridge (a Steam join): the host's Steam id,
     ///     which the game's patched callback turns into its vanilla Steam path;
-    ///   - both kinds: a message naming the Steam players. It is not a platform
-    ///     id, so the same callback shows it and the start fails cleanly;
-    ///   - a lobby made under transport sdr whose members all have Steam ids:
-    ///     the host's id, what the game's own isSteamOnly test chose.
+    ///   - both kinds: our relay, which the Steam guests reach through the
+    ///     bridge (sdrbridge::tunnel). Those with an older wartales-mp cannot:
+    ///     then a message naming them. It is not a platform id, so the same
+    ///     callback shows it and the start fails cleanly;
     ///
     /// Transport direct keeps the relay whatever the links.
     fn start_answer(&self) -> Value {
         let relay = self.instance_answer(&format!("127.0.0.1:{}", self.opt.relay_port));
-        if self.opt.transport == MODE_DIRECT {
-            return relay;
-        }
         let mut host: Option<PeerRef> = None;
         let (mut steam, mut direct) = (Vec::new(), Vec::new());
-        let mut steam_only = String::new(); // the owner of an SDR lobby of Steam ids only
+        let mut stuck = Vec::new(); // those of steam that cannot reach our relay
         {
             let l = self.lobbies();
             if let Some(lb) = l.by_id.get(&l.invite_lobby) {
-                if lb.transport == Transport::Sdr && !lb.users.is_empty() {
-                    steam_only.clone_from(&lb.owner);
-                }
                 for u in &lb.users {
-                    if !uid::is_steam(&u.id) {
-                        steam_only.clear();
-                    }
                     if !u.peer.remote() {
                         if u.id == lb.owner {
                             host = Some(u.peer.clone());
                         }
                     } else if u.peer.over_sdr() {
                         steam.push(u.name.clone());
+                        if !u.peer.tunnel() {
+                            stuck.push(u.name.clone());
+                        }
                     } else {
                         direct.push(u.name.clone());
                     }
@@ -895,13 +958,6 @@ impl Server {
         }
         let log = &self.opt.log;
         let host_game = host.map_or_default(|h| h.game_id());
-        if !steam_only.is_empty() {
-            logf!(
-                log,
-                "master: game start: SDR lobby of Steam ids: the game's Steam path ({steam_only})"
-            );
-            return json!({"serverID": steam_only});
-        }
         if steam.is_empty() {
             logf!(
                 log,
@@ -910,7 +966,7 @@ impl Server {
             );
             return relay;
         }
-        if direct.is_empty() && uid::is_steam(&host_game) {
+        if self.opt.transport != MODE_DIRECT && direct.is_empty() && uid::is_steam(&host_game) {
             logf!(
                 log,
                 "master: game start: {} guest(s), all over SDR: the game's Steam path ({host_game})",
@@ -918,14 +974,23 @@ impl Server {
             );
             return json!({"serverID": host_game});
         }
-        if direct.is_empty() {
+        if stuck.is_empty() {
+            logf!(
+                log,
+                "master: game start: over SDR: {}; over a direct link: {}: our relay for all",
+                steam.join(", "),
+                direct.join(", ")
+            );
+            return relay;
+        }
+        if direct.is_empty() && !uid::is_steam(&host_game) {
             logf!(
                 log,
                 "master: game start REFUSED: the guests joined over SDR, but the host has no Steam id"
             );
             return json!({"serverID": "Игра не может начаться: у хоста нет Steam id. / The game cannot start: the host has no Steam id."});
         }
-        let names = steam.join(", ");
+        let names = stuck.join(", ");
         logf!(
             log,
             "master: game start REFUSED: mixed lobby, over SDR: {names}; over a direct link: {}",

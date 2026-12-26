@@ -117,7 +117,7 @@ fn is(p: *mut c_void, s: &'static u8) -> bool {
 }
 
 fn slot(channel: i32) -> bool {
-    (0..8).contains(&channel) || channel == 100
+    (0..8).contains(&channel) || matches!(channel, 100 | 101)
 }
 
 unsafe extern "C" fn msg_free(m: *mut Msg) {

@@ -6,7 +6,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail};
 use serde_json::value::{to_raw_value, RawValue};
@@ -31,10 +31,22 @@ pub(super) const DIRECT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Bounds commands over the SDR link, so that a dead host surfaces before the
 /// game's own 20 s timeout even after a direct attempt.
-const SDR_CALL_TIMEOUT: Duration = Duration::from_secs(8);
+pub(super) const SDR_CALL_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Outlasts a search that started just now, so its end is seen, not cut off.
 const LAN_END: Duration = punch::lan::WAIT.saturating_add(Duration::from_millis(500));
+
+/// Bounds the question whether the host we are still linked to knows a new
+/// code: a live one answers at once, a dead one must leave time for the code's
+/// own routes.
+pub(super) const UPLINK_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Bounds the probes of a cascade, which may follow UPLINK_PROBE_TIMEOUT: the
+/// answer must beat the game's 20 s command timeout.
+const CASCADE_BUDGET: Duration = Duration::from_secs(17);
+
+/// What a probe gets even when the budget is spent.
+const MIN_PROBE: Duration = Duration::from_secs(1);
 
 /// How long the LAN search goes first: a host on the same network answers
 /// within milliseconds, and its address beats a detour over the router.
@@ -158,7 +170,7 @@ impl Server {
         p: &PeerRef,
     ) -> anyhow::Result<Value> {
         let log = &self.opt.log;
-        let user = link::User {
+        let mut user = link::User {
             id: p.user_id(),
             name: p.name(),
             steam: p.steam_id(),
@@ -166,18 +178,18 @@ impl Server {
             key: 0,
             r#mod: self.local_mod(),
             nonce: self.nonce,
+            tunnel: false,
         };
+        let deadline = Instant::now() + CASCADE_BUDGET;
         let mut failures: Vec<String> = Vec::new();
         let mut try_route = |what: &str,
                              relay: &str,
                              dial: &dyn Fn() -> io::Result<ConnRef>,
                              key: u32,
                              probe: Duration| {
-            let u = link::User {
-                key,
-                ..user.clone()
-            };
-            self.probe_route(&u, args, what, relay, dial(), probe)
+            user.key = key;
+            user.tunnel = !relay.is_empty();
+            self.probe_route(&user, args, what, relay, dial(), probe, deadline)
         };
         let key = c.steam.map_or(0, |s| s.key);
         let mut lan = self.lan_search(c, args, false);
@@ -236,7 +248,10 @@ impl Server {
                 Some(b) => {
                     let (ready, why) = b.ready();
                     if ready {
-                        match try_route(&what, "", &|| b.dial(target), st.key, SDR_CALL_TIMEOUT) {
+                        // "": no way for the game, the lobby still works.
+                        let relay = b.relay_addr(target).unwrap_or_default();
+                        match try_route(&what, &relay, &|| b.dial(target), st.key, SDR_CALL_TIMEOUT)
+                        {
                             Ok(v) => return Ok(v),
                             Err(f) => failures.push(f),
                         }
@@ -333,7 +348,9 @@ impl Server {
     }
 
     /// One route of the cascade over an open (or failed) connection: the link,
-    /// then the probe command. The host's LobbyInfo, or the failure line.
+    /// then the probe command, which waits for probe but not past deadline.
+    /// The host's LobbyInfo, or the failure line.
+    #[allow(clippy::too_many_arguments)]
     fn probe_route(
         &self,
         u: &link::User,
@@ -342,6 +359,7 @@ impl Server {
         relay: &str,
         conn: io::Result<ConnRef>,
         probe: Duration,
+        deadline: Instant,
     ) -> Result<Value, String> {
         let log = &self.opt.log;
         let fail = |e: &dyn std::fmt::Display| {
@@ -352,8 +370,13 @@ impl Server {
         let cl = self
             .attach_link(conn, u, what, relay, probe)
             .map_err(|e| fail(&e))?;
+        let left = deadline.saturating_duration_since(Instant::now());
         let r = cl
-            .call("lobby/resolveShortCode", normalize_resolve_args(args))
+            .call_within(
+                "lobby/resolveShortCode",
+                normalize_resolve_args(args),
+                probe.min(left).max(MIN_PROBE),
+            )
             .map(|r| from_raw(r.as_deref()))
             .and_then(|v| {
                 if is_lobby_info(&v) {
@@ -407,8 +430,9 @@ impl Server {
 
     /// Runs the guest side of a link over c and makes it the master's uplink.
     /// probe bounds each command over it. relay is the host endpoint a direct
-    /// route dialed ("" over SDR): the game's relay address in the host's
-    /// lobby messages is rewritten to it (guest_relay_addr).
+    /// route dialed, or the bridge's relay_addr ("" without one): the game's
+    /// relay address in the host's lobby messages is rewritten to it
+    /// (guest_relay_addr).
     pub(super) fn attach_link(
         &self,
         c: ConnRef,
@@ -418,6 +442,11 @@ impl Server {
         probe: Duration,
     ) -> io::Result<Arc<link::Client>> {
         let (me, me2) = (self.me.clone(), self.me.clone());
+        let sdr_host = if relay.is_empty() {
+            Some(0)
+        } else {
+            self.opt.bridge.as_ref().and_then(|b| b.relay_host(relay))
+        };
         let (what1, what2, relay) = (what.to_string(), what.to_string(), relay.to_string());
         // on_close must see the client it belongs to, which exists only once
         // dial_conn returned.
@@ -460,6 +489,9 @@ impl Server {
             },
         )?;
         cl.set_call_timeout(probe);
+        if let Some(host) = sdr_host {
+            cl.set_sdr_host(host);
+        }
         self.state().client = Some(cl.clone());
         let _ = attached.send(Arc::downgrade(&cl));
         // Over SDR this only means the hello left; the first reply (or the
@@ -688,9 +720,10 @@ impl Server {
     /// (Lobby.setupPlatform callback @26421) and sends it to them in a lobby
     /// message (StartClients; a drop-in joiner gets game.options.multi.serverID
     /// the same way), which our masters carry as lobby/chat. On another PC that
-    /// address is the guest's own machine, so a guest's master that joined over
-    /// a direct route puts the address it dialed (route, "ip:port") in its place
-    /// before the message reaches its game; a link over SDR is left alone.
+    /// address is the guest's own machine, so a guest's master puts the
+    /// address it joined over (route, "ip:port") in its place before the
+    /// message reaches its game: the endpoint it dialed, or the bridge's
+    /// relay_addr over SDR.
     pub(super) fn guest_relay_addr(
         &self,
         args: Option<Box<RawValue>>,

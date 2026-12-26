@@ -16,7 +16,7 @@ pub struct LobbyInvite {
     pub invite: String,
 }
 
-type Inboxes = Arc<Mutex<HashMap<u64, VecDeque<(u64, Vec<u8>)>>>>;
+type Inboxes = Arc<Mutex<HashMap<(u64, i32), VecDeque<(u64, Vec<u8>)>>>>;
 
 /// The fake SDR network.
 pub struct Switch {
@@ -51,7 +51,9 @@ impl Switch {
     }
 
     fn endpoint(&self, id: u64, status: Status) -> Arc<Endpoint> {
-        self.inboxes.lock().unwrap().entry(id).or_default();
+        for ch in [super::CHANNEL, super::GAME_CHANNEL] {
+            self.inboxes.lock().unwrap().entry((id, ch)).or_default();
+        }
         Arc::new(Endpoint {
             id,
             status: Mutex::new(status),
@@ -109,11 +111,11 @@ impl Wire for Endpoint {
         self.status.lock().unwrap().clone()
     }
 
-    fn send(&self, peer: u64, msg: &[u8]) -> Result<(), String> {
+    fn send(&self, peer: u64, channel: i32, msg: &[u8]) -> Result<(), String> {
         if !self.status().ok {
             return Err("SDR not ready".into());
         }
-        match self.inboxes.lock().unwrap().get_mut(&peer) {
+        match self.inboxes.lock().unwrap().get_mut(&(peer, channel)) {
             Some(q) => {
                 q.push_back((self.id, msg.to_vec()));
                 Ok(())
@@ -122,11 +124,11 @@ impl Wire for Endpoint {
         }
     }
 
-    fn recv(&self) -> Vec<(u64, Vec<u8>)> {
+    fn recv(&self, channel: i32) -> Vec<(u64, Vec<u8>)> {
         self.inboxes
             .lock()
             .unwrap()
-            .get_mut(&self.id)
+            .get_mut(&(self.id, channel))
             .map_or_default(|q| q.drain(..).collect())
     }
 
