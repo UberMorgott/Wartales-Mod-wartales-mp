@@ -25,6 +25,9 @@
 // boat of those entries (entries are never mutated: callers may pass cdb data).
 // Vanilla then pays and succeeds. Order: own -> chest -> boat -> other players.
 //
+// Inventory.use on another player's inventory now sends the entry's quality too
+// (vanilla sends null, and the owner took any stack of that kind).
+//
 // Dialogs (Dialog.hx): Classic dialogs are treated like Confession ones (vanilla
 // type 11143): the choice is allowed when the acting player has the item or the
 // party has it (GlobalInventory flags global|me|others|chest, never equipped),
@@ -1754,6 +1757,37 @@ fn apply_dialog(code: &mut Bytecode, d: Dialog) {
     );
 }
 
+/// `(fi, at, op)`: Inventory.use without authority sends `netUse(item, stolenFirst,
+/// count, null)` though netUse carries the quality to the owner's `_use`, which then
+/// takes any stack of that kind. The `Null` becomes the caller's quality.
+fn plan_quality(code: &Bytecode, m: &Consume) -> Result<(usize, usize, Opcode)> {
+    let fi = fun_index(code, m.use_)?;
+    let f = &code.functions[fi];
+    let at = f
+        .ops
+        .iter()
+        .position(|op| matches!(op, Opcode::CallN { fun, .. } if fname(code, *fun) == "netUse"))
+        .context("Inventory.use: no netUse")?;
+    let Some((_, args)) = call_target(&f.ops[at]) else {
+        unreachable!()
+    };
+    let (Some(&q), 5) = (args.last(), args.len()) else {
+        bail!("Inventory.use: netUse arguments changed");
+    };
+    match f.ops[at - 1] {
+        Opcode::Null { dst } if dst == q && f.regs[q.0 as usize] == m.null_i32 => Ok((
+            fi,
+            at - 1,
+            Opcode::Mov {
+                dst: q,
+                src: Reg(4),
+            },
+        )),
+        Opcode::Mov { dst, src: Reg(4) } if dst == q => bail!("Inventory.use: already applied"),
+        _ => bail!("Inventory.use: netUse quality is not null"),
+    }
+}
+
 /// Pays with-chest costs from the other players too and gives Classic dialogs the
 /// party scope, or leaves `code` untouched and logs why.
 pub(crate) fn patch_party_inventory(code: &mut Bytecode) {
@@ -1771,6 +1805,13 @@ pub(crate) fn patch_party_inventory(code: &mut Bytecode) {
             return;
         }
     };
+    let quality = match plan_quality(code, &m) {
+        Ok(q) => q,
+        Err(e) => {
+            crate::skipped(format!("party inventory skipped: {e:#}"));
+            return;
+        }
+    };
     let use_list = code.functions[m.use_list_fi].findex;
     let dialog = plan_dialog(code, use_list);
     let snap = Snap::take(code);
@@ -1781,6 +1822,8 @@ pub(crate) fn patch_party_inventory(code: &mut Bytecode) {
         snap.restore(code);
         return;
     }
+    let (fi, at, op) = quality;
+    code.functions[fi].ops[at] = op;
     match dialog {
         Ok(d) => apply_dialog(code, d),
         Err(e) => crate::skipped(format!("party inventory dialogs skipped: {e:#}")),
@@ -2558,6 +2601,35 @@ mod tests {
         (left, used)
     }
 
+    /// Without authority, Inventory.use sends the requested quality to the owner.
+    #[test]
+    fn remote_use_keeps_quality() {
+        for image in images() {
+            let mut code = read(&image);
+            patch_party_inventory(&mut code);
+            let m = consume_refs(&code, &types(&code).unwrap()).unwrap();
+            let (host, _) = field(&code, m.inv_t, "__host").unwrap();
+            for q in [V::I(0), V::I(2), V::Null] {
+                let stub = |c: &mut crate::testsim::Core, f: RefFun, a: &[V]| {
+                    Some(match fname(&code, f) {
+                        "hasAuthority" => V::B(false),
+                        "netUse" => {
+                            c.log.push(("netUse", a.to_vec()));
+                            V::Null
+                        }
+                        n => panic!("{n}"),
+                    })
+                };
+                let mut sim = Sim::new(&code, 0, stub, |_, _, _| V::Null);
+                let h = sim.c.obj(&[]);
+                let inv = sim.c.obj(&[(host, h)]);
+                let args = vec![inv, V::S("Ale".into()), V::B(true), V::I(1), q];
+                sim.run(m.use_, args.clone());
+                assert_eq!(sim.c.take("netUse"), [args]);
+            }
+        }
+    }
+
     /// Items of a player who left never pay: vanilla gets the untouched list (and
     /// refuses it) unless the connected players cover the cost.
     #[test]
@@ -2597,11 +2669,13 @@ mod tests {
         let d = plan_dialog(&orig, ul).expect("plan dialog");
         assert_eq!(d.edits.len(), 16);
         assert_eq!(d.ints.len(), 4);
+        let (qfi, qat, _) = plan_quality(&orig, &m).expect("plan quality");
         let edited: Vec<(usize, usize)> = d
             .edits
             .iter()
             .map(|e| (e.fi, e.at))
             .chain(d.ints.iter().map(|(fi, at, _)| (*fi, *at)))
+            .chain([(qfi, qat)])
             .collect();
         let mut code = read(image);
         patch_party_inventory(&mut code);
