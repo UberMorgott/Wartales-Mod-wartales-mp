@@ -33,6 +33,10 @@
 // (getFormattedItem), and the cost is paid with checkChest = true. Tavern event
 // dialogs keep their own tavern stock path.
 //
+// A player who left (`BasePlayer.connected` false) stays in `state.players`, but
+// nobody can take items out of their inventory: partyPrepare skips them, and so do
+// the counts below (F_LIVE).
+//
 // Displays: hasItemWithChest / countWithChest also count the other players
 // (patch_party_counts); the injury heal panel's remedy list and the injury
 // tooltip's "remedy available" test (inlined GlobalInventory iterations, flags
@@ -62,6 +66,10 @@ const F_GLOBAL: i32 = 1;
 const F_PLAYER: i32 = 2;
 const F_OTHERS: i32 = 4;
 const F_CHEST: i32 = 256;
+/// Ours (vanilla uses bits 0-9): F_OTHERS skips players who are not connected.
+const F_LIVE: i32 = 1 << 20;
+/// The other players a cost can be paid from.
+const F_PARTY: i32 = F_OTHERS | F_LIVE;
 
 struct T {
     void: RefType,
@@ -104,6 +112,7 @@ struct Consume {
     proxy_array: (RefField, RefType),
     player_t: RefType,
     player_inv: RefField,
+    player_conn: RefField,
     count: RefFun,
     use_: RefFun,
     is_global: RefFun,
@@ -313,6 +322,7 @@ fn consume_refs(code: &Bytecode, t: &T) -> Result<Consume> {
     if pit != inv_t {
         bail!("BasePlayer.inventory is not st.Inventory");
     }
+    let player_conn = connected_field(code, player_t)?;
     let dbg_file = ul
         .debug_info
         .as_ref()
@@ -352,6 +362,7 @@ fn consume_refs(code: &Bytecode, t: &T) -> Result<Consume> {
         proxy_array,
         player_t,
         player_inv,
+        player_conn,
         count,
         use_,
         is_global,
@@ -366,6 +377,119 @@ type GameRefs = (
     (RefField, RefType),
     RefField,
 );
+
+/// `BasePlayer.connected`: false once a client is lost (replicated by the host).
+fn connected_field(code: &Bytecode, player_t: RefType) -> Result<RefField> {
+    let (f, t) = field(code, player_t, "connected")?;
+    if !matches!(code.types[t.0], Type::Bool) {
+        bail!("BasePlayer.connected is not Bool");
+    }
+    Ok(f)
+}
+
+/// Where a GlobalInventory iteration has reached another player.
+struct Guard {
+    fi: usize,
+    at: usize,
+    /// The next player of the loop.
+    next: usize,
+    player: Reg,
+    flags: Reg,
+    conn: RefField,
+    i32_: RefType,
+    bool_: RefType,
+}
+
+/// Flag edits and the two loops they reach.
+type Guarded<T> = (Vec<T>, [Guard; 2]);
+
+/// The `flags & 4` loop over `state.players` in function `fi`:
+/// `if (p == me) continue; NullCheck p; <at>`.
+fn plan_guard(code: &Bytecode, fi: usize) -> Result<Guard> {
+    let f = &code.functions[fi];
+    let o = &f.ops;
+    let what = s(code, f.name);
+    let player_t = obj_type(code, "ent.BasePlayer")?;
+    let conn = connected_field(code, player_t)?;
+    let mut hits = vec![];
+    for i in 0..o.len().saturating_sub(2) {
+        let (Some((c, F_OTHERS)), Opcode::And { dst, a, b }, Opcode::JNotEq { a: x, b: y, .. }) =
+            (int_value(code, &o[i]), &o[i + 1], &o[i + 2])
+        else {
+            continue;
+        };
+        if *b != c || x != dst || *y != c {
+            continue;
+        }
+        let end = jump_targets(f, i + 2)[0].min(o.len());
+        for j in i + 3..end.saturating_sub(2) {
+            let (Opcode::UnsafeCast { dst: p, .. }, Opcode::JEq { a: q, b: me, .. }) =
+                (&o[j], &o[j + 1])
+            else {
+                continue;
+            };
+            if p == q
+                && f.regs[p.0 as usize] == player_t
+                && f.regs[me.0 as usize] == player_t
+                && matches!(o[j + 2], Opcode::NullCheck { reg } if reg == *p)
+            {
+                hits.push(Guard {
+                    fi,
+                    at: j + 3,
+                    next: jump_targets(f, j + 1)[0],
+                    player: *p,
+                    flags: *a,
+                    conn,
+                    i32_: f.regs[c.0 as usize],
+                    bool_: prim_type(code, "Bool", |t| matches!(t, Type::Bool))?,
+                });
+            }
+        }
+    }
+    let n = hits.len();
+    let (Some(g), 1) = (hits.pop(), n) else {
+        bail!("{what}: {n} other-players loops (want 1)");
+    };
+    if matches!(o[g.at], Opcode::Field { field, obj, .. } if field == conn && obj == g.player) {
+        bail!("{what}: already applied");
+    }
+    if g.next <= g.at || (0..o.len()).any(|i| jump_targets(f, i).contains(&g.at)) {
+        bail!("{what}: other-players loop shape");
+    }
+    Ok(g)
+}
+
+/// `if (!p.connected && (flags & F_LIVE) == F_LIVE) continue;`. Vanilla callers
+/// (script conditions on unique items) never set F_LIVE and keep counting everyone.
+fn apply_guard(code: &mut Bytecode, g: &Guard) {
+    let live = int_const(code, F_LIVE);
+    let f = &mut code.functions[g.fi];
+    let (b, k, x) = (new_reg(f, g.bool_), new_reg(f, g.i32_), new_reg(f, g.i32_));
+    insert_ops(
+        f,
+        g.at,
+        vec![
+            Opcode::Field {
+                dst: b,
+                obj: g.player,
+                field: g.conn,
+            },
+            Opcode::JTrue { cond: b, offset: 3 },
+            Opcode::Int { dst: k, ptr: live },
+            Opcode::And {
+                dst: x,
+                a: g.flags,
+                b: k,
+            },
+            // op at + 4 -> next + 5
+            Opcode::JEq {
+                a: x,
+                b: k,
+                offset: (g.next - g.at) as i32,
+            },
+        ],
+    );
+}
 
 /// `$Game` class global, `inst`, `state`, `isAuth`.
 fn game_refs(code: &Bytecode) -> Result<GameRefs> {
@@ -463,7 +587,8 @@ fn load_entry(a: &mut Asm, m: &Consume, r: &R, idx: Reg, c: Reg, skip: &'static 
     a.op(Opcode::ToVirtual { dst: c, src: r.d });
 }
 
-/// `pinv = players[j].inventory`; null or `this` -> `skip`.
+/// `pinv = players[j].inventory`; null, `this` or a player who left -> `skip`
+/// (nobody is there to run the owner-routed `use`).
 fn load_player(a: &mut Asm, m: &Consume, r: &R, skip: &'static str) {
     a.op(Opcode::Field {
         dst: r.raw,
@@ -483,6 +608,18 @@ fn load_player(a: &mut Asm, m: &Consume, r: &R, skip: &'static str) {
         skip,
     );
     a.op(Opcode::UnsafeCast { dst: r.p, src: r.d });
+    a.op(Opcode::Field {
+        dst: r.b,
+        obj: r.p,
+        field: m.player_conn,
+    });
+    a.jmp(
+        Opcode::JFalse {
+            cond: r.b,
+            offset: 0,
+        },
+        skip,
+    );
     a.op(Opcode::Field {
         dst: r.pinv,
         obj: r.p,
@@ -1304,6 +1441,16 @@ fn plan_dialog(code: &Bytecode, use_list: RefFun) -> Result<Dialog> {
                 .iter()
                 .any(|x| matches!(call_target(x), Some((f, _)) if f == has_count));
             if calls_count {
+                // vanilla flags 7 | 256
+                let sevens: Vec<usize> = (i + 3..end)
+                    .filter(|&k| {
+                        matches!(int_value(code, &o[k]), Some((_, v)) if v == F_GLOBAL | F_PLAYER | F_OTHERS)
+                    })
+                    .collect();
+                let [k] = sevens[..] else {
+                    bail!("displayChoices: allowed flags changed");
+                };
+                ints.push((dci, k, F_GLOBAL | F_PLAYER | F_PARTY));
                 edits.push(Edit {
                     fi: dci,
                     at: i + 1,
@@ -1532,7 +1679,7 @@ fn plan_dialog(code: &Bytecode, use_list: RefFun) -> Result<Dialog> {
     if v != F_CHEST {
         bail!("getFormattedItem: chest flags {v}");
     }
-    ints.push((gfi, ii, F_GLOBAL | F_PLAYER | F_OTHERS | F_CHEST));
+    ints.push((gfi, ii, F_GLOBAL | F_PLAYER | F_PARTY | F_CHEST));
     let pl = args[5];
     let pi = (0..first_count)
         .rev()
@@ -1569,7 +1716,7 @@ fn plan_dialog(code: &Bytecode, use_list: RefFun) -> Result<Dialog> {
             second.len()
         );
     };
-    ints.push((gfi, or_at, F_CHEST | F_OTHERS));
+    ints.push((gfi, or_at, F_CHEST | F_PARTY));
     // formatItemCost: the chest count also counts the other players.
     let fci = fun_index(code, fmt_cost.findex)?;
     let c_at = fmt_cost
@@ -1585,7 +1732,7 @@ fn plan_dialog(code: &Bytecode, use_list: RefFun) -> Result<Dialog> {
     if v != F_CHEST {
         bail!("formatItemCost: chest flags {v}");
     }
-    ints.push((fci, ii, F_CHEST | F_OTHERS));
+    ints.push((fci, ii, F_CHEST | F_PARTY));
     Ok(Dialog { edits, ints })
 }
 
@@ -1677,7 +1824,7 @@ fn plan_count_flags(
             if *dst == flags && *a == flags && *b == x {
                 match v {
                     2 => return Ok((fi, i)),
-                    v if v == 2 | F_OTHERS => bail!("already applied"),
+                    v if v == F_PLAYER | F_PARTY => bail!("already applied"),
                     _ => {}
                 }
             }
@@ -1690,22 +1837,32 @@ fn plan_count_flags(
 /// count the other players' inventories, matching what partyPrepare lets them pay
 /// with. Skipped (logged) on mismatch.
 pub(crate) fn patch_party_counts(code: &mut Bytecode) {
-    let plan = || -> Result<Vec<(usize, usize)>> {
+    let plan = || -> Result<Guarded<(usize, usize)>> {
         let gi_t = obj_type(code, "st.player.GlobalInventory")?;
         let has_count = method(code, gi_t, "hasItemCount")?.findex;
         let get_count = method(code, gi_t, "getItemCount")?.findex;
-        Ok(vec![
-            plan_count_flags(code, "hasItemWithChest", has_count, 4)?,
-            plan_count_flags(code, "countWithChest", get_count, 3)?,
-        ])
+        let best = method(code, gi_t, "findBestMatch")?.findex;
+        Ok((
+            vec![
+                plan_count_flags(code, "hasItemWithChest", has_count, 4)?,
+                plan_count_flags(code, "countWithChest", get_count, 3)?,
+            ],
+            [
+                plan_guard(code, fun_index(code, get_count)?)?,
+                plan_guard(code, fun_index(code, best)?)?,
+            ],
+        ))
     };
     match plan() {
-        Ok(sites) => {
-            let ptr = int_const(code, 2 | F_OTHERS);
+        Ok((sites, guards)) => {
+            let ptr = int_const(code, F_PLAYER | F_PARTY);
             for (fi, at) in &sites {
                 if let Opcode::Int { ptr: p, .. } = &mut code.functions[*fi].ops[*at] {
                     *p = ptr;
                 }
+            }
+            for g in &guards {
+                apply_guard(code, g);
             }
             eprintln!(
                 "patched party counts fn@{} fn@{}: with-chest counts include the other players",
@@ -1738,7 +1895,7 @@ fn plan_iter_flags(code: &Bytecode, class: &str, name: &str) -> Result<(usize, u
         }
         match va {
             F_PLAYER => sites.push((i, ra)),
-            v if v == F_PLAYER | F_OTHERS => bail!("{class}.{name}: already applied"),
+            v if v == F_PLAYER | F_PARTY => bail!("{class}.{name}: already applied"),
             _ => {}
         }
     }
@@ -1787,7 +1944,7 @@ fn plan_button_flags(code: &Bytecode) -> Result<(usize, usize)> {
         int_set_before(code, f, args[3], c_at).context("Button.syncText: flags not constant")?;
     match v {
         F_CHEST => Ok((fi, ii)),
-        v if v == F_CHEST | F_OTHERS => bail!("Button.syncText: already applied"),
+        v if v == F_CHEST | F_PARTY => bail!("Button.syncText: already applied"),
         v => bail!("Button.syncText: chest flags {v}"),
     }
 }
@@ -1799,23 +1956,29 @@ fn plan_button_flags(code: &Bytecode) -> Result<(usize, usize)> {
 /// on mismatch.
 pub(crate) fn patch_party_lists(code: &mut Bytecode) {
     // (function index, op index, new flags value)
-    let plan = || -> Result<Vec<(usize, usize, i32)>> {
+    let plan = || -> Result<Guarded<(usize, usize, i32)>> {
         let heal = plan_iter_flags(code, "ui.win.InjuryHealPanel", "init")?;
         let tip = plan_iter_flags(code, "battle.ui.comp.StatusIcon", "getTipContent")?;
         let button = plan_button_flags(code)?;
-        Ok(vec![
-            (heal.0, heal.1, F_PLAYER | F_OTHERS),
-            (tip.0, tip.1, F_PLAYER | F_OTHERS),
-            (button.0, button.1, F_CHEST | F_OTHERS),
-        ])
+        Ok((
+            vec![
+                (heal.0, heal.1, F_PLAYER | F_PARTY),
+                (tip.0, tip.1, F_PLAYER | F_PARTY),
+                (button.0, button.1, F_CHEST | F_PARTY),
+            ],
+            [plan_guard(code, heal.0)?, plan_guard(code, tip.0)?],
+        ))
     };
     match plan() {
-        Ok(sites) => {
+        Ok((sites, guards)) => {
             for (fi, at, value) in &sites {
                 let ptr = int_const(code, *value);
                 if let Opcode::Int { ptr: p, .. } = &mut code.functions[*fi].ops[*at] {
                     *p = ptr;
                 }
+            }
+            for g in &guards {
+                apply_guard(code, g);
             }
             eprintln!(
                 "patched party lists fn@{} fn@{} fn@{}: remedies and cost buttons include the other players",
@@ -2253,6 +2416,167 @@ pub(crate) fn patch_party_activities(code: &mut Bytecode) {
 mod tests {
     use super::*;
     use crate::asm::testutil::*;
+    use crate::testsim::{Sim, V};
+    use std::collections::HashMap;
+
+    /// DX11 and OpenGL images; none (nothing is tested) without the game.
+    fn images() -> Vec<Vec<u8>> {
+        [HLBOOT, r"D:\Steam\steamapps\common\Wartales\sdlboot.dat"]
+            .iter()
+            .filter_map(|p| std::fs::read(p).ok())
+            .collect()
+    }
+
+    /// Ops `apply_guard` inserts.
+    const GUARD: usize = 5;
+
+    /// `b` is `a` plus the guard; whether the patched loop skips a player.
+    fn check_guard(a: &Bytecode, b: &Bytecode, fi: usize) {
+        let g = plan_guard(a, fi).expect("guard");
+        let f = &b.functions[fi];
+        check_types(b, f, g.at..g.at + GUARD);
+        check_flow(f);
+        assert!(unreachable_ops(f).is_empty());
+        assert!(plan_guard(b, fi).is_err());
+        let skips = |connected: bool, flags: i32| {
+            let mut sim = Sim::new(b, b.functions.len(), |_, _, _| None, |_, _, _| V::Null);
+            let mut r = vec![V::Null; f.regs.len()];
+            r[g.player.0 as usize] = sim.c.obj(&[(g.conn, V::B(connected))]);
+            r[g.flags.0 as usize] = V::I(flags);
+            let (next, body) = (g.next + GUARD, g.at + GUARD);
+            sim.span(f.findex, &mut r, g.at, &[next, body]) == next
+        };
+        for flags in [6, 7 | 256, 1023] {
+            assert!(!skips(true, flags) && !skips(false, flags), "vanilla flags");
+            assert!(!skips(true, flags | F_LIVE), "connected player");
+            assert!(skips(false, flags | F_LIVE), "player who left");
+        }
+    }
+
+    /// The guarded function without its guard: the original ops, except a changed flag.
+    fn unguard(a: &Bytecode, b: &Bytecode, fi: usize) -> Function {
+        let g = plan_guard(a, fi).expect("guard");
+        let (orig, new) = (&a.functions[fi], &b.functions[fi]);
+        assert_eq!(new.ops.len(), orig.ops.len() + GUARD);
+        let mut f = orig.clone();
+        for i in 0..f.ops.len() {
+            let k = if i < g.at { i } else { i + GUARD };
+            let to: Vec<usize> = jump_targets(orig, i)
+                .iter()
+                .map(|&t| if t < g.at { t } else { t + GUARD })
+                .collect();
+            assert_eq!(jump_targets(new, k), to);
+            if to.is_empty() {
+                f.ops[i] = new.ops[k].clone();
+            }
+        }
+        f
+    }
+
+    /// Runs partyPrepare for a cost of `need`: `players` are `(connected, items held)`,
+    /// the first one pays. The part asked from vanilla (None: the list is untouched)
+    /// and what was used from whom.
+    fn pay(
+        code: &Bytecode,
+        orig_n: usize,
+        m: &Consume,
+        players: &[(bool, i32)],
+        need: i32,
+    ) -> (Option<i32>, Vec<(usize, i32)>) {
+        let (len, raw) = (m.arr_len, m.arr_raw.0);
+        let held = |inv: &V| format!("{inv:?}");
+        let stub = |c: &mut crate::testsim::Core, f: RefFun, a: &[V]| {
+            Some(match f {
+                f if f == m.count => c.map("held", &held(&a[0])),
+                f if f == m.use_ => {
+                    let (V::I(have), V::I(n)) = (c.map("held", &held(&a[0])), &a[3]) else {
+                        panic!()
+                    };
+                    c.put("held", &held(&a[0]), V::I(have - n));
+                    c.log.push(("use", a.to_vec()));
+                    V::Null
+                }
+                f if f == m.is_global => V::B(false),
+                f if f == m.get_camp.0 => c.obj(&[]),
+                f if f == m.get_tool.0 || f == m.alloc => V::Null,
+                f if f == m.wrap => c.arr(len, raw, vec![]),
+                f if f == m.push => {
+                    let V::I(n) = c.get(&a[0], len) else { panic!() };
+                    let items = c.get(&a[0], raw);
+                    c.key_set(&items, format!("i{n}"), a[1].clone());
+                    c.set(&a[0], len, V::I(n + 1));
+                    V::I(n + 1)
+                }
+                _ => return None,
+            })
+        };
+        let mut sim = Sim::new(code, orig_n, stub, |_, _, _| V::Null);
+        let c = &mut sim.c;
+        let mut invs = vec![];
+        let mut list = vec![];
+        for (connected, n) in players {
+            let inv = c.obj(&[]);
+            c.put("held", &held(&inv), V::I(*n));
+            list.push(c.obj(&[
+                (m.player_inv, inv.clone()),
+                (m.player_conn, V::B(*connected)),
+            ]));
+            invs.push(inv);
+        }
+        let arr = c.arr(len, raw, list);
+        let proxy = c.obj(&[(m.proxy_array.0, arr)]);
+        let state = c.obj(&[(m.players.0, proxy)]);
+        let game = c.obj(&[(m.game_auth, V::B(true)), (m.game_state.0, state)]);
+        let cls = c.obj(&[(m.game_inst.0, game)]);
+        c.globals = HashMap::from([(m.game_cls.0 .0, cls)]);
+        let entry = c.obj(&[
+            (m.entry_item, V::S("Cure".into())),
+            (m.entry_count, V::I(need)),
+        ]);
+        let cost = c.arr(len, raw, vec![entry]);
+        let prep = code.functions[m.use_list_fi].ops.get(1);
+        let Some(Opcode::Call2 { fun, .. }) = prep else {
+            panic!("no partyPrepare call")
+        };
+        let out = sim.run(*fun, vec![invs[0].clone(), cost.clone()]);
+        let left = (out != cost).then(|| {
+            let e = sim.c.key_get(&sim.c.get(&out, raw), "i0");
+            let V::I(n) = sim.c.get(&e, m.entry_count) else {
+                panic!()
+            };
+            n
+        });
+        let used = sim
+            .c
+            .take("use")
+            .iter()
+            .map(|a| {
+                let V::I(n) = a[3] else { panic!() };
+                (invs.iter().position(|i| *i == a[0]).unwrap(), n)
+            })
+            .collect();
+        (left, used)
+    }
+
+    /// Items of a player who left never pay: vanilla gets the untouched list (and
+    /// refuses it) unless the connected players cover the cost.
+    #[test]
+    fn disconnected_player_does_not_pay() {
+        for image in images() {
+            let mut code = read(&image);
+            let n = code.functions.len();
+            patch_party_inventory(&mut code);
+            let m = consume_refs(&code, &types(&code).unwrap()).unwrap();
+            let pay = |players: &[(bool, i32)], need| pay(&code, n, &m, players, need);
+            assert_eq!(pay(&[(true, 1), (true, 2)], 3), (Some(1), vec![(1, 2)]));
+            assert_eq!(pay(&[(true, 1), (false, 2)], 3), (None, vec![]));
+            assert_eq!(
+                pay(&[(true, 0), (false, 5), (true, 1)], 1),
+                (Some(0), vec![(2, 1)])
+            );
+            assert_eq!(pay(&[(true, 0), (false, 5), (true, 1)], 2), (None, vec![]));
+        }
+    }
 
     /// Patches a copy of the installed game (skipped when absent): useList only gains
     /// its two-op prologue, partyPrepare is well typed, the dialog functions change
@@ -2260,21 +2584,26 @@ mod tests {
     /// second pass changes nothing.
     #[test]
     fn patches_installed_game() {
-        let Some(image) = game() else { return };
-        let orig = read(&image);
+        for image in images() {
+            patches_installed_game_on(&image);
+        }
+    }
+
+    fn patches_installed_game_on(image: &[u8]) {
+        let orig = read(image);
         let t = types(&orig).expect("types");
         let m = plan_consume(&orig, &t).expect("plan consume");
         let ul = orig.functions[m.use_list_fi].findex;
         let d = plan_dialog(&orig, ul).expect("plan dialog");
         assert_eq!(d.edits.len(), 16);
-        assert_eq!(d.ints.len(), 3);
+        assert_eq!(d.ints.len(), 4);
         let edited: Vec<(usize, usize)> = d
             .edits
             .iter()
             .map(|e| (e.fi, e.at))
             .chain(d.ints.iter().map(|(fi, at, _)| (*fi, *at)))
             .collect();
-        let mut code = read(&image);
+        let mut code = read(image);
         patch_party_inventory(&mut code);
         let patched = write(&code);
         let back = read(&patched);
@@ -2317,7 +2646,7 @@ mod tests {
         let prep = &back.functions[nf];
         check_types(&back, prep, 0..prep.ops.len());
         check_flow(prep);
-        // 256 -> 260 and 2 -> 6 flag constants
+        // flag constants
         for (fi, at, v) in &d.ints {
             let Opcode::Int { ptr, .. } = back.functions[*fi].ops[*at] else {
                 panic!("not an Int");
@@ -2336,19 +2665,31 @@ mod tests {
         code.functions[i].findex.0
     }
 
-    /// hasItemWithChest / countWithChest: only their `Int 2` flag becomes 6; idempotent.
+    /// hasItemWithChest / countWithChest: only their `Int 2` flag becomes the party
+    /// scope, getItemCount / findBestMatch only gain the guard; idempotent.
     #[test]
     fn patches_counts() {
-        let Some(image) = game() else { return };
-        let orig = read(&image);
-        let mut code = read(&image);
+        for image in images() {
+            patches_counts_on(&image);
+        }
+    }
+
+    fn patches_counts_on(image: &[u8]) {
+        let orig = read(image);
+        let mut code = read(image);
         patch_party_counts(&mut code);
         let patched = write(&code);
         let back = read(&patched);
         assert_eq!(back.ints[..orig.ints.len()], orig.ints[..]);
         let mut changed = 0;
-        for (a, b) in orig.functions.iter().zip(&back.functions) {
-            assert_eq!(a.ops.len(), b.ops.len());
+        let mut guarded = vec![];
+        for (fi, (a, b)) in orig.functions.iter().zip(&back.functions).enumerate() {
+            let mut b = b.clone();
+            if a.ops.len() != b.ops.len() {
+                check_guard(&orig, &back, fi);
+                guarded.push(s(&orig, a.name));
+                b = unguard(&orig, &back, fi);
+            }
             for (x, y) in a.ops.iter().zip(&b.ops) {
                 if format!("{x:?}") != format!("{y:?}") {
                     let (Opcode::Int { dst: d1, ptr: p1 }, Opcode::Int { dst: d2, ptr: p2 }) =
@@ -2357,31 +2698,44 @@ mod tests {
                         panic!("unexpected edit {x:?} -> {y:?}");
                     };
                     assert_eq!(d1, d2);
-                    assert_eq!((orig.ints[p1.0], back.ints[p2.0]), (2, 6));
+                    assert_eq!((orig.ints[p1.0], back.ints[p2.0]), (2, F_PLAYER | F_PARTY));
                     assert!(["hasItemWithChest", "countWithChest"].contains(&s(&orig, a.name)));
                     changed += 1;
                 }
             }
         }
         assert_eq!(changed, 2);
+        assert_eq!(guarded, ["getItemCount", "findBestMatch"]);
         let mut again = read(&patched);
         patch_party_counts(&mut again);
         assert!(write(&again) == patched);
     }
 
-    /// Heal panel / injury tooltip `2 -> 6` and Button.syncText `256 -> 260` only; idempotent.
+    /// Heal panel / injury tooltip: player -> party flag and the guard;
+    /// Button.syncText: chest -> chest + party; idempotent.
     #[test]
     fn patches_lists() {
-        let Some(image) = game() else { return };
-        let orig = read(&image);
-        let mut code = read(&image);
+        for image in images() {
+            patches_lists_on(&image);
+        }
+    }
+
+    fn patches_lists_on(image: &[u8]) {
+        let orig = read(image);
+        let mut code = read(image);
         patch_party_lists(&mut code);
         let patched = write(&code);
         let back = read(&patched);
         assert_eq!(back.ints[..orig.ints.len()], orig.ints[..]);
         let mut changed = vec![];
-        for (a, b) in orig.functions.iter().zip(&back.functions) {
-            assert_eq!(a.ops.len(), b.ops.len());
+        let mut guarded = vec![];
+        for (fi, (a, b)) in orig.functions.iter().zip(&back.functions).enumerate() {
+            let mut b = b.clone();
+            if a.ops.len() != b.ops.len() {
+                check_guard(&orig, &back, fi);
+                guarded.push(s(&orig, a.name));
+                b = unguard(&orig, &back, fi);
+            }
             for (x, y) in a.ops.iter().zip(&b.ops) {
                 if format!("{x:?}") != format!("{y:?}") {
                     let (Opcode::Int { dst: d1, ptr: p1 }, Opcode::Int { dst: d2, ptr: p2 }) =
@@ -2402,11 +2756,13 @@ mod tests {
         assert_eq!(
             changed,
             [
-                ("getTipContent".to_string(), 2, 6),
-                ("init".to_string(), 2, 6),
-                ("syncText".to_string(), 256, 260),
+                ("getTipContent".to_string(), 2, F_PLAYER | F_PARTY),
+                ("init".to_string(), 2, F_PLAYER | F_PARTY),
+                ("syncText".to_string(), 256, F_CHEST | F_PARTY),
             ]
         );
+        guarded.sort();
+        assert_eq!(guarded, ["getTipContent", "init"]);
         let mut again = read(&patched);
         assert!(plan_iter_flags(&again, "ui.win.InjuryHealPanel", "init").is_err());
         assert!(plan_button_flags(&again).is_err());
@@ -2418,10 +2774,15 @@ mod tests {
     /// hasItemWithChest; idempotent.
     #[test]
     fn patches_recipes() {
-        let Some(image) = game() else { return };
-        let orig = read(&image);
+        for image in images() {
+            patches_recipes_on(&image);
+        }
+    }
+
+    fn patches_recipes_on(image: &[u8]) {
+        let orig = read(image);
         let (fi, at, wc) = plan_recipe_has(&orig).expect("plan");
-        let mut code = read(&image);
+        let mut code = read(image);
         patch_party_recipes(&mut code);
         let patched = write(&code);
         let back = read(&patched);
@@ -2450,8 +2811,13 @@ mod tests {
     /// round-trips, a second pass changes nothing; also after the useList prologue.
     #[test]
     fn patches_activities() {
-        let Some(image) = game() else { return };
-        let orig = read(&image);
+        for image in images() {
+            patches_activities_on(&image);
+        }
+    }
+
+    fn patches_activities_on(image: &[u8]) {
+        let orig = read(image);
         let t = types(&orig).expect("types");
         let m = consume_refs(&orig, &t).expect("refs");
         let f = inv_fns(&orig, &t, &m).expect("inv fns");
@@ -2464,7 +2830,7 @@ mod tests {
             .chain([acts.try_use, acts.use_])
             .collect();
         planned.sort();
-        let mut code = read(&image);
+        let mut code = read(image);
         patch_party_activities(&mut code);
         let patched = write(&code);
         let back = read(&patched);
@@ -2502,7 +2868,7 @@ mod tests {
         assert!(write(&again) == patched);
 
         // after the consume pass (useList prologue): same plan, same edits
-        let mut code = read(&image);
+        let mut code = read(image);
         patch_party_inventory(&mut code);
         let m2 = consume_refs(&code, &t).expect("refs after consume");
         let f2 = inv_fns(&code, &t, &m2).expect("inv fns after consume");
