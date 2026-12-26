@@ -256,6 +256,11 @@ struct Ctx {
     /// `newgame`: TitleScreen.start({startChoice: GameState.randomOptions(), saveName: null}, &true).
     title_start: (RefFun, RefType, RefType),
     random_opts: (RefFun, RefType),
+    /// `newgame` troop init: createTroop(sc.troopChoice) -> sc.startGroups = [{units}].
+    create_troop: RefFun,
+    sc_troop_choice: RefField,
+    sc_start_groups: RefField,
+    start_group_t: RefType,
     main_g: RefGlobal,
     main_cls_t: RefType,
     prefs: (RefField, RefType),
@@ -786,6 +791,8 @@ struct Cu {
 struct GameF {
     mode: (RefField, RefType),
     bools: Vec<(&'static str, RefField)>,
+    get_is_multi: RefFun,
+    get_is_coop: RefFun,
     players_ready: RefField,
     host: (RefField, RefType),
     me: (RefField, RefType),
@@ -931,6 +938,40 @@ fn plan(code: &Bytecode) -> Result<Ctx> {
         }
         (ro_f.findex, ret)
     };
+    let create_troop = sfn("st.$GameState", "createTroop", &[str_t], arr_t)?;
+    let sc_troop_choice = field_of_virtual(code, random_opts.1, "troopChoice")?;
+    if sc_troop_choice.1 != str_t {
+        bail!("StartChoice.troopChoice is not a String");
+    }
+    let sc_start_groups = field_of_virtual(code, random_opts.1, "startGroups")?;
+    if sc_start_groups.1 != arr_t {
+        bail!("StartChoice.startGroups is not an ArrayObj");
+    }
+    let start_group_t = {
+        let cs_t = obj_type(code, "ui.win.CustomizeScreen")?;
+        let cs_start = method(code, cs_t, "startGame")?;
+        let mut hits = Vec::new();
+        for &rt in &cs_start.regs {
+            if hits.contains(&rt) {
+                continue;
+            }
+            if let Type::Virtual { fields } = &code.types[rt.0] {
+                if fields.len() == 2
+                    && field_of_virtual(code, rt, "uid").ok().map(|f| f.1) == Some(str_t)
+                    && field_of_virtual(code, rt, "units").ok().map(|f| f.1) == Some(arr_t)
+                {
+                    hits.push(rt);
+                }
+            }
+        }
+        let [t] = hits[..] else {
+            bail!(
+                "CustomizeScreen.startGame: expected 1 start-group virtual, found {}",
+                hits.len()
+            );
+        };
+        t
+    };
     // globalUI and its mode (GameMode is a BaseUI too).
     let win_t = obj_type(code, "ui.Window")?;
     let base_ui_t = obj_type(code, "ui.BaseUI")?;
@@ -1028,8 +1069,6 @@ fn plan(code: &Bytecode) -> Result<Ctx> {
     let mut bools = vec![];
     for n in [
         "isAuth",
-        "isMulti",
-        "isCoopGame",
         "connectedToHost",
         "isLoading",
         "hasGameplayStarted",
@@ -1037,12 +1076,16 @@ fn plan(code: &Bytecode) -> Result<Ctx> {
     ] {
         bools.push((n, typed(code, game_t, n, bool_t)?));
     }
+    let get_is_multi = mfn(game_t, "get_isMulti", &[game_t], bool_t)?;
+    let get_is_coop = mfn(game_t, "get_isCoopGame", &[game_t], bool_t)?;
     let player_t = obj_type(code, "ent.BasePlayer")?;
     let battle_t = obj_type(code, "battle.Battle")?;
     let state_t = obj_type(code, "st.GameState")?;
     let g = GameF {
         mode,
         bools,
+        get_is_multi,
+        get_is_coop,
         players_ready: typed(code, game_t, "playersReady", arr_t)?,
         host: field(code, game_t, "host")?,
         me: (typed(code, game_t, "me", player_t)?, player_t),
@@ -1153,6 +1196,10 @@ fn plan(code: &Bytecode) -> Result<Ctx> {
         title_join,
         title_start,
         random_opts,
+        create_troop,
+        sc_troop_choice: sc_troop_choice.0,
+        sc_start_groups: sc_start_groups.0,
+        start_group_t,
         main_g,
         main_cls_t,
         prefs,
@@ -3377,6 +3424,7 @@ fn build(
     let s_k = super::asm::string_ref(code, "k");
     let k_start_choice = super::asm::string_ref(code, "startChoice");
     let k_save_name = super::asm::string_ref(code, "saveName");
+    let k_units = super::asm::string_ref(code, "units");
     let mut gs = |v: &'static str| str_global(code, c.str_t, v);
     let s_inst = gs("WARTALES_MP_TEST_INSTANCE");
     let s_bench = gs("WARTALES_MP_BENCH");
@@ -3506,6 +3554,7 @@ fn build(
     let d = r.r(c.dyn_t);
     let exc = r.r(c.dyn_t);
     let exc2 = r.r(c.dyn_t);
+    let exc_read = r.r(c.dyn_t);
     let ty = r.r(c.type_t);
     let gcls = r.r(c.game_cls_t);
     let g = r.r(c.game_t);
@@ -3612,6 +3661,7 @@ fn build(
     let cb = r.r(c.cb_t);
     let dobj = r.r(c.dynobj_t);
     let ng_sc = r.r(c.random_opts.1);
+    let ng_grp = r.r(c.start_group_t);
     let ng_opts = r.r(c.title_start.1);
     let ng_rb = r.r(c.title_start.2);
     let cu = r.r(c.cu.t);
@@ -3849,14 +3899,28 @@ fn build(
     a.op(Opcode::Null { dst: seq });
     a.op(Opcode::Null { dst: ni });
 
-    // --- the command, inside a trap
-    a.jmp(Opcode::Trap { exc, offset: 0 }, "catch");
     a.gg(dir, dir_g);
     a.gg(s, s_cmd);
     a.call(path, c.add, &[dir, s]);
     a.call(b, c.exists, &[path]);
-    a.if_false(b, "end");
+    a.if_false(b, "ret");
+    // Transient cmd.txt read race (atomic rename / AV scan): retry 6 frames later.
+    a.jmp(
+        Opcode::Trap {
+            exc: exc_read,
+            offset: 0,
+        },
+        "read_catch",
+    );
     a.call(text, c.get_content, &[path]);
+    a.op(Opcode::EndTrap { exc: exc_read });
+    a.go("got_cmd");
+    a.label("read_catch");
+    a.op(Opcode::Ret { ret: void });
+    a.label("got_cmd");
+
+    // --- the command, inside a trap
+    a.jmp(Opcode::Trap { exc, offset: 0 }, "catch");
     a.call(void, c.delete_file, &[path]);
     a.gg(s, s_sp);
     a.call(i, c.index_of, &[text, s, ni]);
@@ -4046,8 +4110,7 @@ fn build(
     a.fld(g, gcls, c.game_inst);
     a.if_null(g, "host_list");
     // Multiplayer mode reads hostID from a network host absent in a solo game.
-    let is_multi = c.g.bools.iter().find(|(name, _)| *name == "isMulti");
-    a.fld(b, g, is_multi.context("missing Game.isMulti")?.1);
+    a.call(b, c.g.get_is_multi, &[g]);
     a.if_false(b, "host_list");
     a.gg(lmode, c.load_multi_mode);
     a.label("host_list");
@@ -4209,6 +4272,33 @@ fn build(
         dst: ng_sc,
         fun: c.random_opts.0,
     });
+    // Populate startGroups as CustomizeScreen.startGame does, else the troop starts empty.
+    a.fld(s, ng_sc, c.sc_troop_choice);
+    a.call(list, c.create_troop, &[s]);
+    a.op(Opcode::New { dst: dobj });
+    a.op(Opcode::DynSet {
+        obj: dobj,
+        field: k_units,
+        src: list,
+    });
+    a.op(Opcode::ToVirtual {
+        dst: ng_grp,
+        src: dobj,
+    });
+    a.op(Opcode::Type {
+        dst: ty,
+        ty: c.start_group_t,
+    });
+    a.int(kk, k1);
+    a.call(arr, c.fief.alloc_array, &[ty, kk]);
+    a.int(kk, k0);
+    a.op(Opcode::SetArray {
+        array: arr,
+        index: kk,
+        src: ng_grp,
+    });
+    a.call(list, c.fief.arr_alloc, &[arr]);
+    a.setf(ng_sc, c.sc_start_groups, list);
     a.op(Opcode::New { dst: dobj });
     a.op(Opcode::DynSet {
         obj: dobj,
@@ -6709,6 +6799,12 @@ fn build(
     for (name, f) in &c.g.bools {
         w.kv(code, name, g, *f, b);
     }
+    w.lit(code, ",\"isMulti\":");
+    w.a.call(b, c.g.get_is_multi, &[g]);
+    w.val(b);
+    w.lit(code, ",\"isCoopGame\":");
+    w.a.call(b, c.g.get_is_coop, &[g]);
+    w.val(b);
     w.lit(code, ",\"playersReady\":");
     w.a.int(i, k0);
     w.a.fld(list, g, c.g.players_ready);
@@ -7983,7 +8079,7 @@ mod tests {
             (cam, 1),
             (cb, 0),
             (ecb, 0),
-            (tick, 2),
+            (tick, 3),
         ] {
             check_flow(f);
             check_types(&back, f, 0..f.ops.len());
