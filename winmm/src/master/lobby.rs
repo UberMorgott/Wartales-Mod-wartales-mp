@@ -868,6 +868,22 @@ impl Server {
         if let Ok(code::Code { reply: Some(r), .. }) = code::decode_any(&short) {
             return Err(self.punch_reply(r));
         }
+        // A direct code asks for a direct link: the host takes the game's
+        // transport from the links, so a player told to join by code must not
+        // stay on the Steam link to the same host (start_answer's mixed lobby).
+        let direct = matches!(
+            code::decode_any(&short),
+            Ok(code::Code {
+                endpoint: Some(_),
+                steam: None,
+                ..
+            })
+        );
+        if let Some(cl) = self.uplink() {
+            if direct && cl.over_sdr() {
+                self.drop_link(&cl);
+            }
+        }
         if let Some(cl) = self.uplink() {
             let args = super::route::normalize_resolve_args(args);
             if let Some(v) = self.ask_uplink(&cl, "lobby/resolveShortCode", args) {

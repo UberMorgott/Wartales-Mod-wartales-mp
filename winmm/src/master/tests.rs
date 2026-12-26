@@ -2588,6 +2588,33 @@ fn dead_uplink_does_not_block_the_next_host() {
     }
 }
 
+/// The way out of a mixed lobby: the player that joined over Steam leaves and
+/// enters the host's direct code, and the host then sees a direct guest.
+#[test]
+fn direct_code_replaces_the_steam_link() {
+    let sw = Switch::new();
+    let (hm, _hb, link) = cascade_host(&sw, CASCADE_HOST_ID, true);
+    let (mut host, id) = create_lobby(&hm, CASCADE_HOST_ID);
+    let steam = combined_code("", CASCADE_HOST_ID, 0xdead_beef);
+    let a: std::net::SocketAddr = link.parse().unwrap();
+    let direct = code::encode_direct(code::Endpoint::new(a.ip(), a.port())).unwrap();
+    map_code(&hm, &direct, &id);
+    let (mut g, _gm, _gb) = guest_for(&sw, 0x0110_0001_0000_0007, true, |_| {});
+    let over_sdr = |hm: &Master| -> Vec<bool> {
+        let l = hm.srv.lobbies();
+        let users = l.by_id[&id].users.iter();
+        users.map(|u| u.peer.over_sdr()).collect()
+    };
+    g.call("lobby/infoInvite", json!({"invite": steam}));
+    g.call("lobby/join", json!({"id": id, "data": "og"}));
+    host.read_push("lobby/join");
+    assert_eq!(over_sdr(&hm), [false, true]);
+    g.call("lobby/leave", json!({"id": id}));
+    resolve_ok(&mut g, &direct, &id);
+    g.call("lobby/join", json!({"id": id, "data": "og"}));
+    assert_eq!(over_sdr(&hm), [false, false]);
+}
+
 /// A guest that left a lobby and creates its own hosts it itself, while the
 /// old host still runs: the lobby, its code, its invitation and the start.
 #[test]

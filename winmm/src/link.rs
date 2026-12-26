@@ -297,6 +297,7 @@ pub struct Client {
 #[derive(Default)]
 struct ClientState {
     call_timeout: Duration, // zero = CALL_TIMEOUT
+    over_sdr: bool,
     uid: i64,
     pending: HashMap<i64, mpsc::SyncSender<Envelope>>,
     closed: bool,
@@ -416,6 +417,15 @@ impl Client {
     /// Bounds each later call; zero means CALL_TIMEOUT.
     pub fn set_call_timeout(&self, d: Duration) {
         self.st.lock().unwrap().call_timeout = d;
+    }
+
+    /// Marks a link that rides the SDR bridge, as Peer::over_sdr on the host.
+    pub fn set_over_sdr(&self) {
+        self.st.lock().unwrap().over_sdr = true;
+    }
+
+    pub fn over_sdr(&self) -> bool {
+        self.st.lock().unwrap().over_sdr
     }
 
     /// Forwards a command to the host's master and waits for its reply.

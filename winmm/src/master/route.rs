@@ -439,6 +439,7 @@ impl Server {
         probe: Duration,
     ) -> io::Result<Arc<link::Client>> {
         let (me, me2) = (self.me.clone(), self.me.clone());
+        let over_sdr = relay.is_empty();
         let (what1, what2, relay) = (what.to_string(), what.to_string(), relay.to_string());
         // on_close must see the client it belongs to, which exists only once
         // dial_conn returned.
@@ -481,6 +482,9 @@ impl Server {
             },
         )?;
         cl.set_call_timeout(probe);
+        if over_sdr {
+            cl.set_over_sdr();
+        }
         self.state().client = Some(cl.clone());
         let _ = attached.send(Arc::downgrade(&cl));
         // Over SDR this only means the hello left; the first reply (or the
