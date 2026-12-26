@@ -16,7 +16,8 @@ pub use mapping::{classify, Mapping, STUN_SERVERS};
 pub use stun::{binding_request, is_stun, parse_binding};
 
 use std::net::{IpAddr, SocketAddr, UdpSocket};
-use std::sync::Mutex;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::bail;
@@ -66,13 +67,18 @@ struct State {
     done: bool,
     mapped: bool,
     verified_from: Option<IpAddr>,
+    refreshing: bool, // a background resolve runs (cached)
 }
+
+type Resolver = dyn Fn(&Mapper) -> anyhow::Result<Endpoint> + Send + Sync;
 
 /// Resolves and caches the public "ip:port" for our relay port.
 pub struct Mapper {
     port: u16,
     log: Log,
     max_age: Duration,
+    resolver: Box<Resolver>, // Mapper::resolve; tests replace it
+    resolving: Mutex<()>,    // one resolve at a time; taken before st
     st: Mutex<State>,
 }
 
@@ -83,14 +89,14 @@ impl Mapper {
             port,
             log,
             max_age: DEFAULT_MAX_AGE,
+            resolver: Box::new(Mapper::resolve),
+            resolving: Mutex::default(),
             st: Mutex::default(),
         }
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
-        self.st
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.st.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Records that a connection arrived on the port from ip. Only a public
@@ -114,19 +120,53 @@ impl Mapper {
         true
     }
 
-    /// Returns the cached public endpoint address, resolving it on first use.
+    /// Returns the public endpoint address, at most 90 s old.
     pub fn addr(&self) -> anyhow::Result<String> {
         Ok(self.endpoint()?.addr)
+    }
+
+    /// The endpoint, when it was resolved within max_age.
+    fn fresh(&self, st: &State) -> Option<Endpoint> {
+        (st.done && st.ep.at.is_some_and(|at| at.elapsed() < self.max_age)).then(|| st.ep.clone())
+    }
+
+    /// Returns the last known endpoint at once and refreshes an old one in the
+    /// background: a resolve takes seconds without a UPnP gateway. Only the
+    /// first resolve is waited for.
+    pub fn cached(self: &Arc<Self>) -> anyhow::Result<Endpoint> {
+        let mut st = self.state();
+        if !st.done {
+            drop(st);
+            return self.endpoint();
+        }
+        if self.fresh(&st).is_none() && !st.refreshing {
+            let me = self.clone();
+            let spawned = std::thread::Builder::new()
+                .name("nat-refresh".into())
+                .spawn(move || {
+                    if catch_unwind(AssertUnwindSafe(|| me.endpoint())).is_err() {
+                        logf!(me.log, "nat: the background refresh panicked");
+                    }
+                    me.state().refreshing = false;
+                });
+            st.refreshing = spawned.is_ok();
+        }
+        Ok(st.ep.clone())
     }
 
     /// Resolves (at most every 90 s) and returns the full result, including
     /// whether the address is actually reachable from the internet.
     pub fn endpoint(&self) -> anyhow::Result<Endpoint> {
-        let mut st = self.state();
-        if st.done && st.ep.at.is_some_and(|at| at.elapsed() < self.max_age) {
-            return Ok(st.ep.clone());
+        let _one = self
+            .resolving
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(ep) = self.fresh(&self.state()) {
+            return Ok(ep);
         }
-        let mut ep = match self.resolve(&mut st) {
+        let resolved = (self.resolver)(self);
+        let mut st = self.state();
+        let mut ep = match resolved {
             Ok(ep) => ep,
             Err(e) if st.done => {
                 logf!(
@@ -170,19 +210,19 @@ impl Mapper {
         Ok(st.ep.clone())
     }
 
-    /// Runs UPnP, then STUN, then the LAN fallback; called with the lock held.
-    fn resolve(&self, st: &mut State) -> anyhow::Result<Endpoint> {
+    /// Runs UPnP, then STUN, then the LAN fallback; called without the state lock.
+    fn resolve(&self) -> anyhow::Result<Endpoint> {
         let mut upnp_ip = None;
         match upnp::discover_igd(Duration::from_secs(3)) {
             Ok(igd) => {
                 if let Err(e) = igd.add_port_mapping(self.port, "wartales-mp", MAPPING_LEASE) {
                     logf!(self.log, "nat: AddPortMapping failed: {e:#}");
                 } else {
-                    st.mapped = true;
+                    self.state().mapped = true;
                     logf!(self.log, "nat: UPnP mapped TCP {}", self.port);
                 }
                 let ext = igd.external_ip();
-                st.igd = Some(igd);
+                self.state().igd = Some(igd);
                 match ext {
                     Ok(ip) if is_public_ipv4(ip) => {
                         logf!(self.log, "nat: external ip {ip} (UPnP)");
@@ -212,7 +252,11 @@ impl Mapper {
         match stun::stun_external_ip(STUN_SERVERS, Duration::from_secs(5)) {
             Ok(ip) if is_public_ipv4(ip) => {
                 // Port from the UPnP mapping, address from STUN.
-                let source = if st.mapped { "UPnP+STUN" } else { "STUN" };
+                let source = if self.state().mapped {
+                    "UPnP+STUN"
+                } else {
+                    "STUN"
+                };
                 logf!(
                     self.log,
                     "nat: external ip {ip} (STUN); UPnP said {}",
@@ -257,6 +301,11 @@ impl Mapper {
 
     /// Removes the UPnP mapping we added, if any.
     pub fn close(&self) {
+        // A resolve still running would map the port again.
+        let _one = self
+            .resolving
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let mut st = self.state();
         if st.mapped {
             if let Some(igd) = &st.igd {
@@ -314,5 +363,41 @@ mod tests {
             m.endpoint().unwrap().verified,
             "not verified after a public inbound"
         );
+    }
+
+    /// An old endpoint is handed out at once and refreshed once in the
+    /// background; endpoint waits for the same refresh, and a changed address
+    /// starts unverified.
+    #[test]
+    fn cached_never_waits_for_a_refresh() {
+        let slow = Duration::from_millis(600);
+        let calls = Arc::new(Mutex::new(0u8));
+        let n = calls.clone();
+        let m = Arc::new(Mapper {
+            max_age: Duration::from_millis(300),
+            resolver: Box::new(move |_| {
+                std::thread::sleep(slow);
+                *n.lock().unwrap() += 1;
+                Ok(Endpoint {
+                    ip: Some([45, 154, 88, *n.lock().unwrap()].into()),
+                    reachable: true,
+                    ..Default::default()
+                })
+            }),
+            ..Mapper::new(14250, Log::discard())
+        });
+        assert_eq!(m.cached().unwrap().addr, "45.154.88.1:14250", "the first");
+        m.mark_inbound([8, 8, 8, 8].into());
+        std::thread::sleep(Duration::from_millis(350)); // now it is old
+        let start = Instant::now();
+        for _ in 0..5 {
+            let ep = m.cached().unwrap();
+            assert!(ep.addr == "45.154.88.1:14250" && ep.verified, "{ep:?}");
+        }
+        assert!(start.elapsed() < slow / 2, "cached waited");
+        let ep = m.endpoint().unwrap();
+        assert!(ep.addr == "45.154.88.2:14250" && !ep.verified, "{ep:?}");
+        assert_eq!(*calls.lock().unwrap(), 2, "one refresh for all of them");
+        assert_eq!(m.cached().unwrap().addr, "45.154.88.2:14250");
     }
 }

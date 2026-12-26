@@ -62,9 +62,10 @@ pub struct Server {
     pub host_pw: String,
     pub slave_pw: String,
     log: Log,
-    /// Sees the source of every connection that spoke: it is how the public
-    /// endpoint gets verified as reachable.
-    pub on_inbound: Option<Box<dyn Fn(SocketAddr) + Send + Sync>>,
+    /// Sees the source of every websocket: it is how the public endpoint gets
+    /// verified as reachable. The link handler does the same for its
+    /// connections, once it knows they are not our own (master on_inbound).
+    pub on_inbound: Option<Arc<dyn Fn(SocketAddr) + Send + Sync>>,
     st: Mutex<State>,
 }
 
@@ -174,14 +175,14 @@ impl Server {
             }
         }
         let _ = c.set_read_timeout(None);
-        if let (Some(f), Some(a)) = (&self.on_inbound, c.peer_addr()) {
-            f(a); // it spoke: the port is reachable from there
-        }
         let c: ConnRef = Arc::new(Prefixed {
             c,
             head: Mutex::new(head.to_vec()),
         });
         if &head == b"GET " {
+            if let (Some(f), Some(a)) = (&self.on_inbound, c.peer_addr()) {
+                f(a); // it spoke: the port is reachable from there
+            }
             logf!(self.log, "relay: accepted websocket from {}", addr(&c));
             self.serve(&c);
             return;
@@ -731,6 +732,25 @@ mod tests {
         }
     }
 
+    /// A websocket is reported as inbound at once; a proxy-link is not, the link
+    /// handler knows first whether it is our own.
+    #[test]
+    fn dispatch_reports_websockets_only() {
+        let seen = Arc::new(AtomicU64::new(0));
+        let n = seen.clone();
+        let mut s = Server::new(Log::discard());
+        s.on_inbound = Some(Arc::new(move |_| {
+            n.fetch_add(1, Ordering::Relaxed);
+        }));
+        let ln = TcpListener::bind("127.0.0.1:0").unwrap();
+        for (first, want) in [("LINK hello\n", 0), ("GET / HTTP/1.1\r\n\r\n", 1)] {
+            let cli = std::net::TcpStream::connect(ln.local_addr().unwrap()).unwrap();
+            io::Write::write_all(&mut &cli, first.as_bytes()).unwrap();
+            cli.shutdown(std::net::Shutdown::Write).unwrap();
+            s.dispatch(Arc::new(ln.accept().unwrap().0), &|c| c.close());
+            assert_eq!(seen.load(Ordering::Relaxed), want, "{first:?}");
+        }
+    }
     /// The dispatch hands a non-GET connection, its first bytes intact, to the link handler.
     #[test]
     fn dispatch_hands_links_their_bytes() {

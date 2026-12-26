@@ -1384,7 +1384,7 @@ fn rejoin_keeps_replacement_peer() {
         }
         insert(&s, l);
         s.lobby_join(&json!({"id": "Lrejoin"}), &fresh).unwrap();
-        s.peer_gone(&old);
+        s.peer_gone(&old, "");
         let l = s.lobbies();
         let lb = &l.by_id["Lrejoin"];
         assert!(
@@ -1573,7 +1573,7 @@ fn auto_invite_transfer_and_stale_peer() {
             u.peer = fresh.clone();
         }
     }
-    s.peer_gone(&old);
+    s.peer_gone(&old, "");
     {
         let l = s.lobbies();
         let lb = &l.by_id[&id];
@@ -2775,4 +2775,269 @@ fn start_answer_follows_the_guests_links() {
             cl.close();
         }
     }
+}
+
+// ------------------------------------------------------------ one router (#17)
+
+const WAN: [u8; 4] = [203, 0, 113, 7]; // public_endpoint
+
+/// A guest on GOG (no Steam id) behind the host's router: a dial to the public
+/// address reaches the guest itself and a punch gets no answer.
+struct NatGuest {
+    g: Ws,
+    _m: Master,
+    lines: Arc<Mutex<Vec<String>>>,
+    own: String, // its own proxy-link port
+    inbound: Arc<Mutex<Vec<std::net::SocketAddr>>>,
+}
+
+const REPLY: &str = "81ZG0001TMVGJ";
+
+fn nat_guest(game_id: &str, lan: Option<fn() -> Vec<crate::punch::lan::Iface>>) -> NatGuest {
+    let (log, lines) = Log::capture();
+    let own = Arc::new(Mutex::new(String::new()));
+    let inbound = Arc::new(Mutex::new(Vec::new()));
+    let (own2, inbound2) = (own.clone(), inbound.clone());
+    let m = start_master(|o| {
+        o.log = log;
+        o.lan = lan;
+        o.on_inbound = Some(Arc::new(move |a| inbound2.lock().unwrap().push(a)));
+        o.punch = Some(Arc::new(FakePuncher {
+            no_answer: Some(REPLY.into()),
+            ..FakePuncher::default()
+        }));
+        o.dial_direct = Some(Arc::new(move |addr, t| {
+            let mut a: std::net::SocketAddr = addr.parse().unwrap();
+            if a.ip() == IpAddr::from(WAN) {
+                a = own2.lock().unwrap().parse().unwrap();
+            }
+            Ok(Arc::new(TcpStream::connect_timeout(&a, t)?) as ConnRef)
+        }));
+    });
+    let addr = link_listener(&m.srv);
+    own.lock().unwrap().clone_from(&addr);
+    let mut g = dial(&m.addr);
+    g.login("Guest", game_id);
+    NatGuest {
+        g,
+        _m: m,
+        lines,
+        own: addr,
+        inbound,
+    }
+}
+
+/// The host behind the same router: its master, its game in a lobby, its punch
+/// socket (closed on drop) and the lobby's code.
+struct NatHost {
+    m: Master,
+    h: Ws,
+    id: String,
+    link: String,
+    ps: Arc<crate::punch::Socket>,
+    short: String,
+}
+
+impl Drop for NatHost {
+    fn drop(&mut self) {
+        self.ps.close();
+    }
+}
+
+fn nat_host() -> NatHost {
+    let relay = TcpListener::bind("127.0.0.1:0").unwrap();
+    let link = relay.local_addr().unwrap();
+    let m = start_master(|o| o.relay_port = link.port());
+    let w = Arc::downgrade(&m.srv);
+    std::thread::spawn(move || {
+        for c in relay.incoming() {
+            let (Ok(c), Some(s)) = (c, w.upgrade()) else {
+                return;
+            };
+            std::thread::spawn(move || s.serve_link(&(Arc::new(c) as ConnRef)));
+        }
+    });
+    let ps = crate::punch::open(0, "", &[], Log::discard()).unwrap();
+    let w = Arc::downgrade(&m.srv);
+    ps.set_lan(move |q| w.upgrade()?.lan_answer(q));
+    let (h, id) = create_lobby(&m, CASCADE_HOST_ID);
+    let port = ps.local_addr().port();
+    let short = code::encode_punch(code::Endpoint::new(WAN, port), port).unwrap();
+    map_code(&m, &short, &id);
+    NatHost {
+        m,
+        h,
+        id,
+        link: link.to_string(),
+        ps,
+        short,
+    }
+}
+
+fn loopback() -> Vec<crate::punch::lan::Iface> {
+    vec![(Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST)]
+}
+
+/// The router sends the guest's call back to the guest: its own master refuses
+/// it, says why, and does not take it for inbound traffic.
+#[test]
+fn self_connect_is_refused_and_verifies_nothing() {
+    let mut n = nat_guest("G1234", None);
+    let short = code::encode_direct(code::Endpoint::new(WAN, 14250)).unwrap();
+    let args = json!({"shortCode": short, "filters": {}});
+    let msg = n.g.call_err("lobby/resolveShortCode", args.clone());
+    assert!(msg.contains("leads back to this PC"), "{msg}");
+    let log = n.lines.lock().unwrap().join("\n");
+    assert!(log.contains("it is this game's own"), "{log}");
+    assert!(n.inbound.lock().unwrap().is_empty(), "taken for inbound");
+
+    // The same player on another PC (same uid and name) is not ourselves.
+    let mut other = nat_guest("G1234", None);
+    let a: std::net::SocketAddr = n.own.parse().unwrap();
+    let short = code::encode_direct(code::Endpoint::new(a.ip(), a.port())).unwrap();
+    let msg = other.g.call_err(
+        "lobby/resolveShortCode",
+        json!({"shortCode": short, "filters": {}}),
+    );
+    assert!(msg.contains("does not know this join code"), "{msg}");
+    assert_eq!(n.inbound.lock().unwrap().len(), 1);
+}
+
+/// The host is found on the local network, and the game's relay connection is
+/// pointed at that address too.
+#[test]
+fn lan_search_finds_the_host_and_its_relay() {
+    let mut host = nat_host();
+    let mut n = nat_guest("G1234", Some(loopback));
+    resolve_ok(&mut n.g, &host.short, &host.id);
+    n.g.call("lobby/join", json!({"id": host.id, "data": "og"}));
+    host.h.read_push("lobby/join");
+    let start = |a: &str| haxe_string(&format!("W{}%3Apw", a.replace(':', "%3A")));
+    host.h.call(
+        "lobby/chat",
+        json!({"id": host.id, "msg": start("127.0.0.1:1")}),
+    );
+    let chat = n.g.read_push("lobby/chat");
+    assert_eq!(chat["msg"], start(&host.link), "the relay address");
+}
+
+/// No route: the text says what is known and what to try, offers Steam only to
+/// a player on Steam, and the reply code stays out of the log.
+#[test]
+fn one_router_failure_text() {
+    let host = nat_host();
+    host.m.srv.lobbies().codes.clear(); // it hosts, but not under this code
+    let args = json!({"shortCode": host.short, "filters": {}});
+    for (game_id, steam) in [("G1234", false), ("S0011223344556688", true)] {
+        let mut n = nat_guest(game_id, Some(loopback));
+        let msg = n.g.call_err("lobby/resolveShortCode", args.clone());
+        for want in ["share the public address 203.0.113.7", "Firewall", REPLY] {
+            assert!(msg.contains(want), "{msg:?} lacks {want:?}");
+        }
+        assert_eq!(msg.contains("Steam invitation"), steam, "{msg}");
+        let log = n.lines.lock().unwrap().join("\n");
+        assert!(!log.contains(REPLY) && log.contains("(code)"), "{log}");
+        assert!(log.contains("nobody answered"), "{log}");
+    }
+
+    // Found, but its TCP port is closed.
+    map_code(&host.m, &host.short, &host.id);
+    let dead = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = dead.local_addr().unwrap().port();
+    drop(dead);
+    let w = Arc::downgrade(&host.m.srv);
+    host.ps.set_lan(move |q| {
+        let s = w.upgrade()?;
+        let l = s.lobbies();
+        crate::punch::lan::answer(q, l.codes.keys().map(String::as_str), port)
+    });
+    let mut n = nat_guest("G1234", Some(loopback));
+    let msg = n.g.call_err("lobby/resolveShortCode", args);
+    assert!(
+        msg.contains(&format!("found on your local network at 127.0.0.1:{port}")),
+        "{msg}"
+    );
+}
+
+/// The game leaves its old lobby after it created the next one: only the old
+/// one goes, with its codes. A disconnect still ends all of them.
+#[test]
+fn late_leave_keeps_the_next_lobby() {
+    let m = start_master(|_| {});
+    let mut w = dial(&m.addr);
+    let create = |w: &mut Ws| {
+        w.login("Host", "S00");
+        let id = w.call("lobby/create", json!({"props": {"maxPlayers": 4}}));
+        id.as_str().unwrap().to_string()
+    };
+    let a = create(&mut w);
+    map_code(&m, "OLDCODE", &a);
+    let b = create(&mut w);
+    w.call("lobby/leave", json!({"id": a}));
+    assert_eq!(w.call("lobby/info", json!({"id": a})), Value::Null);
+    w.call("lobby/setData", json!({"id": b, "data": {"k": "v"}}));
+    let short = w.call("lobby/makeShortCode", json!({"id": b}));
+    resolve_ok(&mut w, short["shortCode"].as_str().unwrap(), &b);
+    let codes: Vec<_> = m.srv.lobbies().codes.values().cloned().collect();
+    assert!(codes.iter().all(|id| *id == b), "stale codes: {codes:?}");
+
+    create(&mut w);
+    w.close();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let l = m.srv.lobbies();
+        if l.by_id.is_empty() && l.codes.is_empty() {
+            break;
+        }
+        drop(l);
+        assert!(Instant::now() < deadline, "lobbies outlived the game");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// lobby/create takes the known endpoint without waiting for its refresh; a
+/// code waits for it only when STUN sees another address by now.
+#[test]
+fn create_does_not_wait_for_the_endpoint_refresh() {
+    let slow = Duration::from_millis(700);
+    let fresh = Arc::new(Mutex::new(0));
+    let f2 = fresh.clone();
+    let ep = |addr: &str| nat::Endpoint {
+        addr: addr.into(),
+        ip: addr.parse::<std::net::SocketAddr>().ok().map(|a| a.ip()),
+        reachable: true,
+        ..nat::Endpoint::default()
+    };
+    let new = ep("45.154.88.66:14250");
+    for (known, waits) in [("45.154.88.66:14250", 0), ("88.12.200.3:14250", 1)] {
+        let (f, new) = (f2.clone(), new.clone());
+        let m = start_master(|o| {
+            o.endpoint = fixed_endpoint(ep(known));
+            o.fresh_endpoint = Some(Arc::new(move || {
+                std::thread::sleep(slow);
+                *f.lock().unwrap() += 1;
+                Ok(new.clone())
+            }));
+            o.punch = Some(Arc::new(FakePuncher {
+                mapped: Some("45.154.88.66:8104".parse().unwrap()),
+                ..FakePuncher::default()
+            }));
+        });
+        let start = Instant::now();
+        let (mut h, id) = create_lobby(&m, CASCADE_HOST_ID);
+        assert!(start.elapsed() < slow / 2, "lobby/create waited");
+        let short = h.call("lobby/makeShortCode", json!({"id": id}));
+        let c = decode(short["shortCode"].as_str().unwrap());
+        assert_eq!(c.endpoint.unwrap().addr().to_string(), "45.154.88.66:14250");
+        assert!(c.punch.is_some());
+        assert_eq!(*fresh.lock().unwrap(), waits, "{known}");
+    }
+
+    // Nothing known to host with: the current endpoint decides, not the old one.
+    let m = start_master(|o| {
+        o.endpoint = fixed_endpoint(lan_endpoint());
+        o.sdr_status = None;
+        o.fresh_endpoint = Some(Arc::new(move || Ok(new.clone())));
+    });
+    create_lobby(&m, CASCADE_HOST_ID);
 }

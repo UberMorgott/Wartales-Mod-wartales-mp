@@ -165,7 +165,7 @@ fn run() {
     } else {
         let (m1, m2) = (mapper.clone(), mapper.clone());
         let endpoint: Arc<dyn Fn() -> anyhow::Result<nat::Endpoint> + Send + Sync> =
-            Arc::new(move || m1.endpoint());
+            Arc::new(move || m1.cached());
         let public_addr: Arc<dyn Fn() -> anyhow::Result<String> + Send + Sync> =
             Arc::new(move || m2.addr());
         (endpoint, public_addr, "0.0.0.0") // every interface: guests come from the internet
@@ -195,6 +195,17 @@ fn run() {
         }
     };
 
+    // A connection arriving on the public port from the internet is the only
+    // proof the endpoint is reachable; UPnP and STUN are hints.
+    let on_inbound: Arc<dyn Fn(SocketAddr) + Send + Sync> = {
+        let mapper = mapper.clone();
+        Arc::new(move |a| {
+            mapper.mark_inbound(a.ip());
+        })
+    };
+    rl.on_inbound = Some(on_inbound.clone());
+
+    let fresh = mapper.clone();
     let sdr_bridge = bridge.clone();
     let mut opts = master::Options {
         addr: master_addr.clone(),
@@ -205,6 +216,9 @@ fn run() {
         public_addr: Some(public_addr),
         transport: transport.into(),
         endpoint: Some(endpoint.clone()),
+        fresh_endpoint: Some(Arc::new(move || fresh.endpoint())),
+        on_inbound: Some(on_inbound),
+        lan: Some(punch::lan::interfaces),
         sdr_status: Some(Arc::new(move || sdr_bridge.status())),
         bridge: Some(bridge.clone()),
         link_key: u32::from_be_bytes(key),
@@ -212,19 +226,15 @@ fn run() {
         punch: ps.clone().map(|p| p as Arc<dyn Puncher>),
         ..master::Options::default()
     };
-    harness::punch(ps.as_deref(), &mut opts, &log);
+    harness::adjust(ps.as_deref(), &mut opts, &log);
     let ms = master::Server::new(opts);
+    if let Some(ps) = &ps {
+        let ms = Arc::downgrade(&ms);
+        ps.set_lan(move |q| ms.upgrade()?.lan_answer(q));
+    }
     {
         let ms = ms.clone();
         bridge.set_on_peer(move |c, peer| ms.serve_sdr_link(&c, peer));
-    }
-    // A connection arriving on the public port from the internet is the only
-    // proof the endpoint is reachable; UPnP and STUN are hints.
-    {
-        let mapper = mapper.clone();
-        rl.on_inbound = Some(Box::new(move |a: SocketAddr| {
-            mapper.mark_inbound(a.ip());
-        }));
     }
     logf!(log, "transport mode {transport} (direct relay once the public endpoint is verified by inbound traffic, else SDR for everything; \
                 manual codes use direct; Steam invitations retain SDR)");
@@ -344,12 +354,28 @@ fn fatal_notice(err: &str) {
 /// transport direct, and join codes advertising loopback (no UPnP/STUN).
 #[cfg(feature = "harness")]
 mod harness {
-    use std::net::SocketAddr;
+    use std::net::{Ipv4Addr, SocketAddr, TcpStream};
     use std::sync::Arc;
     use std::time::Instant;
 
     use super::{MASTER_ADDR, PORT};
     use crate::{logf, master, nat, punch, Log};
+
+    /// The made-up public address both players share (TEST-NET-3: no UDP
+    /// punch toward it is ever answered).
+    const WAN: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 17);
+
+    /// WARTALES_MP_TEST_LAN=1: both players sit behind one router without
+    /// hairpin (issue #17). A dial to its address lands on the dialing game
+    /// itself, a punch gets no answer, and only the LAN search finds the host.
+    /// =off: the search finds nobody either.
+    fn lan() -> Option<bool> {
+        match std::env::var("WARTALES_MP_TEST_LAN").ok()?.as_str() {
+            "1" => Some(true),
+            "off" => Some(false),
+            _ => None,
+        }
+    }
 
     pub fn instance() -> Option<u8> {
         let v = std::env::var("WARTALES_MP_TEST_INSTANCE").ok()?;
@@ -377,9 +403,15 @@ mod harness {
 
     pub fn endpoint(port: u16, log: &Log) -> Option<EndpointFn> {
         let n = instance()?;
+        // One router for both players (lan): its address leads back to the caller.
+        let ip = if lan().is_some() {
+            WAN
+        } else {
+            Ipv4Addr::LOCALHOST
+        };
         let ep = nat::Endpoint {
-            addr: format!("127.0.0.1:{port}"),
-            ip: Some([127, 0, 0, 1].into()),
+            addr: format!("{ip}:{port}"),
+            ip: Some(ip.into()),
             source: "harness",
             reachable: true,
             verified: true,
@@ -397,11 +429,37 @@ mod harness {
     /// The punch socket's address is its own loopback port (no STUN). With
     /// WARTALES_MP_TEST_PUNCH=1 the guest's direct TCP route is refused, so a
     /// join goes through the UDP punch route and the KCP tunnel end to end.
-    pub fn punch(ps: Option<&punch::Socket>, o: &mut master::Options, log: &Log) {
+    pub fn adjust(ps: Option<&punch::Socket>, o: &mut master::Options, log: &Log) {
         let (Some(_), Some(ps)) = (instance(), ps) else {
             return;
         };
-        let fixed = SocketAddr::from(([127, 0, 0, 1], ps.local_addr().port()));
+        // The endpoint above is final, and no broadcast leaves this PC.
+        o.fresh_endpoint = None;
+        o.lan = match lan() {
+            Some(true) => Some(|| vec![(Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST)]),
+            Some(false) => Some(Vec::new),
+            None => None,
+        };
+        let port = ps.local_addr().port();
+        let ip = if let Some(found) = lan() {
+            logf!(
+                log,
+                "WMP_TEST_SEAM: one router at {WAN} without hairpin, LAN search {}",
+                if found { "on" } else { "finds nobody" }
+            );
+            let own = SocketAddr::from((Ipv4Addr::LOCALHOST, o.relay_port));
+            o.dial_direct = Some(Arc::new(move |addr, timeout| {
+                let a: SocketAddr = addr.parse().map_err(std::io::Error::other)?;
+                let a = if a.ip() == WAN { own } else { a };
+                let c = TcpStream::connect_timeout(&a, timeout)?;
+                let _ = c.set_nodelay(true);
+                Ok(Arc::new(c))
+            }));
+            WAN
+        } else {
+            Ipv4Addr::LOCALHOST
+        };
+        let fixed = SocketAddr::from((ip, port));
         ps.set_fixed(fixed);
         logf!(log, "WMP_TEST_SEAM: punch address {fixed} (no STUN)");
         if std::env::var("WARTALES_MP_TEST_PUNCH").as_deref() == Ok("1") {
@@ -436,7 +494,7 @@ mod harness {
     ) -> Option<std::sync::Arc<dyn Fn() -> anyhow::Result<nat::Endpoint> + Send + Sync>> {
         None
     }
-    pub fn punch(_: Option<&punch::Socket>, _: &mut master::Options, _: &Log) {}
+    pub fn adjust(_: Option<&punch::Socket>, _: &mut master::Options, _: &Log) {}
 }
 
 #[cfg(test)]

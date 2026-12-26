@@ -2,12 +2,13 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use anyhow::{anyhow, bail};
 use serde_json::value::RawValue;
 use serde_json::{json, Map, Value};
 
-use super::{args_of, from_raw, same, text, to_raw, Out, PeerRef, Server, Transport};
+use super::{args_of, from_raw, same, text, to_raw, EndpointFn, Out, PeerRef, Server, Transport};
 use crate::applog::trunc;
 use crate::{code, logf, uid};
 
@@ -180,8 +181,9 @@ impl Server {
         b.set_lobby_invite(&invite);
     }
 
-    /// Drops a disconnected player from every lobby it was in.
-    pub(super) fn peer_gone(&self, p: &PeerRef) {
+    /// Drops a player from the lobby it left, or from every lobby it was in
+    /// when it disconnected (only is "").
+    pub(super) fn peer_gone(&self, p: &PeerRef, only: &str) {
         if p.user_id().is_empty() {
             return;
         }
@@ -191,6 +193,9 @@ impl Server {
             let mut l = self.lobbies();
             let mut emptied = Vec::new();
             for lb in l.by_id.values_mut() {
+                if !only.is_empty() && lb.id != only {
+                    continue;
+                }
                 let id = lb.id_of(p);
                 let Some(i) = lb.users.iter().position(|u| u.id == id && same(&u.peer, p)) else {
                     continue;
@@ -208,6 +213,7 @@ impl Server {
             }
             for id in emptied {
                 l.by_id.remove(&id);
+                l.codes.retain(|_, lid| *lid != id);
             }
             self.sync_invite(&mut l);
         }
@@ -249,10 +255,20 @@ impl Server {
         }
         let a = args_of(args);
         match cmd {
-            "lobby/create" => self.lobby_create(&a, p),
+            "lobby/create" => {
+                #[cfg(feature = "harness")]
+                let ghost = self.harness_ghost(&a, p);
+                let r = self.lobby_create(&a, p);
+                #[cfg(feature = "harness")]
+                if let Some(id) = ghost {
+                    self.lobby_command("lobby/leave", Some(&to_raw(&json!({"id": id}))), p)?;
+                }
+                r
+            }
             "lobby/join" => self.lobby_join(&a, p),
             "lobby/leave" => {
-                self.peer_gone(p);
+                // The game leaves an old lobby late, after it created the next.
+                self.peer_gone(p, &text(&a, "id"));
                 Ok(None)
             }
             "lobby/list" => Ok(Some(self.lobby_list())),
@@ -278,6 +294,21 @@ impl Server {
         }
     }
 
+    /// WARTALES_MP_TEST_LATE_LEAVE=1: every lobby/create of the game becomes
+    /// create, create, leave of the first (issue #17); returns the first's id.
+    #[cfg(feature = "harness")]
+    fn harness_ghost(&self, a: &Value, p: &PeerRef) -> Option<Value> {
+        if std::env::var("WARTALES_MP_TEST_LATE_LEAVE").as_deref() != Ok("1") {
+            return None;
+        }
+        let id = self.lobby_create(a, p).ok()??;
+        logf!(
+            self.opt.log,
+            "WMP_TEST_SEAM: lobby {id} is created twice; the first is left late"
+        );
+        Some(id)
+    }
+
     /// The guest's view of the host's verdict, which travels in the lobby id
     /// the host's master minted (DIRECT_LOBBY_MARK); this only makes it visible.
     fn log_host_transport(&self, v: &Value) {
@@ -297,9 +328,21 @@ impl Server {
         );
     }
 
-    /// Runs the transport choice for a new lobby with what is known right now.
+    /// Runs the transport choice for a new lobby with what is known right now;
+    /// only a refusal waits for the current endpoint first.
     fn decide_transport(&self) -> anyhow::Result<(Transport, String)> {
-        let (ep, ep_err) = match &self.opt.endpoint {
+        self.decide_transport_with(self.opt.endpoint.as_ref())
+            .or_else(|e| match &self.opt.fresh_endpoint {
+                Some(f) => self.decide_transport_with(Some(f)),
+                None => Err(e),
+            })
+    }
+
+    fn decide_transport_with(
+        &self,
+        endpoint: Option<&Arc<EndpointFn>>,
+    ) -> anyhow::Result<(Transport, String)> {
+        let (ep, ep_err) = match endpoint {
             Some(f) => match f() {
                 Ok(e) => (e, None),
                 Err(e) => (crate::nat::Endpoint::default(), Some(format!("{e:#}"))),
@@ -641,15 +684,23 @@ impl Server {
     }
 
     /// Issues a direct-only manual code. Steam invitations carry their own
-    /// routes independently. The endpoint is resolved for every request
-    /// because the WAN address can change between lobbies.
+    /// routes independently. The WAN address can change between lobbies, so an
+    /// endpoint that STUN does not confirm just now is not trusted from the cache.
     fn lobby_make_short_code(&self, a: &Value) -> Out {
         let lid = text(a, "id");
         if !self.lobbies().by_id.contains_key(&lid) {
             bail!("Unknown lobby {lid}");
         }
-        let ep = self.endpoint_route_with_reachability();
-        let short = match self.punch_code(ep.as_ref().ok().copied()) {
+        let mut ep = self.endpoint_route_with_reachability(self.opt.endpoint.as_ref());
+        let mut punch = self.punch_code(ep.as_ref().ok().copied());
+        if let (None, Some(f)) = (&punch, &self.opt.fresh_endpoint) {
+            let now = self.endpoint_route_with_reachability(Some(f));
+            if now.as_ref().ok() != ep.as_ref().ok() {
+                punch = self.punch_code(now.as_ref().ok().copied());
+                ep = now;
+            }
+        }
+        let short = match punch {
             Some(s) => s,
             None => match &ep {
                 Err(e) => bail!("Cannot create direct join code: {e:#}; use a Steam invitation"),

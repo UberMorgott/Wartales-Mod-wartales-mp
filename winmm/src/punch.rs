@@ -24,6 +24,7 @@
 //! the socket and runs the KCP timers; per stream one thread copies TCP->KCP and
 //! one KCP->TCP, all under one mutex. Queues are bounded by the KCP windows.
 
+pub mod lan;
 mod tunnel;
 
 use std::collections::HashMap;
@@ -78,6 +79,9 @@ enum Waiter {
     },
 }
 
+/// Answers a LAN query (lan::answer).
+type LanFn = dyn Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync;
+
 #[derive(Default)]
 struct State {
     fixed: Option<SocketAddr>,
@@ -95,6 +99,7 @@ struct State {
     keep_tx: Option<[u8; 12]>,           // its pending transaction
     mapped: Option<SocketAddr>,          // last address STUN saw
     threads: Vec<JoinHandle<()>>,        // joined by close
+    lan: Option<Arc<LanFn>>,             // host role: who answers LAN queries
 }
 
 /// The helper's UDP socket.
@@ -188,6 +193,11 @@ impl Socket {
         self.st().fixed = Some(a);
     }
 
+    /// Answers the LAN queries with f, on the owner thread: f must not block.
+    pub fn set_lan(&self, f: impl Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync + 'static) {
+        self.st().lan = Some(Arc::new(f));
+    }
+
     /// The socket's local address.
     pub fn local_addr(&self) -> SocketAddr {
         self.udp
@@ -246,6 +256,8 @@ impl Socket {
                     self.send(PONG_MSG, from);
                 } else if pkt == PONG_MSG {
                     self.hear(from);
+                } else if lan::is_query(pkt) {
+                    self.on_lan_query(pkt, from);
                 } else if tunnel::is_kcp(pkt) {
                     self.on_kcp(pkt, from);
                 } else if let Some(conv) = tunnel::reset_conv(pkt) {
@@ -261,6 +273,18 @@ impl Socket {
                 n += 1;
                 self.tick(n);
             }
+        }
+    }
+
+    /// Only the local network is answered: nobody else has a use for it.
+    fn on_lan_query(&self, pkt: &[u8], from: SocketAddr) {
+        if nat::is_public_ipv4(from.ip()) {
+            return;
+        }
+        let f = self.st().lan.clone();
+        if let Some(a) = f.and_then(|f| f(pkt)) {
+            logf!(self.log, "punch: LAN query for our join code from {from}");
+            self.send(&a, from);
         }
     }
 
@@ -539,7 +563,11 @@ impl Socket {
     /// Splices one forwarder connection into the tunnel to ha.
     fn stream(&self, c: TcpStream, ha: SocketAddr) {
         if let Err(e) = self.tunnel(ha) {
-            logf!(self.log, "punch: redial {ha} failed: {e:#}");
+            logf!(
+                self.log,
+                "punch: redial {ha} failed: {}",
+                code::mask(&format!("{e:#}"))
+            );
             close_tcp(&c);
             return;
         }
@@ -600,7 +628,7 @@ impl fmt::Display for NoAnswerError {
             return write!(
                 f,
                 "No answer from the host at {}, and no STUN server answered this PC (UDP blocked?). \
-                 Use a Steam invitation, or the host forwards port {} (TCP and UDP).",
+                 If you both play on Steam, use a Steam invitation; otherwise the host forwards port {} (TCP and UDP).",
                 self.host,
                 code::DEFAULT_PORT
             );
@@ -614,7 +642,7 @@ impl fmt::Display for NoAnswerError {
         if self.self_.is_some_and(|r| r.mapping == Mapping::Symmetric) {
             f.write_str(
                 " Your network changes its port for every destination (symmetric NAT), so this may still fail: \
-                 a Steam invitation works on any network.",
+                 if you both play on Steam, a Steam invitation works on any network.",
             )?;
         }
         Ok(())
