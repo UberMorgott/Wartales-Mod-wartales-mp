@@ -1708,7 +1708,7 @@ fn build_clear_all_holders(c: &mut Bytecode, t: &Types, dbg: usize) -> Result<Re
             b: sn,
             offset: 0,
         },
-        "district",
+        "district_next",
     );
     a.op(Field {
         dst: buf,
@@ -1758,6 +1758,8 @@ fn build_clear_all_holders(c: &mut Bytecode, t: &Types, dbg: usize) -> Result<Re
     a.jmp(JNull { reg: ph, offset: 0 }, "slot");
     a.call(v, clear, &[ph, none]);
     a.jmp(JAlways { offset: 0 }, "slot");
+    a.label("district_next");
+    a.jmp(JAlways { offset: 0 }, "district");
 
     a.label("ret");
     a.op(Ret { ret: v });
@@ -1795,11 +1797,23 @@ fn build_flush_fief(
     let city_update_view = checked(c, "_updateView", &[t.city], t.void)?;
     let get_window = checked(c, "getWindow", &[t.ctrl, t.string, t.dynamic], t.dynamic)?;
     let mark_rebuild = checked(c, "markForRebuild", &[t.win], t.void)?;
+    let static_fn = |class, name, args: &[RefType], ret| -> Result<RefFun> {
+        let f = crate::diag::static_fn(c, class, name)?;
+        let ft = f.t.as_fun(c).context("static signature")?;
+        if ft.args != args || ft.ret != ret {
+            bail!("{class}.{name}: signature changed")
+        }
+        Ok(f.findex)
+    };
+    let std_string = static_fn("$Std", "string", &[t.dynamic], t.string)?;
+    let str_add = static_fn("$String", "__add__", &[t.string, t.string], t.string)?;
+    let println = static_fn("$Sys", "println", &[t.dynamic], t.void)?;
 
     let obj3d = obj_type(c, "h3d.scene.Object")?;
     let interact3d = obj_type(c, "h3d.scene.Interactive")?;
     let events_t = obj_type(c, EVENTS)?;
     let mode_base_t = field(c, t.game, "mode")?.1;
+    let failed = job_xp::str_global(c, t.string, "mp: fief effects flush failed: ");
 
     let started_f = typed(c, t.game, "hasGameplayStarted", t.bool_t)?;
     let lock_alives_f = typed(c, t.game, "lockAlives", t.bool_t)?;
@@ -1874,6 +1888,7 @@ fn build_flush_fief(
     let inter = r.r(interact3d);
     let gmode = r.r(mode_base_t);
     let m_cls = r.r(t.mode_cls_t);
+    let why = r.r(t.string);
 
     // Fast path: exit immediately if no dirty flag is set.
     a.op(GetGlobal {
@@ -2041,9 +2056,11 @@ fn build_flush_fief(
     a.op(Null { dst: null_arr });
 
     // Helper closure to iterate every built slot's placeData in `ds` without creating missing ones.
+    // The slot loop leaves through `next_lbl`, after its last back edge (asm.rs overlapping_loops).
     let emit_slot_loop = |a: &mut Asm,
                           d_lbl: &'static str,
                           s_lbl: &'static str,
+                          next_lbl: &'static str,
                           done_lbl: &'static str,
                           on_null_pd: &'static str,
                           body: &dyn Fn(&mut Asm)| {
@@ -2096,7 +2113,7 @@ fn build_flush_fief(
                 b: sn,
                 offset: 0,
             },
-            d_lbl,
+            next_lbl,
         );
         a.op(Field {
             dst: buf,
@@ -2140,6 +2157,8 @@ fn build_flush_fief(
         a.jmp(JNull { reg: pd, offset: 0 }, on_null_pd);
         body(a);
         a.jmp(JAlways { offset: 0 }, s_lbl);
+        a.label(next_lbl);
+        a.jmp(JAlways { offset: 0 }, d_lbl);
     };
 
     // ---------- Objects flush (runs first so structural changes refresh caches before effects) ----------
@@ -2280,7 +2299,15 @@ fn build_flush_fief(
 
     // Pre-check: every built place must already have persistent FiefPlaceData.
     a.label("eff_precheck");
-    emit_slot_loop(&mut a, "pre_d", "pre_s", "eff_run", "check_view", &|_| {});
+    emit_slot_loop(
+        &mut a,
+        "pre_d",
+        "pre_s",
+        "pre_next",
+        "eff_run",
+        "check_view",
+        &|_| {},
+    );
 
     a.label("eff_run");
     // Clear dirty before running work so any re-dirty triggered during work is kept.
@@ -2318,15 +2345,23 @@ fn build_flush_fief(
     a.call(v, fief_init_effects, &[fief]);
 
     a.label("init_places");
-    emit_slot_loop(&mut a, "ini_d", "ini_s", "b1_step1", "ini_s", &|a| {
-        a.op(Field {
-            dst: ph,
-            obj: pd,
-            field: pd_holder_f,
-        });
-        a.jmp(JNotNull { reg: ph, offset: 0 }, "ini_s");
-        a.call(v, pd_init_effects, &[pd]);
-    });
+    emit_slot_loop(
+        &mut a,
+        "ini_d",
+        "ini_s",
+        "ini_next",
+        "b1_step1",
+        "ini_s",
+        &|a| {
+            a.op(Field {
+                dst: ph,
+                obj: pd,
+                field: pd_holder_f,
+            });
+            a.jmp(JNotNull { reg: ph, offset: 0 }, "ini_s");
+            a.call(v, pd_init_effects, &[pd]);
+        },
+    );
 
     // B1 order:
     // 1. Vanilla _updateEffects (effect 57 + _updatePopRatios)
@@ -2350,15 +2385,23 @@ fn build_flush_fief(
     a.call(v, holder_update, &[root]);
     // 4. Every built placeData.effectsHolder.updateEffects()
     a.label("b1_step4");
-    emit_slot_loop(&mut a, "upd_d", "upd_s", "b1_step5", "upd_s", &|a| {
-        a.op(Field {
-            dst: ph,
-            obj: pd,
-            field: pd_holder_f,
-        });
-        a.jmp(JNull { reg: ph, offset: 0 }, "upd_s");
-        a.call(v, holder_update, &[ph]);
-    });
+    emit_slot_loop(
+        &mut a,
+        "upd_d",
+        "upd_s",
+        "upd_next",
+        "b1_step5",
+        "upd_s",
+        &|a| {
+            a.op(Field {
+                dst: ph,
+                obj: pd,
+                field: pd_holder_f,
+            });
+            a.jmp(JNull { reg: ph, offset: 0 }, "upd_s");
+            a.call(v, holder_update, &[ph]);
+        },
+    );
     // 5. Final clearSelfEffectCache (incl. mapApps) on root + all built places
     a.label("b1_step5");
     a.call(v, clear_all_fn, &[fief, city]);
@@ -2422,6 +2465,18 @@ fn build_flush_fief(
         global: g.in_flush,
         src: b,
     });
+    // The game's own report of the rethrown error is capped and drops repeats.
+    a.op(GetGlobal {
+        dst: wname,
+        global: failed,
+    });
+    a.call(why, std_string, &[exc]);
+    a.call(wname, str_add, &[wname, why]);
+    a.op(Mov {
+        dst: tmp,
+        src: wname,
+    });
+    a.call(v, println, &[tmp]);
     a.op(Rethrow { exc });
 
     // ---------- Deferred view flush (independent of objects_dirty) ----------
@@ -2530,7 +2585,7 @@ fn build_flush_fief(
             b: sn,
             offset: 0,
         },
-        "vr_d",
+        "vr_d_next",
     );
     a.op(Field {
         dst: buf,
@@ -2595,6 +2650,8 @@ fn build_flush_fief(
         "ret",
     );
     a.jmp(JAlways { offset: 0 }, "vr_s");
+    a.label("vr_d_next");
+    a.jmp(JAlways { offset: 0 }, "vr_d");
 
     a.label("do_view");
     a.op(Bool {

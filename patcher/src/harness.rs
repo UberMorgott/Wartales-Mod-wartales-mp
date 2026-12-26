@@ -4873,12 +4873,14 @@ fn build(
     a.if_null(d, "sd_lp");
     a.op(Opcode::SafeCast { dst: ob, src: d });
     a.loop_head("sd_up");
-    a.if_null(ob, "sd_lp");
+    a.if_null(ob, "sd_next");
     a.gg(scls, c.sdrag.slot_cls.0);
     a.call(b, c.base_check, &[scls, ob]);
     a.jmp(Opcode::JTrue { cond: b, offset: 0 }, "sd_got");
     a.fld(ob, ob, c.obj_parent);
     a.go("sd_up");
+    a.label("sd_next");
+    a.go("sd_lp");
     a.label("sd_got");
     // the edit option on (PREFS in memory only) and this slot draggable, as a
     // slot built with that option
