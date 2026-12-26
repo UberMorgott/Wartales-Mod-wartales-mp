@@ -424,8 +424,22 @@ impl Client {
         cmd: &str,
         args: Option<Box<RawValue>>,
     ) -> anyhow::Result<Option<Box<RawValue>>> {
+        let timeout = match self.st.lock().unwrap().call_timeout {
+            Duration::ZERO => CALL_TIMEOUT,
+            d => d,
+        };
+        self.call_within(cmd, args, timeout)
+    }
+
+    /// call with its own bound on the wait.
+    pub fn call_within(
+        &self,
+        cmd: &str,
+        args: Option<Box<RawValue>>,
+        timeout: Duration,
+    ) -> anyhow::Result<Option<Box<RawValue>>> {
         let (tx, rx) = mpsc::sync_channel(1);
-        let (n, timeout) = {
+        let n = {
             let mut st = self.st.lock().unwrap();
             if st.closed {
                 return Err(st.closed_err());
@@ -433,14 +447,7 @@ impl Client {
             st.uid += 1;
             let n = st.uid;
             st.pending.insert(n, tx);
-            (
-                n,
-                if st.call_timeout.is_zero() {
-                    CALL_TIMEOUT
-                } else {
-                    st.call_timeout
-                },
-            )
+            n
         };
         if let Err(e) = send(
             &self.out,

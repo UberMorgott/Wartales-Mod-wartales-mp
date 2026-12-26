@@ -2560,6 +2560,34 @@ fn next_code_reaches_its_own_host() {
     );
 }
 
+/// A host that froze or vanished without closing the link does not capture the
+/// next code or Steam invitation, and the attempt stays inside the game's 20 s.
+#[test]
+fn dead_uplink_does_not_block_the_next_host() {
+    let sw = Switch::new();
+    let (b, _bb, addr) = cascade_host(&sw, CASCADE_HOST_ID, true);
+    let (_h, id) = create_lobby(&b, CASCADE_HOST_ID);
+    let short = combined_code(&addr, CASCADE_HOST_ID, 0xdead_beef);
+    map_code(&b, &short, &id);
+    let (mut g, gm, _gb) = guest_for(&sw, 0x0110_0001_0000_0009, true, |_| {});
+    for (cmd, key) in [
+        ("lobby/resolveShortCode", "shortCode"),
+        ("lobby/infoInvite", "invite"),
+    ] {
+        for closed in [false, true] {
+            let (cl, _host_end) = silent_host(Duration::from_secs(8));
+            if closed {
+                cl.close();
+            }
+            gm.srv.state().client = Some(cl);
+            let start = Instant::now();
+            assert_eq!(g.call(cmd, json!({key: short}))["id"], id.as_str(), "{cmd}");
+            let took = start.elapsed();
+            assert!(took < Duration::from_secs(4), "{cmd} took {took:?}");
+        }
+    }
+}
+
 /// A guest that left a lobby and creates its own hosts it itself, while the
 /// old host still runs: the lobby, its code, its invitation and the start.
 #[test]

@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use anyhow::{anyhow, bail};
 use serde_json::value::RawValue;
@@ -9,7 +10,7 @@ use serde_json::{json, Map, Value};
 
 use super::{args_of, from_raw, same, text, to_raw, Out, PeerRef, Server, Transport, MODE_AUTO};
 use crate::applog::trunc;
-use crate::{code, logf, uid};
+use crate::{code, link, logf, uid};
 
 /// Ends the id of every lobby on our direct relay, so a guest's master can
 /// tell the host's verdict (log_host_transport). The host's game asks
@@ -239,22 +240,17 @@ impl Server {
         }
         if !p.remote() && cmd != "lobby/resolveShortCode" {
             if let Some(cl) = self.uplink() {
-                let r = cl
-                    .call(cmd, args.map(ToOwned::to_owned))
-                    .map(|r| from_raw(r.as_deref()));
-                match r {
-                    // Not this host's invitation: it leads somewhere else, so
-                    // the link goes and the invitation is resolved afresh below.
-                    Ok(v) if cmd == "lobby/infoInvite" && !is_lobby_info(&v) => self.drop_link(&cl),
-                    Ok(v) if cmd == "lobby/infoInvite" => {
-                        return Ok(Some(self.host_answer(Some(&cl), v)))
+                if cmd != "lobby/infoInvite" {
+                    let r = cl
+                        .call(cmd, args.map(ToOwned::to_owned))
+                        .map(|r| from_raw(r.as_deref()));
+                    if let (Ok(v), "lobby/join") = (&r, cmd) {
+                        self.log_host_transport(v);
                     }
-                    r => {
-                        if let (Ok(v), "lobby/join") = (&r, cmd) {
-                            self.log_host_transport(v);
-                        }
-                        return r.map(Some);
-                    }
+                    return r.map(Some);
+                }
+                if let Some(v) = self.ask_uplink(&cl, cmd, args.map(ToOwned::to_owned)) {
+                    return Ok(Some(v));
                 }
             }
         }
@@ -297,6 +293,31 @@ impl Server {
             "lobby/resolveShortCode" => self.lobby_resolve_short_code(&a, args, p),
             _ => Err(anyhow!("Unknown command {cmd}")),
         }
+    }
+
+    /// The lobby a code or invitation names, as the host we are still linked to
+    /// knows it. None: it is another host's, or this one does not answer; the
+    /// link is dropped and the code's own routes are next.
+    fn ask_uplink(
+        &self,
+        cl: &Arc<link::Client>,
+        cmd: &str,
+        args: Option<Box<RawValue>>,
+    ) -> Option<Value> {
+        match cl.call_within(cmd, args, super::route::UPLINK_PROBE_TIMEOUT) {
+            Ok(r) => {
+                let v = from_raw(r.as_deref());
+                if is_lobby_info(&v) {
+                    return Some(self.host_answer(Some(cl), v));
+                }
+            }
+            Err(e) => logf!(
+                self.opt.log,
+                "master: the previous host failed {cmd}: {e:#}; trying the code's own routes"
+            ),
+        }
+        self.drop_link(cl);
+        None
     }
 
     /// WARTALES_MP_TEST_LATE_LEAVE=1: every lobby/create of the game becomes
@@ -848,19 +869,10 @@ impl Server {
             return Err(self.punch_reply(r));
         }
         if let Some(cl) = self.uplink() {
-            let v = from_raw(
-                cl.call(
-                    "lobby/resolveShortCode",
-                    super::route::normalize_resolve_args(args),
-                )?
-                .as_deref(),
-            );
-            if is_lobby_info(&v) {
-                return Ok(Some(self.host_answer(Some(&cl), v)));
+            let args = super::route::normalize_resolve_args(args);
+            if let Some(v) = self.ask_uplink(&cl, "lobby/resolveShortCode", args) {
+                return Ok(Some(v));
             }
-            // The host we are linked to does not know this code: it is another
-            // host's, so the code's own routes are tried instead.
-            self.drop_link(&cl);
         }
         let c = code::decode_any(&short).map_err(|_| anyhow!("Invalid join code"))?;
         self.cascade(&c, args, p).map(Some)

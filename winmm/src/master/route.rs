@@ -6,7 +6,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail};
 use serde_json::value::{to_raw_value, RawValue};
@@ -35,6 +35,18 @@ const SDR_CALL_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Outlasts a search that started just now, so its end is seen, not cut off.
 const LAN_END: Duration = punch::lan::WAIT.saturating_add(Duration::from_millis(500));
+
+/// Bounds the question whether the host we are still linked to knows a new
+/// code: a live one answers at once, a dead one must leave time for the code's
+/// own routes.
+pub(super) const UPLINK_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Bounds the probes of a cascade, which may follow UPLINK_PROBE_TIMEOUT: the
+/// answer must beat the game's 20 s command timeout.
+const CASCADE_BUDGET: Duration = Duration::from_secs(17);
+
+/// What a probe gets even when the budget is spent.
+const MIN_PROBE: Duration = Duration::from_secs(1);
 
 /// How long the LAN search goes first: a host on the same network answers
 /// within milliseconds, and its address beats a detour over the router.
@@ -167,6 +179,7 @@ impl Server {
             r#mod: self.local_mod(),
             nonce: self.nonce,
         };
+        let deadline = Instant::now() + CASCADE_BUDGET;
         let mut failures: Vec<String> = Vec::new();
         let mut try_route = |what: &str,
                              relay: &str,
@@ -177,7 +190,7 @@ impl Server {
                 key,
                 ..user.clone()
             };
-            self.probe_route(&u, args, what, relay, dial(), probe)
+            self.probe_route(&u, args, what, relay, dial(), probe, deadline)
         };
         let key = c.steam.map_or(0, |s| s.key);
         let mut lan = self.lan_search(c, args, false);
@@ -333,7 +346,9 @@ impl Server {
     }
 
     /// One route of the cascade over an open (or failed) connection: the link,
-    /// then the probe command. The host's LobbyInfo, or the failure line.
+    /// then the probe command, which waits for probe but not past deadline.
+    /// The host's LobbyInfo, or the failure line.
+    #[allow(clippy::too_many_arguments)]
     fn probe_route(
         &self,
         u: &link::User,
@@ -342,6 +357,7 @@ impl Server {
         relay: &str,
         conn: io::Result<ConnRef>,
         probe: Duration,
+        deadline: Instant,
     ) -> Result<Value, String> {
         let log = &self.opt.log;
         let fail = |e: &dyn std::fmt::Display| {
@@ -352,8 +368,13 @@ impl Server {
         let cl = self
             .attach_link(conn, u, what, relay, probe)
             .map_err(|e| fail(&e))?;
+        let left = deadline.saturating_duration_since(Instant::now());
         let r = cl
-            .call("lobby/resolveShortCode", normalize_resolve_args(args))
+            .call_within(
+                "lobby/resolveShortCode",
+                normalize_resolve_args(args),
+                probe.min(left).max(MIN_PROBE),
+            )
             .map(|r| from_raw(r.as_deref()))
             .and_then(|v| {
                 if is_lobby_info(&v) {
