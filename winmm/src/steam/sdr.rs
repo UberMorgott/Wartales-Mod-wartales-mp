@@ -489,7 +489,7 @@ impl Transport {
             ));
         }
         let Some(conn_info) = api.conn_info else {
-            self.lost_tick(st, now);
+            self.lost_tick(st);
             return;
         };
         for i in 0..st.watch.len() {
@@ -505,7 +505,15 @@ impl Transport {
                 )
             };
             let (dbg, desc) = (cstr(&info.end_debug), cstr(&info.description));
-            let w = &st.watch[i];
+            let w = &mut st.watch[i];
+            // Not only on a state change: a session may fail and reconnect between two ticks.
+            if s == 3 && w.lost && !w.injected && !w.doomed {
+                w.lost = false;
+                self.logf(&format!(
+                    "sdr: session with {} connected again, no close injected",
+                    w.id
+                ));
+            }
             if s != w.state || info.end_reason != w.end_reason {
                 let prev = w.state;
                 let was = if prev == -1000 {
@@ -525,13 +533,7 @@ impl Transport {
                 w.end_reason = info.end_reason;
                 w.state_since = now;
                 w.stuck_logged = false;
-                if s == 3 && w.lost && !w.injected && !w.doomed {
-                    w.lost = false;
-                    let id = w.id;
-                    self.logf(&format!(
-                        "sdr: session with {id} connected again, no close injected"
-                    ));
-                } else if s == 4 || s == 5 || s == -3 {
+                if s == 4 || s == 5 || s == -3 {
                     self.mark_lost(st, Some(i), s, info.end_reason, "session ended");
                 } else if s == 0
                     && (1..=3).contains(&prev)
@@ -558,7 +560,7 @@ impl Transport {
                 ));
             }
         }
-        self.lost_tick(st, now);
+        self.lost_tick(st);
     }
 
     // ------------------------------------------------------------- init
@@ -976,7 +978,8 @@ impl Transport {
 
     /// The diag tick: lost sessions get their close once the game has read
     /// what the peer sent.
-    fn lost_tick(&self, st: &mut State, now: u32) {
+    fn lost_tick(&self, st: &mut State) {
+        let now = (self.now)(); // not the tick's: a loss may have been stamped since
         for i in 0..st.watch.len() {
             let w = &st.watch[i];
             if !(w.lost && !w.injected && now.wrapping_sub(w.lost_at) >= LOST_CONFIRM_MS) {

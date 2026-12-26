@@ -59,6 +59,7 @@ struct Fake {
     send_result: i32,
     st: Stats,
     forced: HashMap<u64, (i32, i32)>,
+    info_ms: u32, // how long GetSessionConnectionInfo takes
     cb_1251: usize,
     cb_1252: usize,
     lobby: LobbyStats,
@@ -74,6 +75,7 @@ impl Default for Fake {
             send_result: 1,
             st: Stats::default(),
             forced: HashMap::new(),
+            info_ms: 0,
             cb_1251: 0,
             cb_1252: 0,
             lobby: LobbyStats::default(),
@@ -269,6 +271,7 @@ unsafe extern "C" fn conn_info(
         return 0;
     }
     let (state, end) = with(|f| {
+        advance_clock(f.info_ms);
         let default = if f.st.sends > 0 && peer.steam_id == f.st.last_send_to {
             3
         } else {
@@ -360,6 +363,11 @@ pub fn set_hsteamuser(v: i32) {
 /// GetSessionConnectionInfo reports state / end reason for peer from now on.
 pub fn set_session_state(peer: u64, state: i32, end_reason: i32) {
     with(|f| f.forced.insert(peer, (state, end_reason)));
+}
+
+/// Every GetSessionConnectionInfo from now on moves the clock by ms.
+pub fn set_info_ms(ms: u32) {
+    with(|f| f.info_ms = ms);
 }
 
 /// Posts SteamNetworkingMessagesSessionRequest_t through the registered
