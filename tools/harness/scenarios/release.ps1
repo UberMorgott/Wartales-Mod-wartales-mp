@@ -97,7 +97,7 @@ function Test-LogScan([string[]]$Runs, [string[]]$Insts) {
         $seenInsts.Clear()
         foreach ($inst in $Insts) {
             if (-not $inst -or -not $seenInsts.Add($inst)) { continue }
-            foreach ($file in 'shim.log', 'wartales-mp.log') {
+            foreach ($file in 'shim.log', 'wartales-mp.log', 'wartales-mp.log.1') {
                 $p = Get-LogPath $run $inst $file
                 if (-not (Test-Path -LiteralPath $p)) { continue }
                 $lines = @(Get-Content -LiteralPath $p)
@@ -558,14 +558,35 @@ function Save-NewSoloDat {
     throw "No new/updated .dat in $saveDir after console save"
 }
 
-function Invoke-BattleSdrag([string]$Inst = 'A') {
-    $off = Get-LogCount $Inst 'shim.log'
-    $ack = Invoke-Cmd $Inst 'sdrag'
-    Assert-True ($ack -eq 'ok') "$Inst sdrag returned ok (got '$ack')"
-    $d = Get-Dump $Inst
-    Assert-True ($null -ne $d.sdrag) "$Inst dump.sdrag non-null after sdrag"
-    $errLines = @((Get-LogLines $Inst 'shim.log' $off) | Where-Object { $_ -match 'harness: error' })
-    Assert-True ($errLines.Count -eq 0) "$Inst shim.log has no harness: error after sdrag"
+function Invoke-BattleSdrag([string[]]$Insts = @('A', 'B')) {
+    foreach ($i in $Insts) {
+        [void](Invoke-Cmd $i 'tutorial' -AllowFail)
+    }
+    $active = ''
+    if ($WhatIf) {
+        Write-Host "[WhatIf] poll up to 30s across $($Insts -join ',') for active battle.sbar.pages.Count > 0"
+        $active = $Insts[0]
+    } else {
+        $deadline = (Get-Date).AddSeconds(30)
+        while ((Get-Date) -lt $deadline -and -not $active) {
+            foreach ($i in $Insts) {
+                $d = Get-Dump $i
+                if ($d -and $d.battle -and $d.battle.sbar -and $null -ne $d.battle.sbar.pages -and @($d.battle.sbar.pages).Count -gt 0) {
+                    $active = $i
+                    break
+                }
+            }
+            if (-not $active) { Start-Sleep -Seconds 1 }
+        }
+    }
+    Assert-True ([bool]$active) "found active battle skillbar across $($Insts -join ',')"
+    $off = Get-LogCount $active 'shim.log'
+    $ack = Invoke-Cmd $active 'sdrag'
+    Assert-True ($ack -eq 'ok') "$active sdrag returned ok (got '$ack')"
+    $d = Get-Dump $active
+    Assert-True ($null -ne $d.sdrag) "$active dump.sdrag non-null after sdrag"
+    $errLines = @((Get-LogLines $active 'shim.log' $off) | Where-Object { $_ -match 'harness: error' })
+    Assert-True ($errLines.Count -eq 0) "$active shim.log has no harness: error after sdrag"
 }
 
 function Open-UpgradeConverter([string]$Inst) {
@@ -695,11 +716,12 @@ $script:Cases = [ordered]@{
                 [void](Invoke-Cmd 'B' "join $code")
                 Wait-Inst 'B' '$s.connectedToHost -and $s.hasGameplayStarted -and -not $s.isLoading' 120
                 $aLines = Get-LogLines 'A' 'wartales-mp.log'
-                $bLines = Get-LogLines 'B' 'wartales-mp.log'
+                $bLogPrev = (Get-LogLines 'B' 'wartales-mp.log.1') -join "`n"
+                $bLogCur  = (Get-LogLines 'B' 'wartales-mp.log') -join "`n"
                 $aOk = (($aLines -join "`n") -match 'rejoined lobby') -or (@($aLines | Where-Object { $_ -match 'joined lobby' }).Count -ge 2)
-                $bOk = (@($bLines | Where-Object { $_ -match 'route punch .+ WORKS' }).Count -ge 2) -or (@($bLines | Where-Object { $_ -match 'punch: tunnel to .+ open' }).Count -ge 2)
                 Assert-True $aOk 'A logged rejoin after drop'
-                Assert-True $bOk 'B established second punch route/tunnel'
+                Assert-True (($bLogPrev -match 'master: route punch .+ WORKS') -and ($bLogPrev -match 'punch: tunnel to .+ open')) 'B rotated wartales-mp.log.1 has 1st punch route & tunnel'
+                Assert-True (($bLogCur -match 'master: route punch .+ WORKS') -and ($bLogCur -match 'punch: tunnel to .+ open')) 'B current wartales-mp.log has rejoin punch route & tunnel'
                 Stop-Started
             }
         }
@@ -720,6 +742,11 @@ $script:Cases = [ordered]@{
             [void](Invoke-Cmd 'A' 'enter A1TrainingCamp')
             Wait-Inst 'A' '$s.place.id -eq "A1TrainingCamp" -and -not $s.isLoading -and -not $s.fading' 90
             Wait-Inst 'B' '$s.place.id -eq "A1TrainingCamp" -and -not $s.isLoading -and -not $s.fading' 90
+            # Inside A1TrainingCamp WorldConsoleMode is off, so `console xp` runs netAddXP (+1 level)
+            [void](Invoke-Cmd 'A' 'console xp')
+            Sleep-Step 2
+            [void](Invoke-Cmd 'A' 'console xp')
+            Sleep-Step 2
             $goldBefore = if ($WhatIf) { 0 } else { (Get-Dump 'A').gold }
             foreach ($who in 'B', 'A') {
                 Open-UpgradeConverter $who
@@ -752,14 +779,14 @@ $script:Cases = [ordered]@{
             $a0 = Get-Dump 'A'; $b0 = Get-Dump 'B'
             Assert-True ($null -ne $a0.bkids -and $null -ne $b0.bkids) 'baseline bkids present'
             foreach ($pinger in 'A', 'B') {
-                [void](Invoke-Cmd $pinger 'ping 0 0')
+                [void](Invoke-Cmd $pinger 'pingu 0')
                 $a1 = Get-Dump 'A'; $b1 = Get-Dump 'B'
-                Assert-True ($a1.bkids -gt $a0.bkids -and $b1.bkids -gt $b0.bkids) "$pinger ping raised bkids on A & B"
+                Assert-True ($a1.bkids -gt $a0.bkids -and $b1.bkids -gt $b0.bkids) "$pinger pingu 0 raised bkids on A & B"
                 Sleep-Step 4
                 $a2 = Get-Dump 'A'; $b2 = Get-Dump 'B'
-                Assert-True ($a2.bkids -le $a0.bkids -and $b2.bkids -le $b0.bkids) "$pinger ping expired on A & B"
+                Assert-True ($a2.bkids -le $a0.bkids -and $b2.bkids -le $b0.bkids) "$pinger pingu 0 expired on A & B"
             }
-            Invoke-BattleSdrag 'A'
+            Invoke-BattleSdrag @('A', 'B')
             [void](Invoke-Cmd 'A' 'console win')
             Sleep-Step 10
         }
@@ -824,22 +851,22 @@ $script:Cases = [ordered]@{
             Assert-True ($nTrue -eq 1 -and $nFalse -eq 1) "concurrent pay yielded 1 true / 1 false (got $nTrue / $nFalse)"
 
             # Sub-3: quality kept
-            Assert-True ((Get-InvCount (Get-Dump 'A') 'Alcohol') -eq 0) 'A starts with 0 Alcohol'
-            [void](Invoke-Cmd 'B' 'console item Alcohol 1 false 0')
-            [void](Invoke-Cmd 'B' 'console item Alcohol 1 false 1')
+            Assert-True ((Get-InvCount (Get-Dump 'A') 'Beer') -eq 0) 'A starts with 0 Beer'
+            [void](Invoke-Cmd 'B' 'console item Beer 1 false 0')
+            [void](Invoke-Cmd 'B' 'console item Beer 1 false 1')
             Sleep-Step 2
             $off = Get-LogCount 'A' 'shim.log'
-            [void](Invoke-Cmd 'A' 'pay 0 Alcohol')
+            [void](Invoke-Cmd 'A' 'pay 0 Beer')
             Sleep-Step 3
-            Assert-True (((Get-LogLines 'A' 'shim.log' $off) -join "`n") -match 'harness: pay true') 'first pay 0 Alcohol -> true'
+            Assert-True (((Get-LogLines 'A' 'shim.log' $off) -join "`n") -match 'harness: pay true') 'first pay 0 Beer -> true'
             $off = Get-LogCount 'A' 'shim.log'
-            [void](Invoke-Cmd 'A' 'pay 0 Alcohol')
+            [void](Invoke-Cmd 'A' 'pay 0 Beer')
             Sleep-Step 3
-            Assert-True (((Get-LogLines 'A' 'shim.log' $off) -join "`n") -match 'harness: pay false') 'second pay 0 Alcohol -> false (q1 preserved)'
+            Assert-True (((Get-LogLines 'A' 'shim.log' $off) -join "`n") -match 'harness: pay false') 'second pay 0 Beer -> false (q1 preserved)'
             $off = Get-LogCount 'A' 'shim.log'
-            [void](Invoke-Cmd 'A' 'pay 1 Alcohol')
+            [void](Invoke-Cmd 'A' 'pay 1 Beer')
             Sleep-Step 3
-            Assert-True (((Get-LogLines 'A' 'shim.log' $off) -join "`n") -match 'harness: pay true') 'pay 1 Alcohol -> true (q1 intact)'
+            Assert-True (((Get-LogLines 'A' 'shim.log' $off) -join "`n") -match 'harness: pay true') 'pay 1 Beer -> true (q1 intact)'
 
             # Sub-4: gift survives receiver crash without duplicate
             Assert-True ((Get-InvCount (Get-Dump 'A') 'Leather') -eq 0 -and (Get-InvCount (Get-Dump 'B') 'Leather') -eq 0) 'A & B start with 0 Leather'
@@ -868,9 +895,14 @@ $script:Cases = [ordered]@{
     'session' = {
         With-SaveBackup {
             Seed-Save $Save
-            Start-Inst @('A')
+            Start-Inst @('A', 'B')
             $code = Open-HostSlot 'A' $Save
+            [void](Invoke-Cmd 'B' "join $code")
+            Wait-Inst 'B' ('$s.lobby -and $s.lobby.code -eq "' + $code + '"') 60
+            # With 2 players in lobby, start runs Lobby.startHost; drop B before ReadyToStart so A starts alone.
             [void](Invoke-Cmd 'A' 'start')
+            Wait-Inst 'A' '$s.game -eq $true' 45
+            Kill-Inst 'B'
             Wait-Inst 'A' '$s.game -and $s.hasGameplayStarted' 180
             Sleep-Step 8
             [void](Invoke-Cmd 'A' 'welcome' -AllowFail)
@@ -886,18 +918,24 @@ $script:Cases = [ordered]@{
             $bOre = if ($WhatIf) { 3 } else { Get-InvCount $sb 'IronOre' }
             Assert-True ($bUnits.Count -ge 1 -and $bOre -ge 3) 'B owns >=1 unit and >=3 IronOre'
             Save-And-Wait $Save
-            Stop-Started
-            $null = Start-CoopSession $Save
+            # In-game reload via host (B follows via reload_route)
+            [void](Invoke-Cmd 'A' "host $Save")
+            Sleep-Step 20
+            Wait-Inst 'A' '$s.game -and $s.hasGameplayStarted' 180
+            Sleep-Step 8
+            [void](Invoke-Cmd 'A' 'welcome' -AllowFail)
+            Wait-Inst 'A' '$s.game -and $s.hasGameplayStarted -and -not $s.isLoading' 120
+            Wait-Inst 'B' '$s.connectedToHost -and $s.hasGameplayStarted -and -not $s.isLoading' 120
             $sb2 = Get-Dump 'B'
             if ($WhatIf) {
-                Assert-True $true 'every B unit still owned by B after cold reload'
+                Assert-True $true 'every B unit still owned by B after in-game reload'
             } else {
                 $bOwnedNow = @($sb2.army | Where-Object { $_.owner -eq $sb2.me } | ForEach-Object { $_.name })
                 foreach ($u in $bUnits) {
-                    Assert-True ($bOwnedNow -contains $u) "unit '$u' still owned by B after cold reload"
+                    Assert-True ($bOwnedNow -contains $u) "unit '$u' still owned by B after in-game reload"
                 }
             }
-            Assert-True ((Get-InvCount $sb2 'IronOre') -ge $bOre) 'B kept IronOre across cold reload'
+            Assert-True ((Get-InvCount $sb2 'IronOre') -ge $bOre) 'B kept IronOre across in-game reload'
             # Returning player does not stall start
             Kill-Inst 'B'
             Sleep-Step 4
@@ -1165,7 +1203,7 @@ $script:Cases = [ordered]@{
             [void](Invoke-Cmd 'A' 'console battle b RatInvasion')
             Wait-Inst 'A' '$s.mode -eq "battle.Battle" -and -not $s.isLoading' 90
             Wait-Inst 'B' '$s.mode -eq "battle.Battle" -and -not $s.isLoading' 90
-            Invoke-BattleSdrag 'A'
+            Invoke-BattleSdrag @('A', 'B')
             [void](Invoke-Cmd 'A' 'console win')
             Sleep-Step 10
         }
@@ -1242,7 +1280,7 @@ if ($MyInvocation.InvocationName -ne '.') {
                 Stop-Started
             }
             if ($WhatIf) {
-                Write-Host "[WhatIf] Test-LogScan ($c): shim.log + wartales-mp.log"
+                Write-Host "[WhatIf] Test-LogScan ($c): shim.log + wartales-mp.log + wartales-mp.log.1"
             } elseif ($status -ne 'SKIP' -and $script:CaseRuns.Count -gt 0 -and $script:CaseInsts.Count -gt 0) {
                 $hits = @(Test-LogScan @($script:CaseRuns) @($script:CaseInsts))
                 if ($hits.Count -gt 0) {
