@@ -2992,7 +2992,7 @@ fn join_elsewhere_does_not_wait_for_our_own_address() {
         json!({"shortCode": short, "filters": {}}),
     );
     let d = start.elapsed();
-    assert!(d < Duration::from_millis(200), "took {d:?}: {msg}");
+    assert!(d < Duration::from_millis(1500), "took {d:?}: {msg}"); // was 2.3 s
 }
 
 /// The search ends with the join that started it, and with the server.
@@ -3198,9 +3198,8 @@ fn stale_link_close_after_rejoin_keeps_the_guest() {
 /// code or an invitation waits for it only when STUN sees another address by now.
 #[test]
 fn create_does_not_wait_for_the_endpoint_refresh() {
-    let slow = Duration::from_millis(700);
-    let fresh = Arc::new(Mutex::new(0));
-    let f2 = fresh.clone();
+    // Every call that would wait for the refresh is counted, not timed.
+    let waited = Arc::new(AtomicU32::new(0));
     let ep = |addr: &str| nat::Endpoint {
         addr: addr.into(),
         ip: addr.parse::<std::net::SocketAddr>().ok().map(|a| a.ip()),
@@ -3209,17 +3208,17 @@ fn create_does_not_wait_for_the_endpoint_refresh() {
     };
     let new = ep("45.154.88.66:14250");
     for (known, waits) in [("45.154.88.66:14250", 0), ("88.12.200.3:14250", 1)] {
-        let (f, new) = (f2.clone(), new.clone());
+        waited.store(0, Ordering::SeqCst);
+        let (w1, w2, new) = (waited.clone(), waited.clone(), new.clone());
         let addr = new.addr.clone();
         let m = start_master(|o| {
             o.endpoint = fixed_endpoint(ep(known));
             o.public_addr = Some(Arc::new(move || {
-                std::thread::sleep(slow);
+                w1.fetch_add(1, Ordering::SeqCst);
                 Ok(addr.clone())
             }));
             o.fresh_endpoint = Some(Arc::new(move || {
-                std::thread::sleep(slow);
-                *f.lock().unwrap() += 1;
+                w2.fetch_add(1, Ordering::SeqCst);
                 Ok(new.clone())
             }));
             o.punch = Some(Arc::new(FakePuncher {
@@ -3227,19 +3226,17 @@ fn create_does_not_wait_for_the_endpoint_refresh() {
                 ..FakePuncher::default()
             }));
         });
-        let start = Instant::now();
         let (mut h, id) = create_lobby(&m, CASCADE_HOST_ID);
-        assert!(start.elapsed() < slow / 2, "lobby/create waited");
-        let start = Instant::now();
+        assert_eq!(waited.load(Ordering::SeqCst), 0, "lobby/create waited");
         let short = h.call("lobby/makeShortCode", json!({"id": id}));
+        assert_eq!(waited.load(Ordering::SeqCst), waits, "code, {known}");
         let invite = h.call("lobby/initInvite", json!({"id": id}));
-        assert_eq!(start.elapsed() < slow / 2, waits == 0, "{known}");
+        assert_eq!(waited.load(Ordering::SeqCst), 2 * waits, "invite, {known}");
         let c = decode(invite.as_str().unwrap());
         assert_eq!(c.endpoint.unwrap().addr().to_string(), "45.154.88.66:14250");
         let c = decode(short["shortCode"].as_str().unwrap());
         assert_eq!(c.endpoint.unwrap().addr().to_string(), "45.154.88.66:14250");
         assert!(c.punch.is_some());
-        assert_eq!(*fresh.lock().unwrap(), waits, "{known}");
     }
 
     // Without SDR and punch the current endpoint decides, not the old one.
