@@ -23,10 +23,15 @@
 // On success run the vanilla item change even if the host already closed the
 // window. Reuse vanilla's choice of item for the next level, but rebuild the
 // shared window instead of allocating another one.
-// removeChildren() first, as close() does in vanilla: the window's item list is a
-// ui.comp.FakeInventory, which writes its own copy of the inventory back when it
-// is removed. After the upgrade that would swap the upgraded item for the old
-// one: paid, and nothing upgraded.
+// removeChildren() first, as close() does in vanilla. In addition:
+//   - FakeInventory.updatePlayerInventory returns early on ItemSlotMode.ViewOnly:
+//     a read-only list must never write its stale snapshot back to me.inventory,
+//     which otherwise resurrects items moved out and deletes items moved in
+//     (e.g. via all_inv) while the window is open.
+//   - applyUpgrade checks PlayerInventory.getExactCount(me.inventory, selectedItem)
+//     before useExactItem / addItem: if a peer moved the item out during tryUse,
+//     it skips the swap and continues with next = null (no host localUseExactItem
+//     throw, no guest newItem dupe).
 // Its X then reaches the host, which closes both windows and runs the script on.
 //
 // Validated before editing; a mismatch skips the pass (logged).
@@ -43,13 +48,23 @@ struct Plan {
     set_close: usize,
     env: Reg,
     apply: usize,
+    /// First op of the `useExactItem(me.inventory, selectedItem, &1, null)` setup.
+    use_at: usize,
+    use_inv: Reg,
+    use_item: Reg,
+    get_exact: RefFun,
     make: usize,
     ctor: usize,
     next: Reg,
+    fake_upd: usize,
+    fake_mode: (RefField, RefType),
+    view_only: i32,
     conv_t: RefType,
     game: (RefField, RefType),
     is_auth: RefField,
     bool_t: RefType,
+    i32_t: RefType,
+    void_t: RefType,
     parent: (RefField, RefType),
     selected: (RefField, RefType),
     btn: (RefField, RefType),
@@ -78,11 +93,39 @@ fn closure(f: &Function) -> Result<(RefFun, Reg)> {
 fn plan(code: &Bytecode) -> Result<Plan> {
     let conv_t = obj_type(code, "ui.win.UpgradeConverter")?;
     let game_t = obj_type(code, "Game")?;
+    let inv_t = obj_type(code, "st.Inventory")?;
+    let fake_inv_t = obj_type(code, "ui.comp.FakeInventory")?;
     let bool_t = prim_type(code, "bool", |t| matches!(t, Type::Bool))?;
+    let i32_t = prim_type(code, "i32", |t| matches!(t, Type::I32))?;
+    let void_t = prim_type(code, "void", |t| matches!(t, Type::Void))?;
     let game = field(code, conv_t, "game")?;
     let selected = field(code, conv_t, "selectedItem")?;
     let on_close = field(code, conv_t, "onClose")?.0;
     let btn = field(code, conv_t, "upgradeBtn")?;
+    let fake_mode = field(code, fake_inv_t, "mode")?;
+    let Type::Enum { constructs, .. } = &code.types[fake_mode.1 .0] else {
+        bail!("FakeInventory.mode is not an enum");
+    };
+    let view_only = constructs
+        .iter()
+        .position(|c| s(code, c.name) == "ViewOnly" && c.params.is_empty())
+        .context("ItemSlotMode.ViewOnly not found")? as i32;
+    let fake_upd = fun_index(code, proto(code, fake_inv_t, "updatePlayerInventory")?)?;
+    let fu = &code.functions[fake_upd];
+    if sig(code, fu.findex)? != (vec![fake_inv_t], void_t)
+        || (0..fu.ops.len()).any(|i| jump_targets(fu, i).contains(&0))
+    {
+        bail!("FakeInventory.updatePlayerInventory: unexpected signature or jump to op 0");
+    }
+    let get_exact = diag::static_fn(
+        code,
+        "st.player._PlayerInventory.$PlayerInventory_Impl_",
+        "getExactCount",
+    )?
+    .findex;
+    if sig(code, get_exact)? != (vec![inv_t, selected.1], i32_t) {
+        bail!("PlayerInventory.getExactCount: unexpected signature");
+    }
     let close = method(code, obj_type(code, "ui.Window")?, "close")?.findex;
     let clear: Vec<RefFun> = method(code, obj_type(code, "ui.Window")?, "rebuild")?
         .ops
@@ -178,6 +221,45 @@ fn plan(code: &Bytecode) -> Result<Plan> {
     {
         bail!("the close closure: unexpected captures or items");
     }
+    let uses: Vec<(usize, Reg, Reg)> = g
+        .ops
+        .iter()
+        .enumerate()
+        .filter_map(|(i, o)| match *o {
+            Opcode::Call4 {
+                fun, arg0, arg1, ..
+            } if i < make && fname(code, fun) == "useExactItem" => Some((i, arg0, arg1)),
+            _ => None,
+        })
+        .collect();
+    let [(use_call, use_inv, use_item)] = uses[..] else {
+        bail!("applyUpgrade: {} useExactItem calls (want 1)", uses.len());
+    };
+    let prep = use_call
+        .checked_sub(3)
+        .and_then(|start| g.ops.get(start..use_call))
+        .context("applyUpgrade: useExactItem too early")?;
+    let use_at = use_call - 3;
+    if !matches!(
+        prep,
+        [
+            Opcode::Int { dst: c, .. },
+            Opcode::Ref { dst: r, src },
+            Opcode::Null { .. },
+        ] if src == c && matches!(g.ops[use_call], Opcode::Call4 { arg2, .. } if arg2 == *r)
+    ) || g.regs[use_inv.0 as usize] != inv_t
+        || g.regs[use_item.0 as usize] != selected.1
+        || (0..g.ops.len()).any(|i| {
+            jump_targets(g, i)
+                .iter()
+                .any(|&t| (use_at..=use_call).contains(&t))
+        })
+        || !g.ops[use_call + 1..make]
+            .iter()
+            .any(|o| matches!(o, Opcode::Call3 { fun, .. } if fname(code, *fun) == "addItem"))
+    {
+        bail!("applyUpgrade: unexpected useExactItem/addItem shape");
+    }
     Ok(Plan {
         upgrade: fun_index(code, up.findex)?,
         game_reg,
@@ -187,13 +269,22 @@ fn plan(code: &Bytecode) -> Result<Plan> {
         set_close: n - 3,
         env,
         apply,
+        use_at,
+        use_inv,
+        use_item,
+        get_exact,
         make,
         ctor,
         next,
+        fake_upd,
+        fake_mode,
+        view_only,
         conv_t,
         game,
         is_auth: typed(code, game_t, "isAuth", bool_t)?,
         bool_t,
+        i32_t,
+        void_t,
         parent: field(code, conv_t, "parent")?,
         selected,
         btn,
@@ -204,9 +295,40 @@ fn plan(code: &Bytecode) -> Result<Plan> {
 }
 
 fn apply(code: &mut Bytecode, p: &Plan) -> Result<()> {
-    let void = prim_type(code, "void", |t| matches!(t, Type::Void))?;
-
     let [pending] = append_fields(code, p.conv_t, [("mpUpgradeItem", p.selected.1)])?;
+    let view_only_int = int_const(code, p.view_only);
+    let zero_int = int_const(code, 0);
+
+    // Part 1: ViewOnly FakeInventory never writes its stale snapshot back to me.inventory.
+    let f = &mut code.functions[p.fake_upd];
+    let (m, idx, vo, v) = (
+        new_reg(f, p.fake_mode.1),
+        new_reg(f, p.i32_t),
+        new_reg(f, p.i32_t),
+        new_reg(f, p.void_t),
+    );
+    let mut a = asm::Asm::new();
+    a.op(Opcode::GetThis {
+        dst: m,
+        field: p.fake_mode.0,
+    });
+    a.jmp(Opcode::JNull { reg: m, offset: 0 }, "cont");
+    a.op(Opcode::EnumIndex { dst: idx, value: m });
+    a.op(Opcode::Int {
+        dst: vo,
+        ptr: view_only_int,
+    });
+    a.jmp(
+        Opcode::JNotEq {
+            a: idx,
+            b: vo,
+            offset: 0,
+        },
+        "cont",
+    );
+    a.op(Opcode::Ret { ret: v });
+    a.label("cont");
+    insert_ops(f, 0, a.finish());
     let f = &mut code.functions[p.upgrade];
     let (b, btn) = (new_reg(f, p.bool_t), new_reg(f, p.btn.1));
     let mut a = asm::Asm::new();
@@ -255,7 +377,7 @@ fn apply(code: &mut Bytecode, p: &Plan) -> Result<()> {
 
     let apply_fun = code.functions[p.apply].findex;
     let f = &mut code.functions[p.paid];
-    let (v, b) = (new_reg(f, void), new_reg(f, p.bool_t));
+    let (v, b) = (new_reg(f, p.void_t), new_reg(f, p.bool_t));
     let (game, parent) = (new_reg(f, p.game.1), new_reg(f, p.parent.1));
     let mut a = asm::Asm::new();
     a.op(Opcode::GetThis {
@@ -333,8 +455,9 @@ fn apply(code: &mut Bytecode, p: &Plan) -> Result<()> {
     insert_ops(f, p.set_close, a.finish());
 
     let f = &mut code.functions[p.apply];
-    let (v, w) = (new_reg(f, void), new_reg(f, p.conv_t));
+    let (v, w) = (new_reg(f, p.void_t), new_reg(f, p.conv_t));
     let (parent, item) = (new_reg(f, p.parent.1), new_reg(f, p.selected.1));
+    let (cnt, zero) = (new_reg(f, p.i32_t), new_reg(f, p.i32_t));
     let mut window = f.ops[0].clone();
     let Opcode::EnumField { ref mut dst, .. } = window else {
         unreachable!()
@@ -384,11 +507,52 @@ fn apply(code: &mut Bytecode, p: &Plan) -> Result<()> {
     // Both arms of the item / pattern choice join at the constructor.
     a.op(std::mem::replace(&mut f.ops[p.make], Opcode::Nop));
     net_guard::insert_at_target(f, p.ctor, a.finish());
+
+    // Part 2: skip useExactItem + addItem if selectedItem left me.inventory concurrently.
+    let mut g = asm::Asm::new();
+    g.jmp(
+        Opcode::JNull {
+            reg: p.use_inv,
+            offset: 0,
+        },
+        "missing",
+    );
+    g.jmp(
+        Opcode::JNull {
+            reg: p.use_item,
+            offset: 0,
+        },
+        "missing",
+    );
+    g.call(cnt, p.get_exact, &[p.use_inv, p.use_item]);
+    g.op(Opcode::Int {
+        dst: zero,
+        ptr: zero_int,
+    });
+    g.jmp(
+        Opcode::JSGt {
+            a: cnt,
+            b: zero,
+            offset: 0,
+        },
+        "ok",
+    );
+    g.label("missing");
+    g.op(Opcode::Null { dst: p.next });
+    // After inserting k ops at p.use_at, this last op sits at p.use_at + k - 1
+    // and the Guest/Host handler starts at p.ctor + k: offset = p.ctor - p.use_at.
+    g.op(Opcode::JAlways {
+        offset: p.ctor as i32 - p.use_at as i32,
+    });
+    g.label("ok");
+    insert_ops(f, p.use_at, g.finish());
+
     eprintln!(
-        "patched guest upgrade: upgrade fn@{}, paid fn@{}, apply fn@{}: a guest keeps the shared window",
+        "patched guest upgrade: upgrade fn@{}, paid fn@{}, apply fn@{}, fake_upd fn@{}: guest keeps shared window, ViewOnly skips writeback, applyUpgrade checks item presence",
         code.functions[p.upgrade].findex.0,
         code.functions[p.paid].findex.0,
-        apply_fun.0
+        apply_fun.0,
+        code.functions[p.fake_upd].findex.0
     );
     Ok(())
 }
@@ -421,11 +585,21 @@ mod tests {
             let back = read(&write(&code));
             assert_eq!(back.functions.len(), orig.functions.len());
             for (i, (a, b)) in orig.functions.iter().zip(&back.functions).enumerate() {
-                let ours = [p.upgrade, p.paid, p.apply].contains(&i);
+                let ours = [p.upgrade, p.paid, p.apply, p.fake_upd].contains(&i);
                 assert_eq!(same(a, b), !ours, "fn@{}", a.findex.0);
                 if ours {
                     check_flow(b);
                     check_types(&back, b, 0..b.ops.len());
+                    assert!(
+                        unreachable_ops(b).is_empty(),
+                        "{name} fn@{} has unreachable ops",
+                        b.findex.0
+                    );
+                    assert!(
+                        overlapping_loops(b).is_empty(),
+                        "{name} fn@{} has overlapping loops",
+                        b.findex.0
+                    );
                 }
             }
             exercise(&back, &p, false);
@@ -466,6 +640,7 @@ mod tests {
                         c.key_set(&a[0], "level".into(), a[1].clone());
                         "level"
                     }
+                    "getExactCount" => return Some(V::I(1)),
                     "useExactItem" => "use",
                     "addItem" => "add",
                     "rebuildInventory" => "refresh",
@@ -570,5 +745,297 @@ mod tests {
         let before = write(&code);
         patch_guest_upgrade(&mut code);
         assert!(write(&code) == before);
+    }
+
+    fn virtual_k_field(code: &Bytecode, f: &Function) -> RefField {
+        f.ops
+            .iter()
+            .find_map(|o| match *o {
+                Opcode::ToVirtual { dst, .. } => match &code.types[f.regs[dst.0 as usize].0] {
+                    Type::Virtual { fields } => fields
+                        .iter()
+                        .position(|fld| s(code, fld.name) == "k")
+                        .map(RefField),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("virtual .k field")
+    }
+
+    /// ViewOnly FakeInventory never writes its snapshot back to me.inventory
+    /// (preventing resurrection of moved-out items and deletion of moved-in items),
+    /// while editable modes keep vanilla writeback.
+    #[test]
+    fn fake_inventory_view_only_skips_writeback() {
+        for name in ["hlboot.dat", "sdlboot.dat"] {
+            let Ok(image) = std::fs::read(std::path::Path::new(HLBOOT).with_file_name(name)) else {
+                continue;
+            };
+            let orig = read(&image);
+            let p = plan(&orig).unwrap();
+            let mut code = read(&image);
+            patch_guest_upgrade(&mut code);
+            let back = read(&write(&code));
+
+            let run = |bc: &Bytecode, mode_idx: Option<i32>| {
+                let fake_t = obj_type(bc, "ui.comp.FakeInventory").unwrap();
+                let f_inv = field(bc, fake_t, "inventory").unwrap().0;
+                let f_fake = field(bc, fake_t, "fakeInventory").unwrap().0;
+                let f_start = field(bc, fake_t, "startItems").unwrap().0;
+                let f_filter = field(bc, fake_t, "filterItems").unwrap().0;
+                let arr_t = obj_type(bc, "hl.types.ArrayObj").unwrap();
+                let arr_len = field(bc, arr_t, "length").unwrap().0;
+                let arr_raw = field(bc, arr_t, "array").unwrap().0;
+                let upd = bc.functions[p.fake_upd].findex;
+                let k_f = virtual_k_field(bc, &bc.functions[p.fake_upd]);
+                let filter_fn = bc.functions[p.upgrade].findex;
+
+                let mut sim = Sim::new(
+                    bc,
+                    0,
+                    move |c, f, a| {
+                        if f == filter_fn {
+                            return Some(V::B(true));
+                        }
+                        match fname(bc, f) {
+                            "getAllItems" => Some(c.map("inv", "all")),
+                            "insertStartItems" => {
+                                let si = c.get(&a[0], f_start);
+                                let V::I(n) = c.get(&si, arr_len) else {
+                                    panic!("startItems.length not I32");
+                                };
+                                let raw = c.get(&si, arr_raw);
+                                c.key_set(&raw, format!("i{n}"), a[1].clone());
+                                c.set(&si, arr_len, V::I(n + 1));
+                                Some(V::Null)
+                            }
+                            "getStackCount" => Some(c.key_get(&a[1], "fake_count")),
+                            "setStackCount" => {
+                                c.log.push(("setStackCount", a.to_vec()));
+                                Some(V::Null)
+                            }
+                            other => panic!("unexpected {other}"),
+                        }
+                    },
+                    |_, _, _| unreachable!(),
+                );
+                let inv = sim.c.obj(&[]);
+                let fake = sim.c.obj(&[]);
+                let moved_out = sim.c.obj(&[]);
+                sim.c.key_set(&moved_out, "fake_count".into(), V::I(1));
+                let moved_in = sim.c.obj(&[]);
+                sim.c.key_set(&moved_in, "fake_count".into(), V::I(0));
+                let moved_in_entry = sim.c.obj(&[(k_f, moved_in.clone())]);
+                let all_items = sim.c.arr(arr_len, arr_raw, vec![moved_in_entry]);
+                sim.c.put("inv", "all", all_items);
+                let start_items = sim.c.arr(arr_len, arr_raw, vec![moved_out.clone()]);
+                let mode = match mode_idx {
+                    Some(i) => sim.c.enm(i, vec![]),
+                    None => V::Null,
+                };
+                let fi = sim.c.obj(&[
+                    (p.fake_mode.0, mode),
+                    (f_inv, inv.clone()),
+                    (f_fake, fake),
+                    (f_start, start_items),
+                    (f_filter, V::Fun(filter_fn)),
+                ]);
+                sim.run(upd, vec![fi]);
+                (sim.c.take("setStackCount"), inv, moved_out, moved_in)
+            };
+
+            // Patched ViewOnly: neither resurrects moved_out nor deletes moved_in.
+            let (calls, _, _, _) = run(&back, Some(p.view_only));
+            assert!(
+                calls.is_empty(),
+                "{name}: ViewOnly must skip writeback: {calls:?}"
+            );
+
+            // Unpatched ViewOnly both resurrects moved_out (1) and deletes moved_in (0).
+            let (old_calls, inv, moved_out, moved_in) = run(&orig, Some(p.view_only));
+            assert_eq!(
+                old_calls,
+                vec![
+                    vec![inv.clone(), moved_out, V::I(1)],
+                    vec![inv, moved_in, V::I(0)],
+                ],
+                "{name}: expected vanilla writeback bug"
+            );
+
+            // Non-ViewOnly (and null mode) still writes back normally.
+            let other_mode = if p.view_only == 0 { 1 } else { 0 };
+            for m in [Some(other_mode), None] {
+                let (calls, inv, moved_out, moved_in) = run(&back, m);
+                assert_eq!(
+                    calls,
+                    vec![
+                        vec![inv.clone(), moved_out, V::I(1)],
+                        vec![inv, moved_in, V::I(0)],
+                    ],
+                    "{name}: mode {m:?} must keep writeback"
+                );
+            }
+        }
+    }
+
+    /// If selectedItem was moved out of me.inventory before applyUpgrade runs,
+    /// neither host nor guest calls useExactItem (host assert) or addItem (dupe);
+    /// when selectedItem is present, both still upgrade identically.
+    #[test]
+    fn apply_upgrade_skips_when_selected_item_moved_out() {
+        for name in ["hlboot.dat", "sdlboot.dat"] {
+            let Ok(image) = std::fs::read(std::path::Path::new(HLBOOT).with_file_name(name)) else {
+                continue;
+            };
+            let orig = read(&image);
+            let p = plan(&orig).unwrap();
+            let mut code = read(&image);
+            patch_guest_upgrade(&mut code);
+            let back = read(&write(&code));
+
+            let me = field(&back, p.game.1, "me").unwrap();
+            let inv_f = field(&back, me.1, "inventory").unwrap().0;
+            let ui_f = field(&back, p.game.1, "ui").unwrap().0;
+            let cost_f = field(&back, p.conv_t, "cost").unwrap().0;
+            let on_close_f = field(&back, p.conv_t, "onClose").unwrap().0;
+            let inv_t = obj_type(&back, "st.Inventory").unwrap();
+            let content_f = field(&back, inv_t, "content").unwrap();
+            let content_arr_f = field(&back, content_f.1, "array").unwrap().0;
+            let arr_t = obj_type(&back, "hl.types.ArrayObj").unwrap();
+            let arr_len = field(&back, arr_t, "length").unwrap().0;
+            let arr_raw = field(&back, arr_t, "array").unwrap().0;
+            let inv_get_exact_fi =
+                fun_index(&back, proto(&back, inv_t, "getExactCount").unwrap()).unwrap();
+            let k_f = virtual_k_field(&back, &back.functions[inv_get_exact_fi]);
+
+            let run = |bc: &Bytecode, auth: bool, present: bool, closed: bool| {
+                let up = bc.functions[p.upgrade].findex;
+                let paid = bc.functions[p.paid].findex;
+                let apply = bc.functions[p.apply].findex;
+                let mut sim = Sim::new(
+                    bc,
+                    0,
+                    move |c, f, a| {
+                        if f == apply || fname(bc, f) == "getExactCount" {
+                            return None;
+                        }
+                        let event = match fname(bc, f) {
+                            "tryUse" => "pay",
+                            "set_enable" => "disable",
+                            "removeChildren" => "clear",
+                            "rebuild" => "rebuild",
+                            "close" => "close",
+                            "__constructor__" => "new",
+                            "toQuality" => return Some(a[0].clone()),
+                            "getOriginalLevel" => return Some(c.key_get(&a[0], "level")),
+                            "setLevel" => {
+                                c.key_set(&a[0], "level".into(), a[1].clone());
+                                "level"
+                            }
+                            "isGlobal" => return Some(V::B(false)),
+                            "get_count" => return Some(V::I(1)),
+                            "useExactItem" => "use",
+                            "addItem" => "add",
+                            "rebuildInventory" => "refresh",
+                            other => panic!("unexpected {other}"),
+                        };
+                        c.log.push((event, a.to_vec()));
+                        Some(V::Null)
+                    },
+                    |c, _, _| c.obj(&[]),
+                );
+                let other = sim.c.obj(&[]);
+                let item = sim.c.obj(&[]);
+                sim.c.key_set(&item, "level".into(), V::I(7));
+                let mut entries = vec![sim.c.obj(&[(k_f, other)])];
+                if present {
+                    entries.push(sim.c.obj(&[(k_f, item.clone())]));
+                }
+                let arr = sim.c.arr(arr_len, arr_raw, entries);
+                let content = sim.c.obj(&[(content_arr_f, arr)]);
+                let inventory = sim.c.obj(&[(content_f.0, content)]);
+                let player = sim.c.obj(&[(inv_f, inventory)]);
+                let btn = sim.c.obj(&[]);
+                let game =
+                    sim.c
+                        .obj(&[(me.0, player), (ui_f, btn.clone()), (p.is_auth, V::B(auth))]);
+                let prev_close = sim.c.obj(&[]);
+                let w = sim.c.obj(&[
+                    (p.game.0, game),
+                    (p.parent.0, btn.clone()),
+                    (p.btn.0, btn),
+                    (p.selected.0, item.clone()),
+                    (cost_f, V::I(100)),
+                    (on_close_f, prev_close),
+                ]);
+                sim.run(up, vec![w.clone()]);
+                sim.c.log.clear();
+                if closed {
+                    sim.c.set(&w, p.parent.0, V::Null);
+                }
+                sim.run(paid, vec![w.clone(), V::B(true)]);
+                if auth {
+                    let V::Clo(f, env) = sim.c.get(&w, on_close_f) else {
+                        panic!("missing onClose");
+                    };
+                    assert_eq!(f, apply);
+                    sim.run(f, vec![*env]);
+                }
+                let events: Vec<&'static str> = sim.c.log.iter().map(|e| e.0).collect();
+                let new_args = sim.c.take("new");
+                let sel = sim.c.get(&w, p.selected.0);
+                (events, new_args, sel, item)
+            };
+
+            // Guest, item moved out (window open): skips useExactItem & addItem, clears selection, rebuilds.
+            let (ev, _, sel, _) = run(&back, false, false, false);
+            assert_eq!(
+                ev,
+                ["clear", "level", "rebuild"],
+                "{name}: guest moved-out open"
+            );
+            assert_eq!(sel, V::Null, "{name}: guest selection cleared");
+
+            // Guest, item moved out (window already closed): skips useExactItem & addItem, no rebuild.
+            let (ev, _, _, _) = run(&back, false, false, true);
+            assert_eq!(ev, ["level"], "{name}: guest moved-out closed");
+
+            // Host, item moved out: skips useExactItem (would throw!) & addItem, reopens with null selection.
+            let (ev, new_args, _, _) = run(&back, true, false, false);
+            assert_eq!(ev, ["close", "level", "new"], "{name}: host moved-out");
+            assert_eq!(
+                new_args[0][1],
+                V::Null,
+                "{name}: host reopens with null selection"
+            );
+
+            // Unpatched applyUpgrade still called useExactItem + addItem even when item was absent.
+            let (old_ev, _, _, _) = run(&orig, true, false, false);
+            assert_eq!(
+                old_ev,
+                ["close", "level", "use", "add", "refresh", "new"],
+                "{name}: expected unpatched applyUpgrade to call use/add when absent"
+            );
+
+            // Present item: host (and solo) & guest upgrade identically through real getExactCount.
+            let (ev, new_args, _, item) = run(&back, true, true, false);
+            assert_eq!(
+                ev,
+                ["close", "level", "use", "add", "refresh", "new"],
+                "{name}: host present"
+            );
+            assert_ne!(new_args[0][1], V::Null);
+            assert_ne!(new_args[0][1], item);
+
+            let (ev, _, sel, item) = run(&back, false, true, false);
+            assert_eq!(
+                ev,
+                ["clear", "level", "use", "add", "refresh", "rebuild"],
+                "{name}: guest present"
+            );
+            assert_ne!(sel, V::Null);
+            assert_ne!(sel, item);
+        }
     }
 }
