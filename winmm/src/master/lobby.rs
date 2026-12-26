@@ -898,7 +898,7 @@ impl Server {
             })
         );
         if let Some(cl) = self.uplink() {
-            if direct && cl.over_sdr() {
+            if direct && cl.sdr_host().is_some() {
                 self.drop_link(&cl);
             }
         }

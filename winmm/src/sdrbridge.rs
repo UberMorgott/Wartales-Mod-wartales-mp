@@ -9,16 +9,21 @@
 //! of stream (the peer closed its side), 3 = ping. A process that dies sends no
 //! end of stream and Steam reports nothing, so both sides ping and a stream
 //! gone silent is closed. v0.3.10 reads a ping as empty data and sends none; a
-//! peer that never pinged is never closed for its silence.
+//! peer that never pinged is never closed for its silence. 4, 5 and 6 carry the
+//! game's relay connection (see tunnel) and go only to a peer that pings.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, ErrorKind};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use crate::conn::{Conn, ConnRef};
+use crate::sendq::Queue;
 use crate::{logf, Log};
+
+mod tunnel;
 
 #[cfg(test)]
 pub mod switch;
@@ -47,6 +52,11 @@ const MAX_TICK: Duration = Duration::from_secs(1);
 const MAX_CHUNK: usize = 64 * 1024;
 /// A proxy-link never legitimately queues this many frames.
 const PEER_QUEUE: usize = 256;
+
+/// How the wire's refusal ends when the send buffer is full (EResult
+/// LimitExceeded): more than the link takes was sent, a world to load say.
+const BUFFER_FULL: &str = "EResult 25";
+const FULL_RETRY: Duration = Duration::from_millis(5);
 
 /// Go's ErrNotReady: errors of this kind mean SDR cannot carry streams yet.
 pub const NOT_READY: ErrorKind = ErrorKind::NotConnected;
@@ -90,11 +100,14 @@ pub struct Bridge {
     mu: Mutex<State>,
     /// Serializes stream replacement, writes and local closes in wire order.
     wmu: Mutex<()>,
+    tunnel_id: AtomicU32, // the last tunnel opened here
 }
 
 struct State {
     peers: HashMap<u64, Arc<Peer>>,
     on_peer: Option<OnPeer>,
+    relay: Option<SocketAddr>,   // where tunnels from remote guests end
+    doors: HashMap<u64, String>, // per host, where our game finds its relay
 }
 
 impl Bridge {
@@ -107,8 +120,11 @@ impl Bridge {
             mu: Mutex::new(State {
                 peers: HashMap::new(),
                 on_peer: None,
+                relay: None,
+                doors: HashMap::new(),
             }),
             wmu: Mutex::new(()),
+            tunnel_id: AtomicU32::new(0),
         })
     }
 
@@ -143,21 +159,22 @@ impl Bridge {
     }
 
     /// Delivers what arrives to the streams until stop is set (polled at 20
-    /// ms: the proxy-link is command traffic, not the game loop). Then every
-    /// open stream ends with NOT_READY and the lobby advert is withdrawn.
+    /// ms: the proxy-link is command traffic; at 1 ms while a game runs through
+    /// a tunnel). Then every open stream ends with NOT_READY and the lobby
+    /// advert is withdrawn.
     pub fn run(&self, stop: &AtomicBool) {
         guard(&self.log, "receiver", || {
             let mut last = Instant::now();
             while !stop.load(Ordering::SeqCst) {
                 let now = Instant::now();
-                self.tick((now - last).min(MAX_TICK));
+                let game = self.tick((now - last).min(MAX_TICK));
                 last = now;
                 let got = self.wire.recv();
                 let idle = got.is_empty();
                 for (peer, msg) in got {
                     self.deliver(peer, msg);
                 }
-                std::thread::sleep(Duration::from_millis(if idle { 20 } else { 1 }));
+                std::thread::sleep(Duration::from_millis(if idle && !game { 20 } else { 1 }));
             }
         });
         let peers = std::mem::take(&mut self.mu.lock().unwrap().peers);
@@ -168,12 +185,14 @@ impl Bridge {
     }
 
     /// Sends the pings that are due and closes the streams whose peer is gone;
-    /// dt has passed since the last call.
-    pub(crate) fn tick(&self, dt: Duration) {
+    /// dt has passed since the last call. Whether any tunnel is open.
+    pub(crate) fn tick(&self, dt: Duration) -> bool {
+        let mut game = false;
         let peers: Vec<_> = self.mu.lock().unwrap().peers.values().cloned().collect();
         for p in peers {
             let (ping, gone) = {
                 let mut st = p.st.lock().unwrap();
+                game |= !st.tunnels.is_empty();
                 st.silent += dt;
                 st.ping_in = st.ping_in.saturating_sub(dt);
                 let ping = st.ping_in.is_zero();
@@ -201,6 +220,7 @@ impl Bridge {
                 }
             }
         }
+        game
     }
 
     /// Routes one SDR message to its stream, opening one for a new peer.
@@ -226,6 +246,8 @@ impl Bridge {
                 return;
             };
             let p = self.new_peer(&mut s, peer);
+            // Its stream is open, so it can hear at once that we ping.
+            p.st.lock().unwrap().ping_in = Duration::ZERO;
             drop(s);
             logf!(self.log, "sdr-bridge: incoming stream from {peer}");
             let (c, log): (ConnRef, Log) = (p.clone(), self.log.clone());
@@ -240,6 +262,10 @@ impl Bridge {
         if op == OP_FIN {
             self.forget(peer, &p);
             p.remote_closed(End::Eof);
+            return;
+        }
+        if tunnel::is_tunnel(op) {
+            p.tunnel_message(&payload);
             return;
         }
         p.push(payload);
@@ -282,11 +308,19 @@ impl Bridge {
                 ping_in: FIRST_PING,
                 silent: Duration::ZERO,
                 pings: false,
+                tunnels: HashMap::new(),
             }),
             cv: Condvar::new(),
         });
         s.peers.insert(peer, p.clone());
         p
+    }
+
+    /// Whether peer has pinged on its open stream.
+    #[cfg(test)]
+    pub(crate) fn pings(&self, peer: u64) -> bool {
+        let p = self.mu.lock().unwrap().peers.get(&peer).cloned();
+        p.is_some_and(|p| p.st.lock().unwrap().pings)
     }
 
     fn forget(&self, peer: u64, p: &Peer) {
@@ -300,9 +334,12 @@ impl Bridge {
     }
 
     /// Sends one message; the caller holds wmu. A refusal ends peer's stream
-    /// with Steam's reason.
+    /// with Steam's reason, but for WouldBlock: its send buffer is full.
     fn send(&self, peer: u64, payload: &[u8]) -> io::Result<()> {
         self.wire.send(peer, payload).map_err(|text| {
+            if text.ends_with(BUFFER_FULL) {
+                return io::Error::new(ErrorKind::WouldBlock, format!("SDR: {text}"));
+            }
             logf!(
                 self.log,
                 "sdr-bridge: send to {peer} refused by Steam: {text}"
@@ -351,8 +388,9 @@ struct PeerState {
     off: usize,
     end: Option<End>,
     ping_in: Duration,
-    silent: Duration, // since the peer's last message
-    pings: bool,      // the peer has pinged, so it always will
+    silent: Duration,             // since the peer's last message
+    pings: bool,                  // the peer has pinged, so it always will
+    tunnels: HashMap<u32, Queue>, // to the local end of each
 }
 
 #[derive(Clone)]
@@ -393,7 +431,32 @@ impl Peer {
         }
     }
 
-    /// Ends the stream (first end wins): reads drain then fail.
+    /// Sends one message, waiting while Steam's send buffer is full.
+    fn send(&self, msg: &[u8]) -> io::Result<()> {
+        loop {
+            {
+                let _w = self.b.wmu.lock().unwrap();
+                if let Some(end) = &self.st.lock().unwrap().end {
+                    let why = match end {
+                        End::Eof => "EOF".to_string(),
+                        End::Err(_, m) => m.clone(),
+                    };
+                    return Err(io::Error::new(
+                        ErrorKind::BrokenPipe,
+                        format!("sdr stream to {} closed: {why}", self.id),
+                    ));
+                }
+                match self.b.send(self.id, msg) {
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                    r => return r,
+                }
+            }
+            std::thread::sleep(FULL_RETRY);
+        }
+    }
+
+    /// Ends the stream (first end wins): reads drain then fail. Its tunnels end
+    /// with it.
     fn remote_closed(&self, end: End) -> bool {
         let mut st = self.st.lock().unwrap();
         if st.end.is_some() {
@@ -401,6 +464,11 @@ impl Peer {
         }
         st.end = Some(end);
         self.cv.notify_all();
+        let tunnels = std::mem::take(&mut st.tunnels);
+        drop(st);
+        for q in tunnels.values() {
+            q.drain();
+        }
         true
     }
 }
@@ -428,22 +496,11 @@ impl Conn for Peer {
     }
 
     fn write_all(&self, data: &[u8]) -> io::Result<()> {
-        let _w = self.b.wmu.lock().unwrap();
-        if let Some(end) = &self.st.lock().unwrap().end {
-            let why = match end {
-                End::Eof => "EOF".to_string(),
-                End::Err(_, m) => m.clone(),
-            };
-            return Err(io::Error::new(
-                ErrorKind::BrokenPipe,
-                format!("sdr stream to {} closed: {why}", self.id),
-            ));
-        }
         for chunk in data.chunks(MAX_CHUNK) {
             let mut msg = Vec::with_capacity(1 + chunk.len());
             msg.push(OP_DATA);
             msg.extend_from_slice(chunk);
-            self.b.send(self.id, &msg)?;
+            self.send(&msg)?;
         }
         Ok(())
     }

@@ -2968,6 +2968,84 @@ fn start_answer_follows_the_guests_links() {
     }
 }
 
+/// A host that starts alone runs on the relay, and both friends can drop in: on
+/// GOG by code, and over Steam, whose game reaches the relay through the bridge.
+/// Then the next game starts with both of them in the lobby.
+#[test]
+fn game_started_alone_takes_steam_and_code_guests() {
+    // The host's relay: answers every connection with what it sent.
+    let relay = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = relay.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for c in relay.incoming() {
+            let mut c = c.unwrap();
+            std::thread::spawn(move || io::copy(&mut c.try_clone().unwrap(), &mut c));
+        }
+    });
+    let sw = Switch::new();
+    let hb = start_bridge(sw.add(CASCADE_HOST_ID), true);
+    let hm = start_master(|o| {
+        sdr_opts(o, &hb);
+        o.link_key = 0xdead_beef;
+        o.relay_port = port;
+    });
+    on_peer(&hb, &hm.srv);
+    let steam = combined_code("", CASCADE_HOST_ID, 0xdead_beef);
+    let link: std::net::SocketAddr = link_listener(&hm.srv).parse().unwrap();
+    let direct = code::encode_direct(code::Endpoint::new(link.ip(), link.port())).unwrap();
+    let relay_id = format!("R127.0.0.1:{port}:hpw");
+
+    let (mut host, _) = create_lobby(&hm, CASCADE_HOST_ID);
+    assert_eq!(host.call("instance/get", json!({}))["serverID"], relay_id);
+    // The running game's lobby.
+    let reconnect = json!({"props": {"data": {"isReconnect": "t"}, "maxPlayers": 4}});
+    let id = host.call("lobby/create", reconnect);
+    let id = id.as_str().unwrap();
+    map_code(&hm, &steam, id);
+    map_code(&hm, &direct, id);
+
+    let steam_id = 0x0110_0001_0000_0007;
+    let (mut friend, _fm, _fb) = guest_for(&sw, steam_id, true, |_| {});
+    let (mut gog, _gm, _gb) = guest_for(&sw, 0x0110_0001_0000_0101, false, |_| {});
+    gog.login("Gog", "G1234");
+    let info = friend.call("lobby/infoInvite", json!({"invite": steam}));
+    assert!(info["props"]["data"][MOD_ERROR_FIELD].is_null(), "{info}");
+    resolve_ok(&mut gog, &direct, id);
+    for g in [&mut friend, &mut gog] {
+        g.call("lobby/join", json!({"id": id, "data": "og"}));
+        host.read_push("lobby/join");
+    }
+    // The ids the host's game knows its players by (Game.getServerID).
+    let members = ids(&host.call("lobby/info", json!({"id": id})));
+    let want = [CASCADE_HOST_ID, steam_id].map(uid::from_steam_id64);
+    assert_eq!(members, [&want[0], &want[1], "G1234"]);
+
+    // The host's game tells them where it runs.
+    let msg = haxe_string(&format!("W127.0.0.1%3A{port}%3Aspw"));
+    host.call("lobby/chat", json!({"id": id, "msg": msg}));
+    let mut routes = [&mut friend, &mut gog].map(|g| {
+        let v = g.read_push("lobby/chat");
+        let m = unhaxe(v["msg"].as_str().unwrap());
+        let a = m.strip_prefix('W').unwrap().strip_suffix(":spw").unwrap();
+        a.parse::<std::net::SocketAddr>().unwrap()
+    });
+    assert_eq!(routes[1], link, "by code: over the route it joined by");
+    let to = routes[0].port();
+    assert!(routes[0].ip().is_loopback() && to != port, "{to}");
+    routes[1] = routes[0]; // and once more: a reconnect
+    for a in routes {
+        let mut c = TcpStream::connect(a).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        c.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+        let mut b = [0; 18];
+        c.read_exact(&mut b).unwrap();
+        assert_eq!(&b, b"GET / HTTP/1.1\r\n\r\n");
+    }
+
+    // A mixed lobby starts too.
+    assert_eq!(host.call("instance/get", json!({}))["serverID"], relay_id);
+}
+
 /// A player whose link cannot carry the running game is told so before its
 /// game starts loading, and the others still get in.
 #[test]
@@ -2994,19 +3072,20 @@ fn running_game_refuses_a_link_it_cannot_use() {
     let start = host.call("instance/get", json!({}));
     assert_eq!(start["serverID"], "R127.0.0.1:14250:hpw");
 
-    // The running game's own lobby. SDR: refused; a direct code: let in.
+    // The running game's own lobby: let in over SDR and by a direct code.
     let reconnect = json!({"props": {"data": {"isReconnect": "t"}, "maxPlayers": 4}});
     let id = host.call("lobby/create", reconnect.clone());
     let id = id.as_str().unwrap();
     map_code(&hm, &direct, id);
-    let (mut friend, fm, _b2) = guest_for(&sw, 0x0110_0001_0000_0007, true, |_| {});
+    map_code(&hm, &steam, id);
+    let (mut friend, _fm, _b2) = guest_for(&sw, 0x0110_0001_0000_0007, true, |_| {});
     let info = friend.call("lobby/infoInvite", json!({"invite": steam}));
-    assert!(refusal(&info).contains("join by code"), "{info}");
-    assert!(info.get("mpRefuse").is_none(), "{info}");
-    assert!(fm.srv.uplink().is_none(), "the useless link was kept");
-    resolve_ok(&mut friend, &direct, id);
+    assert_eq!(refusal(&info), "", "{info}");
     friend.call("lobby/join", json!({"id": id, "data": "og"}));
-    // An older guest ignores the field and joins at once.
+    let (mut late, _lm, _b6) = gog(3);
+    resolve_ok(&mut late, &direct, id);
+    late.call("lobby/join", json!({"id": id, "data": "og"}));
+    // An older guest has no tunnel over SDR: refused before its game loads.
     let (p, cl) = link_peer("old", true);
     let e = hm.srv.lobby_join(&json!({"id": id}), &(p as PeerRef));
     assert!(e.unwrap_err().to_string().contains("join by code"));
@@ -3018,7 +3097,7 @@ fn running_game_refuses_a_link_it_cannot_use() {
     let id = id.as_str().unwrap();
     map_code(&hm, &direct, id);
     map_code(&hm, &steam, id);
-    let (mut early, _m3, _b3) = gog(2);
+    let (mut early, em, _b3) = gog(2);
     let info = early.call("lobby/resolveShortCode", json!({"shortCode": direct}));
     assert_eq!(refusal(&info), "", "nothing runs yet");
     let (mut second, _m5, _b5) = guest_for(&sw, 0x0110_0001_0000_0009, true, |_| {});
@@ -3031,6 +3110,8 @@ fn running_game_refuses_a_link_it_cannot_use() {
     map_code(&hm, &direct, id);
     let info = early.call("lobby/resolveShortCode", json!({"shortCode": direct}));
     assert!(refusal(&info).contains("without Steam"), "{info}");
+    assert!(info.get("mpRefuse").is_none(), "{info}");
+    assert!(em.srv.uplink().is_none(), "the useless link was kept");
     let (mut third, _m4, _b4) = guest_for(&sw, 0x0110_0001_0000_0008, true, |_| {});
     let info = third.call("lobby/infoInvite", json!({"invite": steam}));
     assert_eq!(

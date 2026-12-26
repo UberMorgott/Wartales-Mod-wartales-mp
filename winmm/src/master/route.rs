@@ -31,7 +31,7 @@ pub(super) const DIRECT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Bounds commands over the SDR link, so that a dead host surfaces before the
 /// game's own 20 s timeout even after a direct attempt.
-const SDR_CALL_TIMEOUT: Duration = Duration::from_secs(8);
+pub(super) const SDR_CALL_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Outlasts a search that started just now, so its end is seen, not cut off.
 const LAN_END: Duration = punch::lan::WAIT.saturating_add(Duration::from_millis(500));
@@ -178,6 +178,7 @@ impl Server {
             key: 0,
             r#mod: self.local_mod(),
             nonce: self.nonce,
+            tunnel: true,
         };
         let deadline = Instant::now() + CASCADE_BUDGET;
         let mut failures: Vec<String> = Vec::new();
@@ -186,10 +187,8 @@ impl Server {
                              dial: &dyn Fn() -> io::Result<ConnRef>,
                              key: u32,
                              probe: Duration| {
-            let u = link::User {
-                key,
-                ..user.clone()
-            };
+            let mut u = user.clone();
+            u.key = key;
             self.probe_route(&u, args, what, relay, dial(), probe, deadline)
         };
         let key = c.steam.map_or(0, |s| s.key);
@@ -249,7 +248,10 @@ impl Server {
                 Some(b) => {
                     let (ready, why) = b.ready();
                     if ready {
-                        match try_route(&what, "", &|| b.dial(target), st.key, SDR_CALL_TIMEOUT) {
+                        // "": no way for the game, the lobby still works.
+                        let relay = b.relay_addr(target).unwrap_or_default();
+                        match try_route(&what, &relay, &|| b.dial(target), st.key, SDR_CALL_TIMEOUT)
+                        {
                             Ok(v) => return Ok(v),
                             Err(f) => failures.push(f),
                         }
@@ -428,8 +430,9 @@ impl Server {
 
     /// Runs the guest side of a link over c and makes it the master's uplink.
     /// probe bounds each command over it. relay is the host endpoint a direct
-    /// route dialed ("" over SDR): the game's relay address in the host's
-    /// lobby messages is rewritten to it (guest_relay_addr).
+    /// route dialed, or the bridge's relay_addr ("" without one): the game's
+    /// relay address in the host's lobby messages is rewritten to it
+    /// (guest_relay_addr).
     pub(super) fn attach_link(
         &self,
         c: ConnRef,
@@ -439,7 +442,11 @@ impl Server {
         probe: Duration,
     ) -> io::Result<Arc<link::Client>> {
         let (me, me2) = (self.me.clone(), self.me.clone());
-        let over_sdr = relay.is_empty();
+        let sdr_host = if relay.is_empty() {
+            Some(0)
+        } else {
+            self.opt.bridge.as_ref().and_then(|b| b.relay_host(relay))
+        };
         let (what1, what2, relay) = (what.to_string(), what.to_string(), relay.to_string());
         // on_close must see the client it belongs to, which exists only once
         // dial_conn returned.
@@ -482,8 +489,8 @@ impl Server {
             },
         )?;
         cl.set_call_timeout(probe);
-        if over_sdr {
-            cl.set_over_sdr();
+        if let Some(host) = sdr_host {
+            cl.set_sdr_host(host);
         }
         self.state().client = Some(cl.clone());
         let _ = attached.send(Arc::downgrade(&cl));
@@ -713,9 +720,10 @@ impl Server {
     /// (Lobby.setupPlatform callback @26421) and sends it to them in a lobby
     /// message (StartClients; a drop-in joiner gets game.options.multi.serverID
     /// the same way), which our masters carry as lobby/chat. On another PC that
-    /// address is the guest's own machine, so a guest's master that joined over
-    /// a direct route puts the address it dialed (route, "ip:port") in its place
-    /// before the message reaches its game; a link over SDR is left alone.
+    /// address is the guest's own machine, so a guest's master puts the
+    /// address it joined over (route, "ip:port") in its place before the
+    /// message reaches its game: the endpoint it dialed, or the bridge's
+    /// relay_addr over SDR.
     pub(super) fn guest_relay_addr(
         &self,
         args: Option<Box<RawValue>>,

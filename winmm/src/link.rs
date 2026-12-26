@@ -96,6 +96,10 @@ pub struct User {
     /// The guest's mod-file fingerprint; None from an older wartales-mp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub r#mod: Option<Info>,
+    /// Its game reaches our relay over the SDR bridge too (sdrbridge::tunnel);
+    /// an older wartales-mp's does not.
+    #[serde(default)]
+    pub tunnel: bool,
 }
 
 #[allow(
@@ -161,6 +165,10 @@ impl Peer {
     /// The guest's link rides the SDR bridge (a Steam join), not a direct route.
     pub fn over_sdr(&self) -> bool {
         self.sdr
+    }
+    /// The guest's game can reach our relay over the SDR bridge.
+    pub fn tunnel(&self) -> bool {
+        self.user.tunnel
     }
     /// This peer sits behind a proxy-link.
     pub fn remote(&self) -> bool {
@@ -297,7 +305,7 @@ pub struct Client {
 #[derive(Default)]
 struct ClientState {
     call_timeout: Duration, // zero = CALL_TIMEOUT
-    over_sdr: bool,
+    sdr_host: Option<u64>,
     uid: i64,
     pending: HashMap<i64, mpsc::SyncSender<Envelope>>,
     closed: bool,
@@ -419,13 +427,19 @@ impl Client {
         self.st.lock().unwrap().call_timeout = d;
     }
 
-    /// Marks a link that rides the SDR bridge, as Peer::over_sdr on the host.
-    pub fn set_over_sdr(&self) {
-        self.st.lock().unwrap().over_sdr = true;
+    /// Marks a link that rides the SDR bridge to that Steam id.
+    pub fn set_sdr_host(&self, host: u64) {
+        self.st.lock().unwrap().sdr_host = Some(host);
     }
 
-    pub fn over_sdr(&self) -> bool {
-        self.st.lock().unwrap().over_sdr
+    /// The host's Steam id when the link rides the SDR bridge.
+    pub fn sdr_host(&self) -> Option<u64> {
+        self.st.lock().unwrap().sdr_host
+    }
+
+    /// The link ended; every call fails.
+    pub fn closed(&self) -> bool {
+        self.st.lock().unwrap().closed
     }
 
     /// Forwards a command to the host's master and waits for its reply.

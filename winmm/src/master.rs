@@ -58,6 +58,10 @@ pub trait Peer: Send + Sync {
     fn over_sdr(&self) -> bool {
         false
     }
+    /// Such a peer whose game can still reach our relay (sdrbridge::tunnel).
+    fn tunnel(&self) -> bool {
+        false
+    }
     /// Sends a server initiated command; never waits on the peer.
     fn push(&self, cmd: &str, args: &RawValue);
 }
@@ -87,6 +91,9 @@ impl Peer for link::Peer {
     }
     fn over_sdr(&self) -> bool {
         link::Peer::over_sdr(self)
+    }
+    fn tunnel(&self) -> bool {
+        link::Peer::tunnel(self)
     }
     fn push(&self, cmd: &str, args: &RawValue) {
         link::Peer::push(self, cmd, &args);
@@ -412,6 +419,9 @@ impl Server {
     pub fn new(opt: Options) -> Arc<Server> {
         let mut nonce = [0u8; 4];
         crate::rand_bytes(&mut nonce);
+        if let Some(b) = &opt.bridge {
+            b.set_relay(([127, 0, 0, 1], opt.relay_port).into());
+        }
         Arc::new_cyclic(|me| Server {
             opt,
             me: me.clone(),
@@ -875,8 +885,8 @@ impl Server {
     /// 300 s and fail.
     fn wrong_transport(&self, p: &PeerRef) -> Option<&'static str> {
         match self.lobbies().running? {
-            // The relay's address means nothing to a guest without a direct route.
-            Transport::Direct if p.over_sdr() => Some(modcheck::REFUSE_RELAY),
+            // An older guest has no way to the relay over Steam.
+            Transport::Direct if p.over_sdr() && !p.tunnel() => Some(modcheck::REFUSE_RELAY),
             Transport::Sdr if p.remote() && !uid::is_steam(&p.game_id()) => {
                 Some(modcheck::REFUSE_STEAM)
             }
@@ -913,8 +923,10 @@ impl Server {
     ///     in the start message to the route it joined over, guest_relay_addr);
     ///   - every guest over the SDR bridge (a Steam join): the host's Steam id,
     ///     which the game's patched callback turns into its vanilla Steam path;
-    ///   - both kinds: a message naming the Steam players. It is not a platform
-    ///     id, so the same callback shows it and the start fails cleanly;
+    ///   - both kinds: our relay, which the Steam guests reach through the
+    ///     bridge (sdrbridge::tunnel). Those with an older wartales-mp cannot:
+    ///     then a message naming them. It is not a platform id, so the same
+    ///     callback shows it and the start fails cleanly;
     ///   - a lobby made under transport sdr whose members all have Steam ids:
     ///     the host's id, what the game's own isSteamOnly test chose.
     ///
@@ -926,6 +938,7 @@ impl Server {
         }
         let mut host: Option<PeerRef> = None;
         let (mut steam, mut direct) = (Vec::new(), Vec::new());
+        let mut stuck = Vec::new(); // those of steam that cannot reach our relay
         let mut steam_only = String::new(); // the owner of an SDR lobby of Steam ids only
         {
             let l = self.lobbies();
@@ -943,6 +956,9 @@ impl Server {
                         }
                     } else if u.peer.over_sdr() {
                         steam.push(u.name.clone());
+                        if !u.peer.tunnel() {
+                            stuck.push(u.name.clone());
+                        }
                     } else {
                         direct.push(u.name.clone());
                     }
@@ -974,6 +990,15 @@ impl Server {
             );
             return json!({"serverID": host_game});
         }
+        if stuck.is_empty() {
+            logf!(
+                log,
+                "master: game start: over SDR: {}; over a direct link: {}: our relay for all",
+                steam.join(", "),
+                direct.join(", ")
+            );
+            return relay;
+        }
         if direct.is_empty() {
             logf!(
                 log,
@@ -981,7 +1006,7 @@ impl Server {
             );
             return json!({"serverID": "Игра не может начаться: у хоста нет Steam id. / The game cannot start: the host has no Steam id."});
         }
-        let names = steam.join(", ");
+        let names = stuck.join(", ");
         logf!(
             log,
             "master: game start REFUSED: mixed lobby, over SDR: {names}; over a direct link: {}",
