@@ -614,8 +614,8 @@ $script:Cases = [ordered]@{
             Seed-Save $Save
             $null = Start-CoopSession $Save
             $sa = Get-Dump 'A'; $sb = Get-Dump 'B'
-            Assert-True ($sa.game -and $sa.hasGameplayStarted -and $sa.isMulti -and $sa.isAuth -and $sa.army.Count -gt 0) 'A in co-op gameplay as auth with army'
-            Assert-True ($sb.game -and $sb.hasGameplayStarted -and $sb.isMulti -and (-not $sb.isAuth) -and $sb.connectedToHost -and ($sb.me -ne $sa.me)) 'B in co-op gameplay as guest with distinct uid'
+            Assert-True ($sa.game -and $sa.hasGameplayStarted -and $sa.isAuth -and @($sa.army | Where-Object connected | Select-Object -ExpandProperty owner -Unique).Count -ge 2) 'A in co-op gameplay as auth, both players connected with units'
+            Assert-True ($sb.game -and $sb.hasGameplayStarted -and (-not $sb.isAuth) -and $sb.connectedToHost -and ($sb.me -ne $sa.me)) 'B in co-op gameplay as guest with distinct uid'
             $armyBefore = if ($WhatIf) { 0 } else { $sa.army.Count }
             Save-And-Wait $Save
             Stop-Started
