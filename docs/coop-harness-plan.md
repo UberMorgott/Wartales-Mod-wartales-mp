@@ -50,7 +50,7 @@ Commands write `<seq> <verb> [arg]` and receive `<seq> <result>` (`ok`, `dispatc
 
 | Category | Verbs |
 | --- | --- |
-| **State & capture** | `dump` (full JSON state: `lobby`, `mode`, `place`, `pos`, `battle`, `army`, `inv`, `chestItems`, `loot`, `gwins`, `mwins`, `meLock`, `locked`, `hudbar`, `invc`, `chestc`, `upg`, `gev`, `bkids`), `snap <name>`, `camtrace <n>`, `ud <key> [val]` |
+| **State & capture** | `dump` (full JSON state: `lobby`, `mode`, `place`, `pos`, `battle`, `army`, `inv`, `chestItems`, `loot`, `gwins`, `mwins`, `meLock`, `locked`, `hudbar`, `invc`, `chestc`, `upg`, `levels`, `gev`, `bkids`), `snap <name>`, `camtrace <n>`, `ud <key> [val]` |
 | **Lobby & session** | `host [saveName]`, `continue`, `solo <saveFile>`, `newgame`, `intro`, `slot`, `join <code>\|auto`, `start`, `welcome`, `backup <n>`, `give <n>`, `savelist`, `listdigest` |
 | **Navigation & world** | `enter <placeId>` (use this instead of `console enter` so sub-places keep parent/region), `leave`, `camp`, `walk <x> <y>`, `act <sub>\|?`, `inspect <sub>` |
 | **Battle & units** | `endturn`, `learn <i> <skillId>`, `equip <i> <slot> <kind>`, `job <traitId>`, `sheet [i]`, `tree [y]`, `skills <y>`, `ping <x> <y>`, `pingu <k>` |

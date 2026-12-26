@@ -754,6 +754,12 @@ struct Upg {
     kids: RefField,
     gev: (RefField, RefType),
     gev_list: RefField,
+    /// An inventory stack {chk, count, k}, its k; st.Item.toQuality (null: not a
+    /// levelled item), st.item.Quality.getOriginalLevel.
+    stack_t: RefType,
+    stack_k: (RefField, RefType),
+    to_quality: (RefFun, RefType),
+    level: RefFun,
 }
 
 /// ui.win.ChooseUnit: `units` (ArrayProxyData of UInf), getDisableReasons,
@@ -1642,7 +1648,14 @@ fn plan(code: &Bytecode) -> Result<Ctx> {
             let ctrl_t = field(code, game_t, "ctrl")?.1;
             let o3 = obj_type(code, "h3d.scene.Object")?;
             let gev = field(code, game_t, "globalEvent")?;
+            let stack_t = virtual_type(code, &["chk", "count", "k"])?;
+            let item_t = obj_type(code, "st.Item")?;
+            let quality_t = obj_type(code, "st.item.Quality")?;
             Upg {
+                stack_t,
+                stack_k: field_of_virtual(code, stack_t, "k")?,
+                to_quality: (mfn(item_t, "toQuality", &[item_t], quality_t)?, quality_t),
+                level: mfn(quality_t, "getOriginalLevel", &[quality_t], null_i32_t)?,
                 t,
                 sel: typed(code, t, "selectedItem", obj_type(code, "st.Item")?)?,
                 cost: typed(code, t, "cost", i32_t)?,
@@ -3510,6 +3523,10 @@ fn build(
     let unit = r.r(c.unit_t);
     let owner = r.r(c.unit_owner.1);
     let gst = r.r(c.state_t);
+    let lvp = r.r(c.arr_t);
+    let lvs = r.r(c.upg.stack_t);
+    let lvk = r.r(c.upg.stack_k.1);
+    let lvq = r.r(c.upg.to_quality.1);
     let list = r.r(c.arr_t);
     let arr = r.r(c.arr_arr.1);
     let n = r.r(c.i32_t);
@@ -7148,6 +7165,22 @@ fn build(
     w.a.fld(s, witem, c.wset.kind);
     w.a.label("up_selq");
     w.str_q(s);
+    // the selected item as "item:uid:level": its object can differ from the
+    // inventory's
+    w.lit(code, ",\"selItem\":\"");
+    w.a.if_null(witem, "up_si");
+    w.a.op(Opcode::Mov { dst: d, src: witem });
+    w.a.call(s2, c.std_string, &[d]);
+    w.cat(s2);
+    w.lit(code, ":");
+    w.a.call(lvq, c.upg.to_quality.0, &[witem]);
+    w.a.if_null(lvq, "up_si");
+    w.a.call(ni, c.upg.level, &[lvq]);
+    w.a.op(Opcode::Mov { dst: d, src: ni });
+    w.a.call(s2, c.std_string, &[d]);
+    w.cat(s2);
+    w.a.label("up_si");
+    w.lit(code, "\"");
     w.kv(code, "cost", upw, c.upg.cost, i);
     w.lit(code, ",\"btn\":");
     w.a.fld(upel, upw, c.upg.btn.0);
@@ -7488,6 +7521,92 @@ fn build(
     w.obj_q(hk);
     w.lit(code, ",\"handN\":");
     w.val(i);
+    // every player's levelled items, "player|item:uid:level" (an upgrade is only
+    // real once both machines show it here)
+    w.lit(code, ",\"levels\":[\"\"");
+    w.a.fld(gst, g, c.g.state);
+    w.a.if_null(gst, "lv_end");
+    w.a.fld(proxy, gst, c.state_players);
+    w.a.if_null(proxy, "lv_end");
+    w.a.fld(parr, proxy, c.proxy_array.0);
+    w.a.op(Opcode::SafeCast {
+        dst: lvp,
+        src: parr,
+    });
+    w.a.if_null(lvp, "lv_end");
+    w.a.int(ix, k0);
+    w.a.loop_head("lv_p");
+    w.a.fld(n, lvp, c.arr_len);
+    w.a.jmp(
+        Opcode::JSGte {
+            a: ix,
+            b: n,
+            offset: 0,
+        },
+        "lv_end",
+    );
+    w.a.fld(arr, lvp, c.arr_arr.0);
+    w.a.op(Opcode::GetArray {
+        dst: d,
+        array: arr,
+        index: ix,
+    });
+    w.a.op(Opcode::Incr { dst: ix });
+    w.a.op(Opcode::SafeCast { dst: oth, src: d });
+    w.a.if_null(oth, "lv_p");
+    w.a.fld(inv, oth, c.player_inv);
+    w.a.if_null(inv, "lv_p");
+    w.a.call(list, c.all_items, &[inv]);
+    w.a.if_null(list, "lv_p");
+    w.a.int(kk, k0);
+    w.a.loop_head("lv_i");
+    w.a.fld(n, list, c.arr_len);
+    w.a.jmp(
+        Opcode::JSGte {
+            a: kk,
+            b: n,
+            offset: 0,
+        },
+        "lv_next",
+    );
+    w.a.fld(arr, list, c.arr_arr.0);
+    w.a.op(Opcode::GetArray {
+        dst: d,
+        array: arr,
+        index: kk,
+    });
+    w.a.op(Opcode::Incr { dst: kk });
+    w.a.if_null(d, "lv_i");
+    w.a.op(Opcode::ToVirtual { dst: lvs, src: d });
+    w.a.op(Opcode::Field {
+        dst: lvk,
+        obj: lvs,
+        field: c.upg.stack_k.0,
+    });
+    w.a.op(Opcode::SafeCast {
+        dst: witem,
+        src: lvk,
+    });
+    w.a.if_null(witem, "lv_i");
+    w.a.call(lvq, c.upg.to_quality.0, &[witem]);
+    w.a.if_null(lvq, "lv_i");
+    w.lit(code, ",\"");
+    w.val(ix);
+    w.lit(code, "|");
+    w.a.op(Opcode::Mov { dst: d, src: witem });
+    w.a.call(s2, c.std_string, &[d]);
+    w.cat(s2);
+    w.lit(code, ":");
+    w.a.call(ni, c.upg.level, &[lvq]);
+    w.a.op(Opcode::Mov { dst: d, src: ni });
+    w.a.call(s2, c.std_string, &[d]);
+    w.cat(s2);
+    w.lit(code, "\"");
+    w.a.go("lv_i");
+    w.a.label("lv_next");
+    w.a.go("lv_p");
+    w.a.label("lv_end");
+    w.lit(code, "]");
     // the post-battle loot pool (open Debrief window): Std.string of the stacks
     w.lit(code, ",\"loot\":");
     w.a.op(Opcode::Type {
