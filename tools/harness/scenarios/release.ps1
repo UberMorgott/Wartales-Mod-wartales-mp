@@ -267,15 +267,15 @@ function Start-Inst([string[]]$Insts, [switch]$Keep) {
         return
     }
     $prevRun = Get-CurrentRun
-    $argsList = @('start', '-Root', $Root, '-Inst', $Insts)
-    if ($Keep) { $argsList += '-Keep' }
-    if ($OpenGL) { $argsList += '-OpenGL' }
+    $startArgs = @{ Root = $Root; Inst = $Insts }
+    if ($Keep) { $startArgs.Keep = $true }
+    if ($OpenGL) { $startArgs.OpenGL = $true }
     foreach ($i in $Insts) {
         [void]$script:StartedInsts.Add($i)
         [void]$script:CaseInsts.Add($i)
     }
     try {
-        & $script:Coop @argsList | Out-Null
+        & $script:Coop start @startArgs | Out-Null
     } finally {
         $curRun = Get-CurrentRun
         if ($curRun -and ($Keep -or $curRun -ne $prevRun -or -not $prevRun)) {
