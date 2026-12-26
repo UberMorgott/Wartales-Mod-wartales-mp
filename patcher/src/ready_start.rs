@@ -4569,6 +4569,66 @@ mod tests {
         assert_eq!(s.events, [Ev::Start, Ev::Send(a), Ev::Send(r)]);
     }
 
+    /// R, removed in the lobby, holds nothing up while absent. Once its Join is
+    /// done the start waits for R as for any other player -
+    /// for its ReadyToStart, for a reconnect's, and not at all once it is gone.
+    #[test]
+    fn a_removed_player_who_rejoins_is_waited_for_like_the_others() {
+        for image in both() {
+            let orig = read(&image);
+            let mut code = read(&image);
+            patch_ready_start(&mut code);
+            let p = plan(&orig).expect("plan");
+            let nf = orig.functions.len();
+            for case in ["never back", "ready first", "drops", "drops last", "reconnects"] {
+                let mut s = Sim::new(&code, &p, &["host", "a", "r"], Some(nf));
+                let removed = s.removed;
+                s.list(removed).push(V::S("r".into()));
+                let a = s.connect("a");
+                s.frame();
+                if case == "never back" {
+                    s.ready(a);
+                    assert_eq!(s.events, [Ev::Start, Ev::Send(a)], "{case}");
+                    assert_eq!(s.list(removed).clone(), [V::S("r".into())]);
+                    continue;
+                }
+                let r = s.connect("r");
+                s.frame();
+                assert!(s.list(removed).is_empty(), "{case}");
+                match case {
+                    "ready first" => {
+                        s.ready(r);
+                        assert!(!s.started(), "{case}: A is still loading");
+                        s.ready(a);
+                        assert_eq!(s.events, [Ev::Start, Ev::Send(a), Ev::Send(r)]);
+                    }
+                    "drops" => {
+                        s.drop_client(r);
+                        s.frame();
+                        s.ready(a);
+                        assert_eq!(s.events, [Ev::Start, Ev::Send(a)], "{case}");
+                    }
+                    "drops last" => {
+                        s.ready(a);
+                        assert!(!s.started(), "{case}: R is still loading");
+                        s.drop_client(r);
+                        s.frame();
+                        assert_eq!(s.events, [Ev::Start, Ev::Send(a)], "{case}");
+                    }
+                    _ => {
+                        s.drop_client(r);
+                        let r2 = s.connect("r");
+                        s.ready(a);
+                        s.frame();
+                        assert!(!s.started(), "{case}: R2 is still loading");
+                        s.ready(r2);
+                        assert_eq!(s.events, [Ev::Start, Ev::Send(a), Ev::Send(r2)]);
+                    }
+                }
+            }
+        }
+    }
+
     /// Overlapping connections for the same UID in host.clients:
     /// (a) stale dead c1 (never Ready) + fresh c2 (joined & Ready) -> starts
     ///     and messages only c2, never wiped by stale c1;
