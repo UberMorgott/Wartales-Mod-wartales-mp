@@ -2,7 +2,9 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail};
 use serde_json::value::RawValue;
@@ -110,6 +112,7 @@ pub(super) struct Lobbies {
     // Retain authenticated slots across the switch to the reconnect lobby.
     sdr_slots: std::collections::HashSet<String>,
     manual: Option<String>,
+    misses: Vec<(Option<IpAddr>, Instant)>,
     pub codes: HashMap<String, String>, // short code -> lobby id
     /// The latest locally created lobby; never a remote guest's lobby.
     pub invite_lobby: String,
@@ -121,6 +124,29 @@ pub(super) struct Lobbies {
     pub running: Option<Transport>,
     packets: i64, // lobby transport packets seen (lobby/chat fan-out)
     packet_bytes: i64,
+}
+
+impl Lobbies {
+    // Under the lobby lock: parallel links share one rolling window. Refusals
+    // never extend it, and existing members need no lookup to keep playing.
+    pub(super) fn check_code<T>(
+        &mut self,
+        from: Option<IpAddr>,
+        now: Instant,
+        lookup: impl FnOnce(&Self) -> Option<T>,
+    ) -> anyhow::Result<Option<T>> {
+        let ip = from.map(|a| a.to_canonical());
+        self.misses
+            .retain(|(_, at)| now.duration_since(*at) < Duration::from_secs(60));
+        if self.misses.len() >= 60 || self.misses.iter().filter(|(a, _)| *a == ip).count() >= 10 {
+            bail!("Too many wrong codes. Try again in a minute.");
+        }
+        let result = lookup(self);
+        if result.is_none() {
+            self.misses.push((ip, now));
+        }
+        Ok(result)
+    }
 }
 
 fn member_data(a: &Value, p: &PeerRef) -> anyhow::Result<Option<Value>> {
@@ -904,6 +930,16 @@ impl Server {
         Ok(short)
     }
 
+    fn remote_code(&self, short: &str, p: &PeerRef) -> Out {
+        let code = code::normalize(short);
+        let info = self
+            .lobbies()
+            .check_code(p.remote_ip(), Instant::now(), |l| {
+                l.by_id.get(l.codes.get(&code)?).map(Lobby::info)
+            })?;
+        Ok(self.for_guest(info, p))
+    }
+
     /// Serves a Steam "Join Game": the value is what lobby/initInvite answered
     /// on the host, so it resolves like a typed join code and the game's
     /// lobby/join that follows is forwarded to the host as usual. A bare lobby
@@ -911,8 +947,7 @@ impl Server {
     pub(super) fn lobby_info_invite(&self, a: &Value, p: &PeerRef) -> Out {
         let invite = text(a, "invite");
         if p.remote() {
-            let id = self.lobbies().codes.get(&code::normalize(&invite)).cloned();
-            return Ok(id.and_then(|id| self.for_guest(self.lobby_info(&id), p)));
+            return self.remote_code(&invite, p);
         }
         if let Some(info) = self.lobby_info(&invite) {
             return Ok(Some(info));
@@ -933,10 +968,10 @@ impl Server {
         cmd: &str,
     ) -> Out {
         let short = text(a, "shortCode");
-        let mapped = self.lobbies().codes.get(&code::normalize(&short)).cloned();
         if p.remote() {
-            return Ok(mapped.and_then(|id| self.for_guest(self.lobby_info(&id), p)));
+            return self.remote_code(&short, p);
         }
+        let mapped = self.lobbies().codes.get(&code::normalize(&short)).cloned();
         // Our own code (host pasting its own code) resolves locally.
         if let Some(id) = mapped {
             return Ok(self.lobby_info(&id));
@@ -953,7 +988,7 @@ impl Server {
                 steam: None,
                 ..
             })
-        ) && code::normalize(&short).len() != code::COMBINED_LENGTH
+        ) && code::manual_bytes(code::normalize(&short).as_bytes()).is_none()
         {
             bail!(link::UPDATE);
         }

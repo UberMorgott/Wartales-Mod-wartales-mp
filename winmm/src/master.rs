@@ -54,6 +54,9 @@ pub trait Peer: Send + Sync {
     fn game_id(&self) -> String;
     fn name(&self) -> String;
     fn remote(&self) -> bool;
+    fn remote_ip(&self) -> Option<IpAddr> {
+        None
+    }
     /// The peer's link rides the SDR bridge (a Steam join).
     fn over_sdr(&self) -> bool {
         false
@@ -92,6 +95,9 @@ impl Peer for link::Peer {
     }
     fn over_sdr(&self) -> bool {
         link::Peer::over_sdr(self)
+    }
+    fn remote_ip(&self) -> Option<IpAddr> {
+        self.ip
     }
     fn tunnel(&self) -> bool {
         link::Peer::tunnel(self)
@@ -210,7 +216,7 @@ pub struct Server {
     me: Weak<Server>,
     /// Tells our own link hello from everybody else's; never 0.
     nonce: u32,
-    code_tag: [u8; 6],
+    code_tag: [u8; 2],
     /// How many of our own links came back to us.
     self_links: AtomicU32,
     st: Mutex<State>,
@@ -439,12 +445,12 @@ impl Peer for Session {
 
 impl Server {
     pub fn new(opt: Options) -> Arc<Server> {
-        static CODE_TAG: std::sync::OnceLock<[u8; 6]> = std::sync::OnceLock::new();
+        static CODE_TAG: std::sync::OnceLock<[u8; 2]> = std::sync::OnceLock::new();
         let mut nonce = [0u8; 4];
         crate::rand_bytes(&mut nonce);
         Arc::new_cyclic(|me| Server {
             code_tag: *CODE_TAG.get_or_init(|| {
-                let mut tag = [0; 6];
+                let mut tag = [0; 2];
                 crate::rand_bytes(&mut tag);
                 tag
             }),

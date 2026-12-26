@@ -21,8 +21,11 @@ punch → SDR** ladder:
    Steam invitations and friends-list "Join Game" carry the host's details
    automatically.
 
-A manual join code has 25 symbols. It carries the host's IPv4 address,
-TCP port, optional UDP port and a random six-byte tag. If no
+Manual codes carry an IPv4 address and a two-byte random tag. The marker
+identifies the layout. D uses the default TCP port (12 symbols), C carries
+a custom port (15) and P includes TCP and UDP ports for hole punching (20).
+The payload checksum covers the tag. Steam-only invitations still use 16
+symbols, combined invitations 25 and replies 13. If no
 direct/punched path is reachable, use Steam's "Join Game" or a friend
 invitation (SDR); manual codes do not silently fall back to SDR. At game start,
 `start_transport.rs` always queries `instance/get` and `master::start_answer`
@@ -130,6 +133,11 @@ disconnect. A voluntary leave before starting frees the slot. On other routes
 the shared code admits the group and the game ID selects the slot. It does
 not authenticate individual players. No player key is stored on disk.
 
+The host limits failed lookups in a rolling minute to 10 per source IP
+and 60 total, including LAN discovery. Punch connections arrive through
+the same loopback address. Refusals do not extend the wait or interrupt
+an existing connection.
+
 **Windows Firewall.** No rule is needed. SDR is outbound-only, like the
 vanilla game's relay. The direct route is optional: a guest tries it for a
 few seconds, and if the host's firewall drops it, the guest falls back to
@@ -220,7 +228,7 @@ needs no patch for it.
    title screen's "join by code" field, which is built around 5-symbol codes
    (input cap, truncation, validation, submit check), to accept at least 5
    and up to 32 symbols. The input removes whitespace and dashes before
-   truncation, including for 25-symbol join codes and 13-symbol replies. The last one lifts the requirement that every
+   truncation, including for combined invitations and 13-symbol replies. The last one lifts the requirement that every
    player own a human unit; DLC checks are left as in vanilla. This allows four
    players to start with a modded party of three humans and one animal.
    Units still need owners, and players must finish joining before starting.

@@ -348,10 +348,14 @@ impl Server {
     }
 
     /// Answers a guest's LAN query for the code of one of our lobbies (host role).
-    pub fn lan_answer(&self, query: &[u8]) -> Option<Vec<u8>> {
-        let l = self.lobbies();
-        let codes = l.codes.iter().filter(|(_, id)| l.by_id.contains_key(*id));
-        punch::lan::answer(query, codes.map(|(c, _)| c.as_str()), self.opt.relay_port)
+    pub fn lan_answer(&self, query: &[u8], from: IpAddr) -> Option<Vec<u8>> {
+        self.lobbies()
+            .check_code(Some(from), Instant::now(), |l| {
+                let codes = l.codes.iter().filter(|(_, id)| l.by_id.contains_key(*id));
+                punch::lan::answer(query, codes.map(|(c, _)| c.as_str()), self.opt.relay_port)
+            })
+            .ok()
+            .flatten()
     }
 
     /// One route of the cascade over an open (or failed) connection: the link,
