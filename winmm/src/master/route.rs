@@ -14,7 +14,6 @@ use serde_json::{Map, Value};
 
 use super::lobby::is_lobby_info;
 use super::{args_of, from_raw, spawn, text, EndpointFn, PeerRef, Server};
-use crate::applog::trunc;
 use crate::conn::ConnRef;
 use crate::{code, link, logf, nat, punch, uid};
 
@@ -153,6 +152,14 @@ fn connect(addr: &str, timeout: Duration) -> io::Result<ConnRef> {
     let c = TcpStream::connect_timeout(&a, timeout)?;
     let _ = c.set_nodelay(true);
     Ok(Arc::new(c))
+}
+
+fn parse_endpoint(addr: &str) -> anyhow::Result<code::Endpoint> {
+    let a: SocketAddr = addr.parse()?;
+    if !a.is_ipv4() {
+        bail!("public address {addr:?} is not IPv4");
+    }
+    Ok(code::Endpoint::new(a.ip(), a.port()))
 }
 
 impl Server {
@@ -460,7 +467,7 @@ impl Server {
                     logf!(
                         s.opt.log,
                         "master: {what1} pushed {cmd} {}, but no game is connected; dropped",
-                        trunc(args.as_ref().map_or("", |a| a.get()))
+                        super::payload(cmd, args.as_ref().map_or("", |a| a.get()))
                     );
                     return;
                 };
@@ -532,11 +539,7 @@ impl Server {
                 true,
             ),
         };
-        let a: SocketAddr = addr.parse()?;
-        if !a.is_ipv4() {
-            bail!("public address {addr:?} is not IPv4");
-        }
-        Ok((code::Endpoint::new(a.ip(), a.port()), reachable))
+        Ok((parse_endpoint(&addr)?, reachable))
     }
 
     /// Our endpoint as a code route, if we have an IPv4 one.
@@ -544,19 +547,21 @@ impl Server {
         let addr = self
             .public_addr()
             .map_err(|e| anyhow!("no public address: {e:#}"))?;
-        let a: SocketAddr = addr.parse()?;
-        if !a.is_ipv4() {
-            bail!("public address {addr:?} is not IPv4");
-        }
-        Ok(code::Endpoint::new(a.ip(), a.port()))
+        parse_endpoint(&addr)
     }
 
-    /// endpoint_route, but without waiting for a refresh when STUN sees us at
-    /// the known address right now.
+    /// Use the fresh endpoint immediately. Only a stale address needs confirmation.
     pub(super) fn confirmed_route(&self) -> anyhow::Result<code::Endpoint> {
         if let (Some(_), Some(pu)) = (&self.opt.fresh_endpoint, &self.opt.punch) {
             // An error comes from a resolve that failed just now: not again.
-            let (e, _) = self.endpoint_route_with_reachability(self.opt.endpoint.as_ref())?;
+            let Some(resolve) = &self.opt.endpoint else {
+                return self.endpoint_route();
+            };
+            let ep = resolve()?;
+            let e = parse_endpoint(&ep.addr)?;
+            if ep.is_fresh() {
+                return Ok(e);
+            }
             let stun = pu.endpoint();
             if stun.is_ok_and(|r| r.mapped.ip().to_canonical() == e.ip) {
                 return Ok(e);
@@ -575,8 +580,8 @@ impl Server {
 
     /// Our SDR route, if the game gave us a Steam id and the bridge is up;
     /// otherwise the reason.
-    pub(super) fn steam_route(&self, p: &PeerRef) -> (Option<code::Steam>, String) {
-        let Some(id64) = uid::steam_id64(&p.steam_id()) else {
+    pub(super) fn steam_route(&self, steam: &str) -> (Option<code::Steam>, String) {
+        let Some(id64) = uid::steam_id64(steam) else {
             return (None, "the game reported no Steam id".into());
         };
         let (account_id, ok) = code::account_id(id64);
@@ -810,14 +815,17 @@ pub(super) fn rewrite_wserver(msg: &str, host: &str, port: &str) -> (String, usi
             continue;
         };
         let body = len_end + 1; // after "y<len>:"
-        let size = msg[i + 1..len_end].parse::<usize>().ok();
-        if let Some(size) = size.filter(|&s| i >= last && body + s <= m.len() && body + s >= end) {
+        let limit = msg[i + 1..len_end]
+            .parse::<usize>()
+            .ok()
+            .and_then(|size| body.checked_add(size));
+        if let Some(limit) = limit.filter(|&s| i >= last && s <= m.len() && s >= end) {
             let mut token = format!("W{host}%3A{port}%3A").into_bytes();
-            token.extend_from_slice(&m[end..body + size]);
+            token.extend_from_slice(&m[end..limit]);
             out.extend_from_slice(&m[last..i]);
             out.extend_from_slice(format!("y{}:", token.len()).as_bytes());
             out.extend_from_slice(&token);
-            last = body + size;
+            last = limit;
             n += 1;
         }
         i = end; // matches never overlap, as with regexp FindAll

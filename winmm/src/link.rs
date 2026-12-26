@@ -5,6 +5,8 @@
 //! same {uid, cmd, args} envelope as the master websocket, carried over any
 //! Conn (the host's public TCP port, an SDR bridge stream, a punch loopback).
 
+mod proof;
+pub(crate) use proof::UPDATE;
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -31,9 +33,8 @@ pub const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Bounds the hello line; a real one is a few hundred bytes.
 const MAX_HELLO: usize = 64 << 10;
-/// Bounds every later line: a lobby/chat carries at most one of the game's
-/// websocket frames (64 MiB, wsx MAX_FRAME) plus its envelope.
-const MAX_LINE: usize = (64 << 20) + (64 << 10);
+/// Control traffic only. Game state uses the separate relay or Steam stream.
+const MAX_LINE: usize = 1 << 20;
 
 /// How far a peer may fall behind before the link is dropped.
 const SEND_BUDGET: usize = 2 * MAX_LINE;
@@ -135,6 +136,7 @@ fn err_text(args: Option<&RawValue>) -> String {
 
 /// A guest as seen by the host's master.
 pub struct Peer {
+    pub(crate) grant: proof::Grant,
     user: User,
     out: Queue,
     sdr: bool,
@@ -277,10 +279,16 @@ fn serve_link(
     // and the Steam id must be well-formed, or an SDR lobby would hand the
     // host's game something it cannot turn into a SteamID (see uid).
     u.id = uid::ensure(&u.id);
-    if !uid::is_steam(&u.steam) {
+    if let Some(id) = uid::steam_id64(&u.game) {
+        u.game = uid::from_steam_id64(id);
+        if !u.steam.is_empty() {
+            u.steam.clone_from(&u.game);
+        }
+    } else {
         u.steam.clear();
     }
     let peer = Arc::new(Peer {
+        grant: proof::Grant::default(),
         user: u,
         out: out.clone(),
         sdr,
@@ -318,6 +326,8 @@ fn serve_link(
 
 /// The guest's connection to the host's master.
 pub struct Client {
+    grant: proof::Grant,
+    game: String,
     out: Queue,
     st: Mutex<ClientState>,
 }
@@ -363,6 +373,8 @@ pub fn dial_conn(
         ..Default::default()
     };
     let cl = Arc::new(Client {
+        grant: proof::Grant::default(),
+        game: uid::steam_id64(&u.game).map_or_else(|| u.game.clone(), uid::from_steam_id64),
         out: Queue::new(c.clone(), SEND_BUDGET),
         st: Mutex::new(st),
     });
@@ -488,6 +500,23 @@ impl Client {
         args: Option<Box<RawValue>>,
         timeout: Duration,
     ) -> anyhow::Result<Option<Box<RawValue>>> {
+        let args = if matches!(cmd, "lobby/resolveShortCode" | "lobby/infoInvite") {
+            let mut a: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_str(args.as_deref().map_or("{}", RawValue::get))?;
+            a.insert("_proofVersion".into(), 1.into());
+            Some(to_raw_value(&a)?)
+        } else if cmd == "lobby/join" {
+            let mut a: serde_json::Value =
+                serde_json::from_str(args.as_deref().map_or("null", RawValue::get))?;
+            let id = a["id"]
+                .as_str()
+                .ok_or_else(|| anyhow!("Missing lobby id"))?;
+            let proof = self.grant.sign(id, &self.game, &proof::local_key()?)?;
+            a["_joinProof"] = proof;
+            Some(to_raw_value(&a)?)
+        } else {
+            args
+        };
         let (tx, rx) = mpsc::sync_channel(1);
         let n = {
             let mut st = self.st.lock().unwrap();
@@ -512,6 +541,21 @@ impl Client {
         }
         match rx.recv_timeout(timeout) {
             Ok(e) if e.cmd == "err" => Err(anyhow::Error::msg(err_text(e.args.as_deref()))),
+            Ok(e) if matches!(cmd, "lobby/resolveShortCode" | "lobby/infoInvite") => {
+                let Some(raw) = e.args else { return Ok(None) };
+                let mut info: serde_json::Value = serde_json::from_str(raw.get())?;
+                if let Some(nonce) = info.as_object_mut().and_then(|o| o.remove("_joinNonce")) {
+                    let id = info["id"]
+                        .as_str()
+                        .ok_or_else(|| anyhow!("Missing lobby id"))?;
+                    self.grant.set(id, serde_json::from_value(nonce)?);
+                    return Ok(Some(to_raw_value(&info)?));
+                }
+                if info["id"].is_string() {
+                    anyhow::bail!(UPDATE)
+                }
+                Ok(Some(raw))
+            }
             Ok(e) => Ok(e.args),
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(self.st.lock().unwrap().closed_err()),
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -615,6 +659,7 @@ mod tests {
 
     #[test]
     fn read_envelope_limit() {
+        const { assert!(MAX_LINE <= 1 << 20) }
         let (srv, cli) = pipe();
         let big = format!("{{\"uid\":2,\"args\":\"{}\"}}\n", "x".repeat(10000));
         cli.write_all(format!("{big}{big}").as_bytes()).unwrap();

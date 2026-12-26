@@ -62,6 +62,9 @@ pub trait Peer: Send + Sync {
     fn tunnel(&self) -> bool {
         false
     }
+    fn join_key(&self, _lid: &str, _proof: &Value) -> anyhow::Result<Vec<u8>> {
+        anyhow::bail!("Join by code first")
+    }
     fn retire_sdr(&self) {}
     /// Sends a server initiated command; never waits on the peer.
     fn push(&self, cmd: &str, args: &RawValue);
@@ -95,6 +98,9 @@ impl Peer for link::Peer {
     }
     fn tunnel(&self) -> bool {
         link::Peer::tunnel(self)
+    }
+    fn join_key(&self, lid: &str, proof: &Value) -> anyhow::Result<Vec<u8>> {
+        self.grant.verify(lid, self.game_id(), proof)
     }
     fn retire_sdr(&self) {
         self.retire();
@@ -275,6 +281,8 @@ const SECRET_CMDS: &[&str] = &[
     "user/login",
     "user/session",
     "instance/get",
+    "lobby/chat",
+    "lobby/join",
     "lobby/makeShortCode",
     "lobby/initInvite",
     "lobby/infoInvite",
@@ -410,7 +418,11 @@ impl Peer for Session {
                 return;
             }
         };
-        logf!(self.log, "master: -> push #{n} {cmd} {}", trunc(args.get()));
+        logf!(
+            self.log,
+            "master: -> push #{n} {cmd} {}",
+            payload(cmd, args.get())
+        );
         if let Err(err) = self.ws.write_text(&b) {
             logf!(self.log, "master: push {cmd} failed: {err}");
         }
@@ -567,12 +579,7 @@ impl Server {
             };
             if e.uid < 0 {
                 // the game answering one of our pushes
-                logf!(
-                    log,
-                    "master: <- push reply #{} {}",
-                    e.uid.wrapping_neg(),
-                    trunc(e.args.as_ref().map_or("", |a| a.get()))
-                );
+                logf!(log, "master: <- push reply #{}", e.uid.wrapping_neg());
                 continue;
             }
             if tx.send(e).is_err() {
@@ -619,7 +626,7 @@ impl Server {
                     "master: -> #{} {} err {}",
                     e.uid,
                     e.cmd,
-                    trunc(&code::mask(&msg))
+                    payload(&e.cmd, &code::mask(&msg))
                 );
                 link::Envelope {
                     uid: e.uid.wrapping_neg(),
@@ -708,6 +715,8 @@ impl Server {
                 );
                 anyhow::bail!("Steam id does not match the connection");
             }
+            u.steam = uid::from_steam_id64(peer);
+            u.game.clone_from(&u.steam);
             Ok(())
         });
     }
@@ -718,7 +727,7 @@ impl Server {
         sdr: bool,
         kind: &str,
         addr: &str,
-        accept: impl FnOnce(&link::User) -> anyhow::Result<()>,
+        accept: impl FnOnce(&mut link::User) -> anyhow::Result<()>,
     ) {
         let log = &self.opt.log;
         logf!(log, "link: accepted {kind} from {addr}");
@@ -740,9 +749,23 @@ impl Server {
                     payload(cmd, args.map_or("", RawValue::get))
                 );
                 let p: PeerRef = peer.clone();
-                let v = self.handle(cmd, args, &p, None);
+                let resolving = matches!(cmd, "lobby/resolveShortCode" | "lobby/infoInvite");
+                if resolving && args_of(args)["_proofVersion"] != 1 {
+                    anyhow::bail!(link::UPDATE)
+                }
+                let mut v = self.handle(cmd, args, &p, None);
+                if resolving {
+                    if let Ok(Some(info)) = &mut v {
+                        let lid = text(info, "id");
+                        info["_joinNonce"] = peer.grant.issue(&lid);
+                    }
+                }
                 match &v {
-                    Err(e) => logf!(log, "link: -> {cmd} err {}", trunc(&format!("{e:#}"))),
+                    Err(e) => logf!(
+                        log,
+                        "link: -> {cmd} err {}",
+                        payload(cmd, &format!("{e:#}"))
+                    ),
                     Ok(v) => logf!(
                         log,
                         "link: -> {cmd} ok {}",

@@ -473,6 +473,7 @@ struct Fake {
     steam: String,
     name: String,
     remote: bool,
+    verified: Option<u8>,
 }
 
 impl Peer for Fake {
@@ -491,7 +492,66 @@ impl Peer for Fake {
     fn remote(&self) -> bool {
         self.remote
     }
+    fn join_key(&self, _: &str, _: &Value) -> anyhow::Result<Vec<u8>> {
+        self.verified
+            .map(|v| vec![v])
+            .ok_or_else(|| anyhow!("Join by code first"))
+    }
     fn push(&self, _: &str, _: &RawValue) {}
+}
+
+#[test]
+fn reserved_slot_requires_the_same_profile() {
+    let s = quiet_server(None);
+    let owner = fake("X1", "G1", "host", false);
+    insert(&s, lobby_of("L", &owner, Transport::Direct));
+    let peer = |k| -> PeerRef {
+        Arc::new(Fake {
+            uid: "X2".into(),
+            game: "G2".into(),
+            remote: true,
+            verified: k,
+            ..Fake::default()
+        })
+    };
+    let a = json!({"id":"L"});
+    let first = peer(Some(1));
+    assert!(s.lobby_join(&a, &peer(None)).is_err());
+    s.lobby_join(&a, &first).unwrap();
+    s.lobby_transfer(&json!({"id":"L","uid":"G2"}), &owner)
+        .unwrap();
+    assert!(s.lobby_join(&a, &peer(Some(2))).is_err());
+    assert!(same(&s.lobbies().by_id["L"].users[1].peer, &first));
+    s.peer_gone(&first, "");
+    assert!(s.lobby_join(&a, &peer(Some(2))).is_err());
+    let back = peer(Some(1));
+    s.lobby_join(&a, &back).unwrap();
+    assert!(s
+        .lobby_set_user_data(&json!({"id":"L","data":"x".repeat(65536)}), &back)
+        .is_err());
+}
+
+#[test]
+fn private_code_is_bound_to_one_lobby() {
+    let m = start_master(|o| o.endpoint = fixed_endpoint(public_endpoint()));
+    let mut host = dial(&m.addr);
+    host.login("Host", "G1");
+    let id = host.call("lobby/create", json!({"props":{"isPrivate":true}}));
+    let code = host.call("lobby/makeShortCode", json!({"id":id}));
+    let short = code["shortCode"].as_str().unwrap();
+    let ep = decode(short).endpoint.unwrap();
+    let remote = fake("X2", "G2", "Guest", true);
+    let resolve = |s: &str| {
+        m.srv
+            .lobby_info_invite(&json!({"invite":s}), &remote)
+            .unwrap()
+    };
+    assert!(resolve(&code::encode_direct(ep).unwrap()).is_none());
+    assert!(resolve(id.as_str().unwrap()).is_none());
+    assert_eq!(resolve(short).unwrap()["id"], id);
+    let punch = code::encode_punch(ep, 7777).unwrap();
+    let private = code::protect_direct(punch.clone(), Some([1; 6])).unwrap();
+    assert_eq!(decode(&private), decode(&punch));
 }
 
 fn fake(uid: &str, game: &str, name: &str, remote: bool) -> PeerRef {
@@ -515,6 +575,8 @@ fn lobby_of(id: &str, owner: &PeerRef, t: Transport) -> Lobby {
     Lobby {
         id: id.into(),
         owner: owner.game_id(),
+        master_steam: owner.steam_id(),
+        private_tag: [1; 6],
         data: Map::new(),
         is_private: None,
         max_players: None,
@@ -644,12 +706,14 @@ const PACKET: &str = "wy26:mpman.net.LobbyMessageDatay6:Packet:2s12:/v8AAQIDBAUG
 #[test]
 fn lobby_transport_over_link() {
     let sw = Switch::new();
-    let (hm, _hb, link) = cascade_host(&sw, CASCADE_HOST_ID, true);
+    let (log, lines) = Log::capture();
+    let hm = start_master(|o| o.log = log.clone());
+    let link = link_listener(&hm.srv);
     let (mut host, id) = create_lobby(&hm, CASCADE_HOST_ID);
     let a: std::net::SocketAddr = link.parse().unwrap();
     let short = code::encode_direct(code::Endpoint::new(a.ip(), a.port())).unwrap();
     map_code(&hm, &short, &id);
-    let (mut guest, _gm, _gb) = guest_for(&sw, 0x0110_0001_0000_0007, false, |_| {});
+    let (mut guest, _gm, _gb) = guest_for(&sw, 0x0110_0001_0000_0007, false, |o| o.log = log);
     resolve_ok(&mut guest, &short, &id);
     let info = guest.call("lobby/join", json!({"id": id, "data": "og"}));
     let users = ids(&info);
@@ -692,6 +756,13 @@ fn lobby_transport_over_link() {
             && chat["msg"] == PACKET.to_string() + &haxe_string(&guest_game),
         "lobby/chat push on the guest = {chat}"
     );
+    host.call("lobby/chat", json!({"id":id,"msg":START_CLIENTS}));
+    let _ = guest.read_push("lobby/chat");
+    assert!(!lines
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|s| s.contains("StartClients") || s.contains(PACKET)));
     host.expect_no_push(Duration::from_millis(250));
 }
 
@@ -1342,6 +1413,7 @@ fn steam_join_game_over_sdr() {
         Some(host_id64)
     );
     let (mut guest, _gm, _gb) = guest_for(&sw, guest_id64, true, |_| {});
+    guest.login("Guest", &format!("{}0", guest_steam.to_uppercase()));
     let info = guest.call("lobby/infoInvite", json!({"invite": invite}));
     assert!(
         info["id"] == id.as_str() && info["owner"] == host_steam.as_str(),
@@ -1356,7 +1428,11 @@ fn steam_join_game_over_sdr() {
         .read_push("lobby/join")
         .to_string()
         .contains(&guest_steam));
-    // A guest asking for the code still hands out the host's route.
+    // Ownership changes, the master that accepts the invitation does not.
+    host.call("lobby/transfer", json!({"id":id,"uid":guest_steam}));
+    assert!(guest
+        .call_err("lobby/makeShortCode", json!({"id":id}))
+        .contains("host"));
     let again = guest.call("lobby/initInvite", json!({"id": id}));
     assert_eq!(
         decode(again.as_str().unwrap())
@@ -1460,6 +1536,7 @@ fn old_link_close_preserves_replacement() {
 /// The commands that carry secrets are logged by name only.
 #[test]
 fn secret_payloads_not_logged() {
+    assert_eq!(payload("lobby/chat", START_CLIENTS), "(not logged)");
     for cmd in SECRET_CMDS {
         assert_eq!(
             payload(cmd, r#"{"token":"SECRET"}"#),
@@ -1547,6 +1624,7 @@ fn auto_invite_transfer_and_stale_peer() {
         steam: "S76561197960265799".into(),
         name: "Guest".into(),
         remote: true,
+        verified: None,
     });
     // A remote guest creating its own lobby cannot replace our publication.
     s.lobby_create(&json!({}), &guest).unwrap();
@@ -1586,6 +1664,7 @@ fn auto_invite_transfer_and_stale_peer() {
         steam: old.steam_id(),
         name: old.name(),
         remote: false,
+        verified: None,
     });
     for u in &mut s.lobbies().by_id.get_mut(&id).unwrap().users {
         if same(&u.peer, &old) {
@@ -1644,6 +1723,18 @@ fn remote_peer_cannot_impersonate_local_owner() {
     let owner = fake(&uid::mint("owner"), "Sowner", "Owner", false);
     insert(&s, lobby_of("L1", &owner, Transport::Direct));
     let evil = fake(&owner.user_id(), "Sowner", "Mallory", true);
+    for cmd in ["lobby/initInvite", "lobby/makeShortCode"] {
+        let err = s
+            .lobby_command(cmd, Some(&to_raw(&json!({"id":"L1"}))), &evil)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("Not in lobby") || err.to_string().contains("Only the host")
+        );
+    }
+    assert!(s
+        .lobby_info_invite(&json!({"invite":"L1"}), &evil)
+        .unwrap()
+        .is_none());
     assert!(
         s.lobby_join(&json!({"id": "L1"}), &evil).is_err(),
         "a remote peer took the local owner's slot"
@@ -1968,7 +2059,7 @@ fn join_with_different_mod_files_is_refused() {
 }
 
 #[test]
-fn join_with_older_host_is_not_blocked() {
+fn matching_protocol_without_mod_fingerprint_is_not_blocked() {
     let (raw, joined) = join_with_mods(None, Some(mod_b()));
     assert!(
         raw.get(MOD_FIELD).is_none()
@@ -1986,6 +2077,7 @@ struct FakePuncher {
     no_answer: Option<String>, // dial fails with this reply code
     fwd: String,
     toward: Mutex<Vec<String>>,
+    calls: AtomicU32,
     stun: Duration, // how long a live STUN round takes
 }
 
@@ -1997,6 +2089,7 @@ impl Puncher for FakePuncher {
         self.mapped.map(|a| a.ip())
     }
     fn endpoint(&self) -> anyhow::Result<crate::punch::StunResult> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
         std::thread::sleep(self.stun);
         let mapped = self
             .mapped
@@ -2021,6 +2114,21 @@ impl Puncher for FakePuncher {
         self.toward.lock().unwrap().push(addr.into());
         Ok(())
     }
+}
+
+#[test]
+fn fresh_invite_skips_stun() {
+    let punch = Arc::new(FakePuncher::default());
+    let mut ep = public_endpoint();
+    ep.at = Some(Instant::now());
+    let s = Server::new(Options {
+        endpoint: fixed_endpoint(ep.clone()),
+        fresh_endpoint: fixed_endpoint(ep.clone()),
+        punch: Some(punch.clone()),
+        ..Options::default()
+    });
+    assert_eq!(s.confirmed_route().unwrap().addr().to_string(), ep.addr);
+    assert_eq!(punch.calls.load(Ordering::Relaxed), 0);
 }
 
 fn punch_server(p: Arc<FakePuncher>) -> Arc<Server> {
@@ -2284,11 +2392,11 @@ fn resolve_short_code_normalizes_on_host_and_forward() {
     let gm = start_master(|_| {});
     let mut guest = dial(&gm.addr);
     guest.login("Guest", "S0011223344556688");
-    let info = guest.call(
+    let refused = guest.call_err(
         "lobby/resolveShortCode",
         json!({"shortCode": munged_for_addr, "filters": {"beta": "f"}}),
     );
-    assert_eq!(info["id"], "L99D");
+    assert!(refused.contains("Update wartales-mp"), "{refused}");
     let forwarded = seen
         .lock()
         .unwrap()
@@ -2546,6 +2654,8 @@ const START_CLIENTS: &str =
 
 #[test]
 fn rewrite_wserver_cases() {
+    let too_long = format!("y{}:W127.0.0.1%3A1%3A", usize::MAX);
+    assert_eq!(rewrite_wserver(&too_long, "localhost", "1"), (too_long, 0));
     let cases = [
         ("StartClients", START_CLIENTS, "wy12:LobbyMessagey12:StartClients:1y50:W192.168.77.108%3A14250%3ALWAmcF78Bvk7d8jnJmGg8vX2", 1),
         ("two ids", "y20:W127.0.0.1%3A1%3Apwxy20:W127.0.0.1%3A2%3Apwx", "y29:W192.168.77.108%3A14250%3Apwxy29:W192.168.77.108%3A14250%3Apwx", 2),
@@ -2720,7 +2830,9 @@ fn slow_host_keeps_its_guest() {
             if args.is_some_and(|a| a.get().contains(&stale)) {
                 return Ok(RawValue::NULL.to_owned());
             }
-            Ok(to_raw(&json!({"id": "Lslow", "users": []})))
+            Ok(to_raw(
+                &json!({"id": "Lslow", "users": [],"_joinNonce":vec![0u8;32]}),
+            ))
         };
         link::serve(&c, true, |_| Ok(()), h, |_| {});
     });
@@ -3114,6 +3226,12 @@ fn mixed_rejoin_changes_route() {
         ..link::User::default()
     };
     let direct_link = link::dial_conn(ws::dial(link), &u, |_, _| {}, || {}).unwrap();
+    direct_link
+        .call(
+            "lobby/resolveShortCode",
+            Some(to_raw(&json!({"shortCode":direct}))),
+        )
+        .unwrap();
     direct_link
         .call("lobby/join", Some(to_raw(&json!({"id": id}))))
         .unwrap();
@@ -3651,7 +3769,7 @@ fn stale_link_close_after_rejoin_keeps_the_guest() {
     let m = start_master(|o| o.log = log);
     let link = link_listener(&m.srv);
     let (_h, id) = create_lobby(&m, CASCADE_HOST_ID);
-    map_code(&m, "CODE", &id);
+    map_code(&m, "C0DE", &id);
     let join = || {
         let u = link::User {
             game: "G1234".into(),
@@ -3660,6 +3778,11 @@ fn stale_link_close_after_rejoin_keeps_the_guest() {
         };
         let c: ConnRef = Arc::new(TcpStream::connect(&link).unwrap());
         let cl = link::dial_conn(c, &u, |_, _| {}, || {}).unwrap();
+        cl.call(
+            "lobby/resolveShortCode",
+            Some(to_raw(&json!({"shortCode":"CODE"}))),
+        )
+        .unwrap();
         cl.call("lobby/join", Some(to_raw(&json!({"id": id}))))
             .unwrap();
         cl
@@ -3677,7 +3800,7 @@ fn stale_link_close_after_rejoin_keeps_the_guest() {
     let (old, new) = (join(), join());
     old.close();
     assert_eq!(users_after_close(1), 2, "the stale close removed the guest");
-    assert!(m.srv.lobbies().codes.contains_key("CODE"));
+    assert!(m.srv.lobbies().codes.contains_key("C0DE"));
     new.close();
     assert_eq!(users_after_close(2), 1, "the disconnected guest stayed");
 }

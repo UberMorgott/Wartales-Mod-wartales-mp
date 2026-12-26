@@ -23,7 +23,7 @@ punch → SDR** ladder:
 
 There are two ways to join. A manually entered code carries the host's IPv4
 endpoint (8 symbols on default port `14250`, 11 on a custom port, or 16 when
-carrying hole-punch data) and connects to the host's master directly. If no
+carrying hole-punch data, 25 for a private lobby) and connects to the host's master directly. If no
 direct/punched path is reachable, use Steam's "Join Game" or a friend
 invitation (SDR); manual codes do not silently fall back to SDR. At game start,
 `start_transport.rs` always queries `instance/get` and `master::start_answer`
@@ -121,11 +121,10 @@ Until verified, the lobby runs over SDR, but the join code still offers the
 hinted address; the first guest who gets through over TCP
 verifies it, and the next lobby is direct.
 
-New manual codes use 8 symbols for IPv4 with port `14250`, or 11 symbols
-for IPv4 with a custom port. Both include a typo check. Paste the code as
-shown by the host. Old 13/16/25-symbol codes remain readable. Steam invitation
-payloads keep their existing format. Guests need the updated mod to read the
-new short manual codes; older mods can still use Steam invitations.
+Paste the code as shown by the host. Private lobby codes include a random
+lobby tag. Steam invitations retain their format. Both players need the
+updated mod for the join handshake. A guest reconnecting over another
+route must use the same Windows profile and player key.
 
 **Windows Firewall.** No rule is needed. SDR is outbound-only, like the
 vanilla game's relay. The direct route is optional: a guest tries it for a

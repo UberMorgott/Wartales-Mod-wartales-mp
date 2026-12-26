@@ -29,7 +29,45 @@ const CHUNK: usize = 16 * 1024;
 const SEND_LIMIT: usize = 1024;
 /// Streams one tunnel may hold, ended ones that linger included: a guest needs
 /// two, and some more while it reconnects.
-pub(super) const MAX_STREAMS: usize = 32;
+pub(super) const MAX_STREAMS: usize = 8;
+const MAX_PEERS_PER_IP: usize = 4;
+const MAX_GONE_PER_IP: usize = 256;
+
+// Reserve room for each live stream's tombstone, including across port changes.
+fn room(st: &State, from: SocketAddr) -> bool {
+    let ip = from.ip().to_canonical();
+    let same_ip = |a: &SocketAddr| a.ip().to_canonical() == ip;
+    st.gone.len() + st.streams.len() < MAX_GONE
+        && (st.peers.contains_key(&from)
+            || st.peers.keys().filter(|a| same_ip(a)).count() < MAX_PEERS_PER_IP)
+        && st.streams.keys().filter(|(a, _)| same_ip(a)).count() < 16
+        && st
+            .gone
+            .keys()
+            .chain(st.streams.keys())
+            .filter(|(a, _)| same_ip(a))
+            .count()
+            < MAX_GONE_PER_IP
+}
+
+#[test]
+fn source_limits_leave_space_for_other_addresses() {
+    let mut st = State::default();
+    let addr = |i: u16| SocketAddr::from(([192, 0, 2, 1], i));
+    let other = SocketAddr::from(([192, 0, 2, 2], 1000));
+    for i in 0..4 {
+        st.peers.insert(addr(i), Peer::new(None));
+    }
+    assert!(!room(&st, addr(5)));
+    assert!(room(&st, addr(1)));
+    assert!(room(&st, other));
+    for i in 0..256 {
+        st.gone.insert((addr(i % 4), u32::from(i)), Instant::now());
+    }
+    assert!(!room(&st, addr(1)));
+    assert!(room(&st, other));
+}
+
 /// Ended streams remembered at most; until some expire no new one is accepted.
 pub(super) const MAX_GONE: usize = 4096;
 /// The first message of a stream: magic + the opener's socket nonce.
@@ -239,7 +277,7 @@ impl Socket {
     /// most MAX_STREAMS streams.
     fn accept_locked(&self, st: &mut State, key: Key, pkt: &[u8]) {
         let (from, conv) = key;
-        if st.gone.len() >= MAX_GONE {
+        if !room(st, from) {
             return;
         }
         let mut k = self.new_kcp(conv, from);
@@ -297,7 +335,7 @@ impl Socket {
     pub(super) fn open_stream(&self, ha: SocketAddr, c: TcpStream) {
         let key = {
             let mut st = self.st();
-            if st.closed || !st.peers.contains_key(&ha) {
+            if st.closed || !st.peers.contains_key(&ha) || !room(&st, ha) {
                 close_tcp(&c);
                 return;
             }
