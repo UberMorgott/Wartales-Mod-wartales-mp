@@ -154,8 +154,14 @@ $script:RegressCases = [ordered]@{
                     "chest: A & B chestItems returned to $cBase (A=$(Get-ChestCount $sa 'IronOre'), B=$(Get-ChestCount $sb 'IronOre'))"
             }
 
-            $bDelta = (Get-LogLines 'B' 'shim.log' $bShimOff) -join "`n"
-            $aDelta = (Get-LogLines 'A' 'shim.log' $aShimOff) -join "`n"
+            # shim.log reaches the disk later than the ack: poll.
+            $deadline = (Get-Date).AddSeconds(10)
+            do {
+                $bDelta = (Get-LogLines 'B' 'shim.log' $bShimOff) -join "`n"
+                $aDelta = (Get-LogLines 'A' 'shim.log' $aShimOff) -join "`n"
+                $ok = $WhatIf -or ($bDelta -match 'mp: invOp op=5' -and $aDelta -match 'mp: invOp op=5' -and $aDelta -match 'mp: invNetAdd.*count=3')
+                if (-not $ok) { Start-Sleep -Milliseconds 500 }
+            } while (-not $ok -and (Get-Date) -lt $deadline)
             Assert-True ($bDelta -match 'mp: invOp op=5') 'chest: B shim.log has mp: invOp op=5'
             Assert-True ($aDelta -match 'mp: invOp op=5') 'chest: A shim.log has mp: invOp op=5'
             Assert-True ($aDelta -match 'mp: invNetAdd.*count=3') 'chest: A shim.log has mp: invNetAdd count=3'
