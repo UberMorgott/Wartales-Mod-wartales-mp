@@ -706,7 +706,13 @@ and its `getServerID` (Game.hx:3058-3061) refused every user without a
 host right away (same guards as Pause, plus `!get_isLocalP2P()`), and
 `getServerID` admits an unknown user while `state.players.length` is below the
 lobby's `maxPlayers` (4, read from `createLobby`); a full party is still
-refused. Log: `mp: drop-in: new player admitted <uid>`. The newcomer owns no
+refused. Log: `mp: drop-in: new player admitted <uid>`. That gate answers in the
+lobby, so two users can be admitted for one seat: the host's Join handler counts
+the players again (without the listed `playersRemoved`) right before it creates
+one. A refused guest gets the `Join` message back, is stopped, and leaves to the
+title with the lobby-full text; a user who already has a player always gets in.
+Log: `mp: drop-in: party full, refused <uid>` (host), `mp: drop-in: the host's
+party is full, leaving` (guest). The newcomer owns no
 units until someone gives them some: in camp, unit sheet, Stats tab,
 Transfer (vanilla `UnitInfo.transferUnit` / `PlayersPanel`; shown in camp
 mode only, enabled for the unit's owner; the host owns the units of players
