@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{SocketAddr, TcpListener};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -38,6 +38,11 @@ const TYPE_DATA: u8 = 3; // [3][cid][payload]
 const PING_INTERVAL: Duration = Duration::from_secs(20);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// How long the listener waits after an accept error that is its own (no
+/// buffers or handles left, say), and how many in a row end it: one minute.
+const ACCEPT_RETRY: Duration = Duration::from_millis(if cfg!(test) { 5 } else { 500 });
+const ACCEPT_TRIES: u32 = 120;
+
 /// How many frames pass between two relay traffic summaries.
 const FRAME_LOG_EVERY: u64 = 512;
 
@@ -56,6 +61,9 @@ struct State {
     clients: HashMap<u16, Arc<Client>>,
     host_cid: u16,
 }
+
+/// Takes over a connection that is not a websocket (the proxy-link protocol).
+type OnLink = Arc<dyn Fn(ConnRef) + Send + Sync>;
 
 /// The relay. It serves exactly one host at a time, which is all the game ever needs.
 pub struct Server {
@@ -82,14 +90,18 @@ fn addr(c: &ConnRef) -> String {
     c.peer_addr().map_or("pipe".into(), |a| a.to_string())
 }
 
-/// Runs f on a thread of its own; a panic is logged, never kills the game.
+/// Runs f on a thread of its own; a panic, or no thread to be had, is logged and
+/// never kills the game.
 fn spawn(log: &Log, f: impl FnOnce() + Send + 'static) {
-    let log = log.clone();
-    std::thread::spawn(move || {
+    let tlog = log.clone();
+    let r = std::thread::Builder::new().spawn(move || {
         if catch_unwind(AssertUnwindSafe(f)).is_err() {
-            logf!(log, "relay: connection thread panicked");
+            logf!(tlog, "relay: connection thread panicked");
         }
     });
+    if let Err(e) = r {
+        logf!(log, "relay: cannot start a connection thread: {e}");
+    }
 }
 
 /// Hands the bytes the dispatch already read back to the next reader (Go's bufferedConn).
@@ -148,9 +160,45 @@ impl Server {
     ) -> io::Result<()> {
         let ln = TcpListener::bind(addr)?;
         logf!(self.log, "relay listening on {addr}");
-        let on_link: Arc<dyn Fn(ConnRef) + Send + Sync> = Arc::new(on_link);
+        self.accept_loop(|| ln.accept(), &(Arc::new(on_link) as OnLink))
+    }
+
+    /// Serves every connection accept brings; returns only the error of a
+    /// listener that stays broken.
+    fn accept_loop(
+        self: &Arc<Self>,
+        mut accept: impl FnMut() -> io::Result<(TcpStream, SocketAddr)>,
+        on_link: &OnLink,
+    ) -> io::Result<()> {
+        let mut failed = 0;
         loop {
-            let (c, _) = ln.accept()?;
+            let c = match accept() {
+                Ok((c, _)) => c,
+                // The peer hung up before it was accepted: the listener is fine.
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                Err(e) => {
+                    failed += 1;
+                    if failed == 1 {
+                        logf!(self.log, "relay: accept failed: {e}; trying again");
+                    }
+                    if failed == ACCEPT_TRIES {
+                        return Err(e);
+                    }
+                    std::thread::sleep(ACCEPT_RETRY);
+                    continue;
+                }
+            };
+            failed = 0;
             let _ = c.set_nodelay(true); // Go's default: game frames are small and latency-bound
             let (s, on_link) = (self.clone(), on_link.clone());
             spawn(&self.log, move || s.dispatch(Arc::new(c), &*on_link));
@@ -730,6 +778,50 @@ mod tests {
         for t in [hdone, sdone, ldone, hdrain] {
             t.join().unwrap();
         }
+    }
+
+    /// Failed accepts, whether a peer that hung up early or a short lack of
+    /// resources, do not end the listener; one that stays broken does, without
+    /// spinning on it.
+    #[test]
+    fn accept_errors_do_not_end_the_listener() {
+        const WSAECONNRESET: i32 = 10054;
+        const WSAENOBUFS: i32 = 10055;
+        const WSAENOTSOCK: i32 = 10038;
+        let ln = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cli = TcpStream::connect(ln.local_addr().unwrap()).unwrap();
+        io::Write::write_all(&mut &cli, b"LINK hello\n").unwrap();
+        let mut errs = vec![WSAECONNRESET; 3 * ACCEPT_TRIES as usize];
+        errs.extend([WSAENOBUFS, WSAENOBUFS]);
+        let mut errs = errs.into_iter();
+        let (mut served, mut broken) = (false, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let on_link: OnLink = Arc::new(move |_| tx.send(()).unwrap());
+        let start = Instant::now();
+        let e = quiet()
+            .accept_loop(
+                || {
+                    if let Some(e) = errs.next() {
+                        return Err(io::Error::from_raw_os_error(e));
+                    }
+                    if !served {
+                        served = true;
+                        return ln.accept();
+                    }
+                    broken += 1;
+                    Err(io::Error::from_raw_os_error(WSAENOTSOCK))
+                },
+                &on_link,
+            )
+            .unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(WSAENOTSOCK));
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("the connection after the errors was not served");
+        assert_eq!(broken, ACCEPT_TRIES);
+        assert!(
+            start.elapsed() >= ACCEPT_RETRY * (ACCEPT_TRIES - 1),
+            "spinning"
+        );
     }
 
     /// A websocket is reported as inbound at once; a proxy-link is not, the link
