@@ -229,8 +229,14 @@ impl Server {
     }
 
     /// A guest forwards every lobby command to the host's master, which holds
-    /// the authoritative state.
+    /// the authoritative state. Creating a lobby makes this player a host: the
+    /// link to the last one goes, and with it the forwarding.
     pub(super) fn lobby_command(&self, cmd: &str, args: Option<&RawValue>, p: &PeerRef) -> Out {
+        if !p.remote() && cmd == "lobby/create" {
+            if let Some(cl) = self.uplink() {
+                self.drop_link(&cl);
+            }
+        }
         if !p.remote() && cmd != "lobby/resolveShortCode" {
             if let Some(cl) = self.uplink() {
                 let r = cl

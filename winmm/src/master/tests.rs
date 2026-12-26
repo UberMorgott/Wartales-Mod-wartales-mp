@@ -2560,6 +2560,37 @@ fn next_code_reaches_its_own_host() {
     );
 }
 
+/// A guest that left a lobby and creates its own hosts it itself, while the
+/// old host still runs: the lobby, its code, its invitation and the start.
+#[test]
+fn former_guest_hosts_its_own_lobby() {
+    let sw = Switch::new();
+    let (hm, _hb, link) = cascade_host(&sw, CASCADE_HOST_ID, true);
+    let (mut host, id) = create_lobby(&hm, CASCADE_HOST_ID);
+    let short = combined_code(&link, CASCADE_HOST_ID, 0xdead_beef);
+    map_code(&hm, &short, &id);
+    let me = 0x0110_0001_0000_0007;
+    let (mut guest, gm, _gb) = guest_for(&sw, me, true, |_| {});
+    resolve_ok(&mut guest, &short, &id);
+    guest.call("lobby/join", json!({"id": id, "data": "og"}));
+    host.read_push("lobby/join");
+    guest.call("lobby/leave", json!({"id": id}));
+
+    let new = guest.call("lobby/create", json!({"props": {"maxPlayers": 4}}));
+    let new = new.as_str().unwrap();
+    assert!(gm.srv.lobbies().by_id.contains_key(new), "not created here");
+    assert!(!hm.srv.lobbies().by_id.contains_key(new), "on the old host");
+    // The old host's address is 203.0.113.7, this one's 192.168.1.5.
+    let short = guest.call("lobby/makeShortCode", json!({"id": new}));
+    let c = decode(short["shortCode"].as_str().unwrap());
+    assert_eq!(c.endpoint.unwrap().addr().to_string(), lan_endpoint().addr);
+    let invite = guest.call("lobby/initInvite", json!({"id": new}));
+    let st = decode(invite.as_str().unwrap()).steam.unwrap();
+    assert_eq!(st.steam_id64(), me);
+    let inst = guest.call("instance/get", json!({}));
+    assert!(!inst.to_string().contains("203.0.113.7"), "{inst}");
+}
+
 /// The in-game reconnect lobby (isReconnect) reuses the transport of the
 /// host's game lobby even when the verdict for a fresh lobby has changed.
 #[test]
