@@ -21,9 +21,9 @@ mod tests;
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -165,6 +165,9 @@ impl Puncher for punch::Socket {
     fn ready(&self) -> bool {
         punch::Socket::ready(self)
     }
+    fn mapped(&self) -> Option<IpAddr> {
+        punch::Socket::mapped(self)
+    }
     fn endpoint(&self) -> anyhow::Result<punch::StunResult> {
         punch::Socket::endpoint(self)
     }
@@ -195,6 +198,8 @@ pub struct Server {
     me: Weak<Server>,
     /// Tells our own link hello from everybody else's; never 0.
     nonce: u32,
+    /// How many of our own links came back to us.
+    self_links: AtomicU32,
     st: Mutex<State>,
     lob: Mutex<lobby::Lobbies>,
 }
@@ -410,6 +415,7 @@ impl Server {
             opt,
             me: me.clone(),
             nonce: u32::from_ne_bytes(nonce) | 1,
+            self_links: AtomicU32::new(0),
             st: Mutex::default(),
             lob: Mutex::default(),
         })
@@ -644,6 +650,7 @@ impl Server {
         let (log, key, a) = (self.opt.log.clone(), self.opt.link_key, addr.clone());
         self.serve_peer(c, false, "proxy-link", &addr, move |u| {
             if u.nonce == self.nonce {
+                self.self_links.fetch_add(1, Ordering::SeqCst); // before the refusal is sent
                 logf!(
                     log,
                     "proxy-link: connection from {a} refused: it is this game's own (the router sent it back here)"

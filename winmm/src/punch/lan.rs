@@ -16,10 +16,12 @@
 //! magics is no KCP command, so neither packet is taken for a stream's.
 
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::NetworkManagement::IpHelper::GetIpAddrTable;
+use windows_sys::Win32::NetworkManagement::IpHelper::{
+    GetIpAddrTable, MIB_IPADDR_DELETED, MIB_IPADDR_DISCONNECTED,
+};
 
 use crate::log::{digest, Alg};
 
@@ -27,6 +29,10 @@ use crate::log::{digest, Alg};
 pub const WAIT: Duration = Duration::from_secs(2);
 /// Broadcasts get lost, on Wi-Fi above all.
 const RESEND: Duration = Duration::from_millis(250);
+
+/// How many addresses one search reports: each one that fails costs the player
+/// a connect timeout, and the game waits 20 s in all.
+const MAX_FOUND: usize = 3;
 
 const QUERY: &[u8; 8] = b"WMPLANQ1";
 const ANSWER: &[u8; 8] = b"WMPLANA1";
@@ -70,10 +76,17 @@ fn answer_port(pkt: &[u8], nonce: &[u8], code: &str) -> Option<u16> {
     (pkt[10..] == proof(ANSWER, nonce, port, code)).then(|| u16::from_be_bytes([port[0], port[1]]))
 }
 
-/// Searches every interface for the host of code (normalized) and returns its
-/// TCP address on the local network, or None after wait.
+/// Searches every interface for the host of code (normalized), for WAIT or until
+/// stop, and hands found each TCP address it answers from: a host on several
+/// networks may be reachable over only one of them.
 // shortcut: a host whose UDP port was taken at start listens on another one and is not found; put its UDP port in the query's target if that turns up.
-pub fn find(code: &str, port: u16, ifaces: &[Iface], wait: Duration) -> Option<SocketAddr> {
+pub fn find(
+    code: &str,
+    port: u16,
+    ifaces: &[Iface],
+    stop: &dyn Fn() -> bool,
+    mut found: impl FnMut(SocketAddr),
+) {
     let mut nonce = [0u8; 16];
     crate::rand_bytes(&mut nonce);
     let query = [&QUERY[..], &nonce, &proof(QUERY, &nonce, &[], code)].concat();
@@ -87,12 +100,13 @@ pub fn find(code: &str, port: u16, ifaces: &[Iface], wait: Duration) -> Option<S
     };
     let socks: Vec<_> = ifaces.iter().filter_map(|i| open(i).ok()).collect();
     if socks.is_empty() {
-        return None;
+        return;
     }
-    let end = Instant::now() + wait;
+    let mut seen = Vec::new();
+    let end = Instant::now() + WAIT;
     let mut next_send = Instant::now();
     let mut buf = [0u8; 256];
-    while Instant::now() < end {
+    while Instant::now() < end && !stop() {
         if Instant::now() >= next_send {
             next_send += RESEND;
             for (s, to) in &socks {
@@ -102,17 +116,60 @@ pub fn find(code: &str, port: u16, ifaces: &[Iface], wait: Duration) -> Option<S
         for (s, _) in &socks {
             while let Ok((n, from)) = s.recv_from(&mut buf) {
                 if let Some(p) = answer_port(&buf[..n], &nonce, code) {
-                    return Some(SocketAddr::new(from.ip(), p));
+                    let a = SocketAddr::new(from.ip(), p);
+                    if !seen.contains(&a) {
+                        seen.push(a);
+                        found(a);
+                    }
+                    if seen.len() == MAX_FOUND {
+                        return;
+                    }
                 }
             }
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    None
 }
 
-/// Every IPv4 interface with an address, VPN and virtual ones included.
+/// Both broadcasts of every interface: some switches, access points and VPNs
+/// pass only one of them on.
 pub fn interfaces() -> Vec<Iface> {
+    adapters().into_iter().flat_map(targets).collect()
+}
+
+fn targets((ip, mask): Adapter) -> Vec<Iface> {
+    let mut to = vec![(ip, Ipv4Addr::BROADCAST)];
+    // Not without a subnet, nor on a point-to-point link (/31, /32).
+    if mask != 0 && mask.count_zeros() > 1 {
+        to.push((ip, Ipv4Addr::from(u32::from(ip) | !mask)));
+    }
+    to
+}
+
+/// Whether a query from ip comes from a local network: a private address, or
+/// one in the subnet of an interface (Radmin VPN is 26/8, Hamachi 25/8).
+pub(super) fn is_local(ip: IpAddr, adapters: impl FnOnce() -> Vec<Adapter>) -> bool {
+    let IpAddr::V4(v4) = ip.to_canonical() else {
+        return false;
+    };
+    let same = |(a, mask): Adapter| mask != 0 && u32::from(a) & mask == u32::from(v4) & mask;
+    !crate::nat::is_public_ipv4(ip) || adapters().into_iter().any(same)
+}
+
+/// An interface's address and subnet mask.
+type Adapter = (Ipv4Addr, u32);
+
+/// The interface of a MIB_IPADDRROW: address, index, mask, broadcast, reassembly
+/// size, unused + type. None for one that leads to no network.
+fn adapter(row: &[u32; 6]) -> Option<Adapter> {
+    let ip = Ipv4Addr::from(row[0].to_ne_bytes());
+    let dead = (row[5] >> 16) & (MIB_IPADDR_DISCONNECTED | MIB_IPADDR_DELETED) != 0;
+    (!dead && !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local())
+        .then(|| (ip, u32::from_be_bytes(row[2].to_ne_bytes())))
+}
+
+/// Every IPv4 interface in use, VPN and virtual ones included.
+pub(super) fn adapters() -> Vec<Adapter> {
     // MIB_IPADDRTABLE: a count, then rows of 6 dwords that start with the address.
     let mut buf = vec![0u32; 1 + 6 * 64];
     loop {
@@ -131,9 +188,7 @@ pub fn interfaces() -> Vec<Iface> {
         .0
         .iter()
         .take(buf[0] as usize)
-        .map(|row| Ipv4Addr::from(row[0].to_ne_bytes()))
-        .filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
-        .map(|ip| (ip, Ipv4Addr::BROADCAST))
+        .filter_map(adapter)
         .collect()
 }
 
@@ -191,6 +246,53 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_local_networks_are_answered() {
+        let adapters = || {
+            [
+                ([26, 1, 2, 3], 8),
+                ([45, 154, 88, 66], 24),
+                ([9, 9, 9, 9], 0),
+            ]
+            .map(|(ip, bits): ([u8; 4], u32)| {
+                (ip.into(), u32::MAX.checked_shl(32 - bits).unwrap_or(0))
+            })
+            .to_vec()
+        };
+        for (from, want) in [
+            ([192, 168, 1, 7], true),
+            ([26, 200, 0, 1], true),
+            ([45, 154, 88, 1], true),
+            ([25, 1, 2, 3], false),
+            ([45, 154, 89, 1], false),
+            ([8, 8, 8, 8], false), // a mask of 0 is no subnet
+        ] {
+            assert_eq!(is_local(from.into(), adapters), want, "{from:?}");
+        }
+    }
+
+    #[test]
+    fn searches_the_interfaces_in_use() {
+        let row = |ip: [u8; 4], typ: u32| {
+            let mask = u32::from_ne_bytes([255, 255, 255, 0]);
+            [u32::from_ne_bytes(ip), 1, mask, 1, 0, typ << 16]
+        };
+        let lan = adapter(&row([192, 168, 1, 7], 1)).unwrap();
+        assert_eq!(
+            targets(lan).iter().map(|t| t.1).collect::<Vec<_>>(),
+            [Ipv4Addr::BROADCAST, [192, 168, 1, 255].into()]
+        );
+        assert_eq!(targets((lan.0, u32::MAX)).len(), 1, "point to point");
+        for (ip, typ) in [
+            ([192, 168, 1, 7], 1 | MIB_IPADDR_DISCONNECTED),
+            ([192, 168, 1, 7], MIB_IPADDR_DELETED),
+            ([169, 254, 1, 7], 1),
+            ([127, 0, 0, 1], 1),
+        ] {
+            assert!(adapter(&row(ip, typ)).is_none(), "{ip:?} type {typ}");
+        }
+    }
+
     /// The real broadcast path: needs a network interface and a firewall that
     /// lets this test receive, so it runs by hand only.
     #[test]
@@ -209,10 +311,10 @@ mod tests {
         let all = interfaces();
         assert!(!all.is_empty(), "no interfaces");
         for i in all {
-            let got = find(CODE, port, &[i], Duration::from_secs(1));
+            let mut got = None;
+            find(CODE, port, &[i], &|| false, |a| got = Some(a));
             println!("{i:?} -> {got:?}");
-            // An unplugged adapter keeps a link-local address.
-            assert!(got.is_some_and(|a| a.port() == 4242) || i.0.is_link_local());
+            assert_eq!(got.map(|a| a.port()), Some(4242), "{i:?}");
         }
     }
 }

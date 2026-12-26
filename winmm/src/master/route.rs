@@ -4,6 +4,7 @@
 use std::fmt::Write as _;
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
@@ -43,6 +44,8 @@ const LAN_HEAD_START: Duration = Duration::from_millis(300);
 pub trait Puncher: Send + Sync {
     /// Whether our UDP address is known (a code can carry it).
     fn ready(&self) -> bool;
+    /// The address STUN last saw us at, without asking again.
+    fn mapped(&self) -> Option<IpAddr>;
     /// Asks STUN for our UDP address now.
     fn endpoint(&self) -> anyhow::Result<punch::StunResult>;
     /// The loopback address that leads to the host at addr.
@@ -56,35 +59,49 @@ pub trait Puncher: Send + Sync {
 pub(super) type TryRoute<'a> = dyn FnMut(&str, &str, &dyn Fn() -> io::Result<ConnRef>, u32, Duration) -> Result<Value, String>
     + 'a;
 
-/// The search for a host behind our own router, beside the other routes.
+/// The search for a host behind our own router, beside the other routes. It ends
+/// when dropped.
 #[derive(Default)]
 struct LanSearch {
-    /// The host's address, or None when nobody answered. Closed without either
-    /// when the code's address is not ours.
-    rx: Option<mpsc::Receiver<Option<SocketAddr>>>,
-    /// The host shares our public address.
-    shared: bool,
+    /// The addresses the host answers from; closed when the search ends.
+    rx: Option<mpsc::Receiver<SocketAddr>>,
+    flags: Arc<LanFlags>,
+    /// The last address handed out.
     found: Option<SocketAddr>,
 }
 
+#[derive(Default)]
+struct LanFlags {
+    /// The code's address is our own public address.
+    shared: AtomicBool,
+    stop: AtomicBool,
+}
+
+impl Drop for LanSearch {
+    fn drop(&mut self) {
+        self.flags.stop.store(true, Ordering::SeqCst);
+    }
+}
+
 impl LanSearch {
-    /// Waits up to d for the result; the address comes out once.
+    fn shared(&self) -> bool {
+        self.flags.shared.load(Ordering::SeqCst)
+    }
+
+    /// The next address of the host. Waits for one up to d, but only when the
+    /// host is known to share our address: a join elsewhere never waits.
     fn poll(&mut self, d: Duration) -> Option<SocketAddr> {
-        let r = self.rx.as_ref()?.recv_timeout(d);
-        if r != Err(mpsc::RecvTimeoutError::Timeout) {
-            self.rx = None;
-        }
-        self.shared |= r.is_ok();
-        self.found = r.ok().flatten();
+        let d = if self.shared() { d } else { Duration::ZERO };
+        let a = self.rx.as_ref()?.recv_timeout(d).ok()?;
+        self.found = Some(a);
         self.found
     }
 
     /// What the player can do when no route reached the host behind the public
     /// address ip; None when that address is not ours. steam: the player's game
     /// has a Steam id, reply: its reply code for the host ("" = none).
-    fn advice(&mut self, ip: IpAddr, steam: bool, reply: &str) -> Option<String> {
-        self.poll(Duration::ZERO);
-        if !self.shared {
+    fn advice(&self, ip: IpAddr, steam: bool, reply: &str) -> Option<String> {
+        if !self.shared() {
             return None;
         }
         let mut s = match self.found {
@@ -96,7 +113,8 @@ impl LanSearch {
                 "You and the host share the public address {ip}, but the host was not found on your local network. \
                  On one router: host the game first, use the same network (not a guest Wi-Fi), \
                  and allow Wartales in the Windows Firewall on the host's PC. \
-                 On different routers: put both PCs on one VPN network, then host again."
+                 On different routers: put both PCs on one VPN that works like a LAN (Radmin VPN, Hamachi, ZeroTier; \
+                 not Tailscale or WireGuard), then join again."
             ),
         };
         if steam {
@@ -159,14 +177,15 @@ impl Server {
             self.probe_route(&u, args, what, relay, dial(), probe)
         };
         let key = c.steam.map_or(0, |s| s.key);
-        let mut lan = self.lan_search(c, args);
+        let mut lan = self.lan_search(c, args, false);
         if let Some(e) = c.endpoint {
-            if let Some(a) = lan.poll(LAN_HEAD_START) {
+            while let Some(a) = lan.poll(LAN_HEAD_START) {
                 if let Some(v) = self.lan_route(a, key, &mut try_route, &mut failures) {
                     return Ok(v);
                 }
             }
             let addr = e.addr().to_string();
+            let self_links = self.self_links.load(Ordering::SeqCst);
             match try_route(
                 &format!("direct {addr}"),
                 &addr,
@@ -177,7 +196,11 @@ impl Server {
                 Ok(v) => return Ok(v),
                 Err(f) => failures.push(f),
             }
-            if let Some(a) = lan.poll(punch::lan::WAIT) {
+            // The call came back to us: the address is ours, whatever we knew.
+            if self.self_links.load(Ordering::SeqCst) != self_links && !lan.shared() {
+                lan = self.lan_search(c, args, true);
+            }
+            while let Some(a) = lan.poll(punch::lan::WAIT) {
                 if let Some(v) = self.lan_route(a, key, &mut try_route, &mut failures) {
                     return Ok(v);
                 }
@@ -232,44 +255,50 @@ impl Server {
         bail!("Cannot reach the host: {}", failures.join("; "))
     }
 
-    /// Starts the search for the code's host on the local network.
-    fn lan_search(&self, c: &code::Code, args: Option<&RawValue>) -> LanSearch {
+    /// Starts the search for the code's host on the local network, if the code's
+    /// address is ours (own: that is proven).
+    fn lan_search(&self, c: &code::Code, args: Option<&RawValue>, own: bool) -> LanSearch {
         let (Some(ifaces), Some(e)) = (self.opt.lan, c.endpoint) else {
             return LanSearch::default();
         };
+        let own = own || self.opt.punch.as_ref().and_then(|p| p.mapped()) == Some(e.ip);
+        let flags = Arc::new(LanFlags {
+            shared: own.into(),
+            ..LanFlags::default()
+        });
         let short = code::normalize(&text(&args_of(args), "shortCode"));
         let (tx, rx) = mpsc::channel();
-        let s = self.arc();
+        let (s, f) = (self.arc(), flags.clone());
         spawn(&self.opt.log, "lan-search", move || {
-            // On this thread: our own address may take a while.
-            if !s.is_own_address(e.ip) {
+            // On this thread: the first resolve of our endpoint takes a while.
+            if !own && s.opt.endpoint.as_ref().and_then(|f| f().ok()?.ip) != Some(e.ip) {
                 return;
             }
+            f.shared.store(true, Ordering::SeqCst);
             let ifaces = ifaces();
-            let found = punch::lan::find(&short, e.port, &ifaces, punch::lan::WAIT);
-            logf!(
-                s.opt.log,
-                "master: the host shares our public address {}; LAN search on {} interface(s): {}",
-                e.ip,
-                ifaces.len(),
-                found.map_or("nobody answered".into(), |a| format!("host at {a}"))
-            );
-            let _ = tx.send(found); // Err: another route won
+            let stop = || f.stop.load(Ordering::SeqCst) || s.state().closed;
+            let log = |what: &str| {
+                logf!(
+                    s.opt.log,
+                    "master: the host shares our public address {}; LAN search: {what}",
+                    e.ip
+                );
+            };
+            let mut found = false;
+            punch::lan::find(&short, e.port, &ifaces, &stop, |a| {
+                found = true;
+                log(&format!("host at {a}"));
+                let _ = tx.send(a); // Err: another route won
+            });
+            if !found && !stop() {
+                log("nobody answered");
+            }
         });
         LanSearch {
             rx: Some(rx),
-            ..LanSearch::default()
+            flags,
+            found: None,
         }
-    }
-
-    /// Whether ip is the address the internet sees us at.
-    fn is_own_address(&self, ip: IpAddr) -> bool {
-        let tcp = self.opt.endpoint.as_ref().and_then(|f| f().ok()?.ip);
-        tcp == Some(ip)
-            || self.opt.punch.as_ref().is_some_and(|p| {
-                p.endpoint()
-                    .is_ok_and(|r| r.mapped.ip().to_canonical() == ip)
-            })
     }
 
     /// The route to a host found on the local network; the game's relay

@@ -1882,13 +1882,18 @@ struct FakePuncher {
     no_answer: Option<String>, // dial fails with this reply code
     fwd: String,
     toward: Mutex<Vec<String>>,
+    stun: Duration, // how long a live STUN round takes
 }
 
 impl Puncher for FakePuncher {
     fn ready(&self) -> bool {
         self.mapped.is_some()
     }
+    fn mapped(&self) -> Option<IpAddr> {
+        self.mapped.map(|a| a.ip())
+    }
     fn endpoint(&self) -> anyhow::Result<crate::punch::StunResult> {
+        std::thread::sleep(self.stun);
         let mapped = self
             .mapped
             .ok_or_else(|| anyhow!("no STUN server answered"))?;
@@ -2785,7 +2790,7 @@ const WAN: [u8; 4] = [203, 0, 113, 7]; // public_endpoint
 /// address reaches the guest itself and a punch gets no answer.
 struct NatGuest {
     g: Ws,
-    _m: Master,
+    m: Master,
     lines: Arc<Mutex<Vec<String>>>,
     own: String, // its own proxy-link port
     inbound: Arc<Mutex<Vec<std::net::SocketAddr>>>,
@@ -2794,6 +2799,14 @@ struct NatGuest {
 const REPLY: &str = "81ZG0001TMVGJ";
 
 fn nat_guest(game_id: &str, lan: Option<fn() -> Vec<crate::punch::lan::Iface>>) -> NatGuest {
+    nat_guest_with(game_id, lan, |_| {})
+}
+
+fn nat_guest_with(
+    game_id: &str,
+    lan: Option<fn() -> Vec<crate::punch::lan::Iface>>,
+    more: impl FnOnce(&mut Options),
+) -> NatGuest {
     let (log, lines) = Log::capture();
     let own = Arc::new(Mutex::new(String::new()));
     let inbound = Arc::new(Mutex::new(Vec::new()));
@@ -2813,6 +2826,7 @@ fn nat_guest(game_id: &str, lan: Option<fn() -> Vec<crate::punch::lan::Iface>>) 
             }
             Ok(Arc::new(TcpStream::connect_timeout(&a, t)?) as ConnRef)
         }));
+        more(o);
     });
     let addr = link_listener(&m.srv);
     own.lock().unwrap().clone_from(&addr);
@@ -2820,7 +2834,7 @@ fn nat_guest(game_id: &str, lan: Option<fn() -> Vec<crate::punch::lan::Iface>>) 
     g.login("Guest", game_id);
     NatGuest {
         g,
-        _m: m,
+        m,
         lines,
         own: addr,
         inbound,
@@ -2921,6 +2935,107 @@ fn lan_search_finds_the_host_and_its_relay() {
     assert_eq!(chat["msg"], start(&host.link), "the relay address");
 }
 
+/// Our own address is out of date, so the search is skipped at first: the call
+/// that comes back to us proves the address is ours and starts it.
+#[test]
+fn self_connect_starts_the_lan_search() {
+    let host = nat_host();
+    let mut n = nat_guest_with("G1234", Some(loopback), |o| {
+        o.endpoint = fixed_endpoint(lan_endpoint());
+    });
+    let args = json!({"shortCode": host.short, "filters": {}});
+    resolve_ok(&mut n.g, &host.short, &host.id);
+    n.g.call("lobby/leave", json!({"id": host.id}));
+    host.m.srv.lobbies().codes.clear();
+    let msg = n.g.call_err("lobby/resolveShortCode", args);
+    assert!(msg.contains("share the public address"), "{msg}");
+}
+
+/// A host on two networks answers first from the one whose TCP is blocked.
+#[test]
+fn lan_search_tries_the_next_address() {
+    let host = nat_host();
+    let dead = TcpListener::bind("127.0.0.1:0").unwrap();
+    let blocked = dead.local_addr().unwrap().port();
+    drop(dead);
+    let w = Arc::downgrade(&host.m.srv);
+    let first = AtomicBool::new(true);
+    host.ps.set_lan(move |q| {
+        let s = w.upgrade()?;
+        if first.swap(false, Ordering::SeqCst) {
+            let l = s.lobbies();
+            return crate::punch::lan::answer(q, l.codes.keys().map(String::as_str), blocked);
+        }
+        s.lan_answer(q)
+    });
+    let mut n = nat_guest("G1234", Some(loopback));
+    resolve_ok(&mut n.g, &host.short, &host.id);
+}
+
+/// A friend on another public address: neither a slow STUN nor the search holds
+/// the join up.
+#[test]
+fn join_elsewhere_does_not_wait_for_our_own_address() {
+    let mut n = nat_guest_with("G1234", Some(loopback), |o| {
+        o.punch = Some(Arc::new(FakePuncher {
+            stun: Duration::from_secs(3),
+            ..FakePuncher::default()
+        }));
+        o.dial_direct = Some(Arc::new(
+            |_, _| Err(io::ErrorKind::ConnectionRefused.into()),
+        ));
+    });
+    let short = code::encode_direct(code::Endpoint::new([88, 12, 200, 3], 14250)).unwrap();
+    let start = Instant::now();
+    let msg = n.g.call_err(
+        "lobby/resolveShortCode",
+        json!({"shortCode": short, "filters": {}}),
+    );
+    let d = start.elapsed();
+    assert!(d < Duration::from_millis(200), "took {d:?}: {msg}");
+}
+
+/// The search ends with the join that started it, and with the server.
+#[test]
+fn lan_search_stops() {
+    let quiet = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = quiet.local_addr().unwrap().port();
+    quiet
+        .set_read_timeout(Some(Duration::from_millis(600)))
+        .unwrap();
+    let mut buf = [0u8; 256];
+    let short = code::encode_direct(code::Endpoint::new(WAN, port)).unwrap();
+    let args = json!({"shortCode": short, "filters": {}});
+    for close in [false, true] {
+        let host = nat_host();
+        map_code(&host.m, &short, &host.id);
+        let link: std::net::SocketAddr = host.link.parse().unwrap();
+        let mut n = nat_guest_with("G1234", Some(loopback), |o| {
+            o.dial_direct = Some(Arc::new(move |_, t| {
+                if close {
+                    std::thread::sleep(Duration::from_millis(1500));
+                }
+                Ok(Arc::new(TcpStream::connect_timeout(&link, t)?) as ConnRef)
+            }));
+        });
+        n.g.send("lobby/resolveShortCode", args.clone());
+        quiet.recv_from(&mut buf).expect("no search");
+        if close {
+            n.m.srv.close();
+        } else {
+            n.g.await_reply(n.g.uid).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        quiet.set_nonblocking(true).unwrap();
+        while quiet.recv_from(&mut buf).is_ok() {} // sent before the end
+        quiet.set_nonblocking(false).unwrap();
+        assert!(
+            quiet.recv_from(&mut buf).is_err(),
+            "still searching, close={close}"
+        );
+    }
+}
+
 /// No route: the text says what is known and what to try, offers Steam only to
 /// a player on Steam, and the reply code stays out of the log.
 #[test]
@@ -2931,7 +3046,12 @@ fn one_router_failure_text() {
     for (game_id, steam) in [("G1234", false), ("S0011223344556688", true)] {
         let mut n = nat_guest(game_id, Some(loopback));
         let msg = n.g.call_err("lobby/resolveShortCode", args.clone());
-        for want in ["share the public address 203.0.113.7", "Firewall", REPLY] {
+        for want in [
+            "share the public address 203.0.113.7",
+            "Firewall",
+            "Radmin VPN",
+            REPLY,
+        ] {
             assert!(msg.contains(want), "{msg:?} lacks {want:?}");
         }
         assert_eq!(msg.contains("Steam invitation"), steam, "{msg}");

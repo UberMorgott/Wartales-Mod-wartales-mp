@@ -29,7 +29,7 @@ mod tunnel;
 
 use std::collections::HashMap;
 use std::fmt;
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
@@ -238,6 +238,12 @@ impl Socket {
         st.mapped.is_some() || st.fixed.is_some()
     }
 
+    /// The address STUN last saw us at, without asking again.
+    pub fn mapped(&self) -> Option<IpAddr> {
+        let st = self.st();
+        st.fixed.or(st.mapped).map(|a| a.ip().to_canonical())
+    }
+
     /// The owner thread, the only reader of the socket: STUN answers and punch
     /// packets are handled here, KCP goes to its stream; it also runs the timers.
     fn run(&self) {
@@ -276,13 +282,11 @@ impl Socket {
         }
     }
 
-    /// Only the local network is answered: nobody else has a use for it.
+    /// Only a local network is answered: nobody else has a use for it.
     fn on_lan_query(&self, pkt: &[u8], from: SocketAddr) {
-        if nat::is_public_ipv4(from.ip()) {
-            return;
-        }
         let f = self.st().lan.clone();
-        if let Some(a) = f.and_then(|f| f(pkt)) {
+        let answer = f.and_then(|f| f(pkt));
+        if let Some(a) = answer.filter(|_| lan::is_local(from.ip(), lan::adapters)) {
             logf!(self.log, "punch: LAN query for our join code from {from}");
             self.send(&a, from);
         }
